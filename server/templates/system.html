@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}Admin · {{ name }}{% endblock %}
+{% block body %}
+{% include "header.html" %}
+<main class="server">
+  {% include "tabs.html" %}
+  <section id="disk">
+    <h2>Disk</h2>
+    <svg class="disk" viewBox="0 0 1000 1" preserveAspectRatio="none" aria-hidden="true">
+      <rect class="used" width="{{ disk.part(disk.files) }}" height="1"/>
+      <rect class="other" x="{{ disk.part(disk.files) }}" width="{{ disk.part(disk.other()) }}" height="1"/>
+      <rect class="reserve" x="{{ 1000 - disk.part(disk.reserve) }}" width="{{ disk.part(disk.reserve) }}" height="1"/>
+    </svg>
+    <dl class="legend">
+      <div><dt class="used">Files of the server</dt><dd>{{ self::size(disk.files) }}</dd></div>
+      <div><dt class="other">Everything else</dt><dd>{{ self::size(disk.other()) }}</dd></div>
+      <div><dt>Free</dt><dd>{{ self::size(disk.free) }}</dd></div>
+      <div><dt class="reserve">Of it in reserve</dt><dd>{{ self::size(disk.reserve) }}</dd></div>
+    </dl>
+    <p>{% if disk.refuses() || disk.refuses_large() || disk.is_short(survey) %}What helps: a larger disk, {% if disk.files > disk.other() %}or fewer files: <a href="/admin/people#list">who has the most</a>{% else %}or space from the other things on it, the files of the server are the smaller part{% endif %}. {% endif %}{% if survey.expiring.files > 0 %}{{ self::size(survey.expiring.bytes) }} of the files go by themselves within 7 days.{% else %}None of the files expire within 7 days.{% endif %}</p>
+  </section>
+
+  <section id="app">
+    <h2>App for your colleagues</h2>
+    <table>
+      <thead><tr><th>System</th><th class="number">Download</th><th class="number">Update</th><th></th></tr></thead>
+      <tbody>
+        {% for offer in offers %}
+        <tr>
+          <td>{{ offer.title }}</td>
+          <td class="number">{% if let Some((version, _)) = offer.download %}{{ version }}{% else %}None{% endif %}</td>
+          <td class="number">{% if let Some(version) = offer.update %}{% if offer.fault.is_some() %}<b>{{ version }}</b>{% else %}{{ version }}{% endif %}{% else %}None{% endif %}</td>
+          <td class="number">{% if let Some((_, address)) = offer.download %}<button type="button" data-copy="{{ address }}">Copy link</button>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% for offer in offers %}
+    {% if let Some(fault) = offer.fault %}
+    <p><b>{{ offer.title }} gets no update.</b> {{ fault }} Copy <code>update-{{ offer.name }}.json</code>, <code>update-{{ offer.name }}.json.minisig</code> and the file the first one names into <code>Client</code>, all of one version.</p>
+    {% endif %}
+    {% endfor %}
+    <p>From the folder <code>Client</code> beside <code>compose.yml</code>. Without an update file people replace the app by hand.</p>
+  </section>
+
+  <section id="process">
+    <h2>Server {{ env!("CARGO_PKG_VERSION") }}</h2>
+    <p>Running since {{ self::moment(process.started_at, "minute")|safe }}{% if let Some(memory) = process.memory %} · {{ self::size(*memory) }} of memory{% endif %} · Uploads right now: {{ process.uploads }}</p>
+    <table>
+      <thead><tr><th>Last</th><th class="number">1 hour</th><th class="number">24 hours</th></tr></thead>
+      <tbody>
+        {% for (name, hour, day) in self.numbers() %}
+        <tr><td>{{ name }}</td><td class="number">{{ hour }}</td><td class="number">{{ day }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if !process.failures.is_empty() %}
+    <table id="errors">
+      <thead><tr><th>Errors since the start, details in <code>docker compose logs</code></th><th class="number">Times</th><th class="number">Last</th></tr></thead>
+      <tbody>
+        {% for failure in process.failures %}
+        <tr><td class="text">{{ failure.reason }}</td><td class="number">{{ failure.times }}</td><td class="number">{{ self::moment(failure.last_at, "minute")|safe }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Settings</h2>
+    <p>To change one: <code>.env</code>, then <code>docker compose up -d</code></p>
+    <table class="settings">
+      <tbody>
+        {% for (title, name, value) in settings %}
+        <tr><td>{{ title }}<small><code>{{ name }}</code></small></td><td class="text">{% if value.is_empty() %}None{% else %}{{ value }}{% endif %}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+</main>
+{% endblock %}

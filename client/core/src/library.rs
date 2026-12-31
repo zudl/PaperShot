@@ -1,0 +1,991 @@
+//! The captures here and the files of the person on the server, as one list.
+
+pub mod window;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::thread;
+
+use crate::canvas::Image;
+use crate::captures::{Answer, Captures, Question, Shell};
+use crate::cloud::{List, Row, Space, fetch};
+use crate::geometry::PixelSize;
+use crate::history::writer::{Change, Order};
+use crate::history::{Freed, History, Item, Revision, SAFE_MS, UploadItem, now, write_atomic};
+use crate::keymap::Platform;
+use crate::surface::{Clip, Window};
+use crate::upload::service::Client;
+use crate::upload::{Credentials, Status, Upload};
+
+pub use window::Library;
+
+/// One card.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Key {
+    Local(u64),
+    /// Only on the server.
+    Cloud(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Screenshot,
+    Video,
+    Gif,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Local,
+    Both,
+    Cloud,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub key: Key,
+    /// Of the output here.
+    pub output: u64,
+    /// Epoch ms; the newest is first.
+    pub at: u64,
+    pub day: String,
+    pub time: String,
+    pub kind: Kind,
+    /// Of what is shown.
+    pub bytes: u64,
+    /// More of it here, to undo edits.
+    pub undo: u64,
+    /// `None`: only on the server, or not written yet.
+    pub file: Option<PathBuf>,
+    /// The live link of what is shown, and its last day.
+    pub link: Option<(Upload, String)>,
+    /// Live links of earlier versions.
+    pub older: Vec<Upload>,
+    /// It had a link that is past its date.
+    pub ended: bool,
+    pub kept: bool,
+    /// The server had the same when the list was read, for longer than a week. It is asked again
+    /// before anything is erased.
+    pub safe: bool,
+    /// The server has the same, however short.
+    pub same: bool,
+    /// When it goes to the Trash by itself, and that day.
+    pub due: Option<(u64, String)>,
+    /// When its link ends, by the clock of this computer.
+    pub ends: Option<u64>,
+}
+
+impl Entry {
+    pub fn place(&self) -> Place {
+        match (&self.key, &self.link) {
+            (Key::Cloud(_), _) => Place::Cloud,
+            (_, Some(_)) => Place::Both,
+            (_, None) => Place::Local,
+        }
+    }
+
+    pub fn is_here(&self) -> bool {
+        self.place() != Place::Cloud
+    }
+
+    pub fn revision(&self) -> Option<Revision> {
+        match self.key {
+            Key::Local(item) => Some(Revision {
+                item,
+                output: self.output,
+            }),
+            Key::Cloud(_) => None,
+        }
+    }
+
+    pub fn links(&self) -> impl Iterator<Item = &Upload> {
+        let current = self.link.iter().map(|(link, _)| link);
+        current.chain(&self.older)
+    }
+}
+
+fn kind_of(extension: Option<&str>) -> Kind {
+    match extension {
+        Some("mp4") => Kind::Video,
+        Some("gif") => Kind::Gif,
+        _ => Kind::Screenshot,
+    }
+}
+
+/// `date`: the day, the time. `short`: a day in few letters.
+pub fn entries(
+    history: &History,
+    list: &List,
+    now: u64,
+    date: impl Fn(u64) -> (String, String),
+    short: impl Fn(u64) -> String,
+) -> Vec<Entry> {
+    let size = |file: &Path| fs::metadata(file).map_or(0, |file| file.len());
+    let mut known = HashSet::new();
+    let (rows, online) = (list.by_id(), list.time(now));
+    let ends = |at: u64| Some(at.saturating_sub(online).saturating_add(now));
+    let mut entries: Vec<_> = history
+        .items()
+        .iter()
+        .map(|item| {
+            let own = || item.meta.uploads.iter().filter(|link| list.owns(link));
+            known.extend(own().map(|link| link.public_id.as_str()));
+            let is_live = |link: &&Upload| link.expires_at > online;
+            let is_current = |link: &&Upload| link.output_rev == item.meta.output_rev;
+            let link = own().rev().filter(is_live).find(is_current);
+            let written = item.meta.rev == item.meta.output_rev;
+            let source = item.source();
+            let at = item.meta.uploaded_at.unwrap_or(item.meta.created_at);
+            let (day, time) = date(at);
+            let listed =
+                |link: &Upload| list.owns(link) && rows.contains_key(link.public_id.as_str());
+            Entry {
+                safe: item.online(online + SAFE_MS).any(listed),
+                same: item.online(online).any(listed),
+                key: Key::Local(item.meta.created_at),
+                output: item.meta.output_rev,
+                at,
+                day,
+                time,
+                kind: kind_of(item.output.extension().and_then(|kind| kind.to_str())),
+                bytes: size(&item.output),
+                undo: if source == item.output {
+                    0
+                } else {
+                    size(&source)
+                },
+                file: written.then(|| item.output.clone()),
+                older: own()
+                    .filter(is_live)
+                    .filter(|one| link.is_none_or(|link| link.public_id != one.public_id))
+                    .cloned()
+                    .collect(),
+                ended: link.is_none() && own().any(|link| is_current(&link)),
+                link: link.map(|link| (link.clone(), short(link.expires_at))),
+                kept: item.meta.keep,
+                due: history.due(item).map(|due| (due, short(due))),
+                ends: link.and_then(|link| ends(link.expires_at)),
+            }
+        })
+        .collect();
+    let elsewhere = |row: &&Row| row.expires_at > online && !known.contains(row.public_id.as_str());
+    entries.extend(list.rows.iter().filter(elsewhere).map(|row| {
+        let (day, time) = date(row.created_at);
+        Entry {
+            key: Key::Cloud(row.public_id.clone()),
+            output: 0,
+            at: row.created_at,
+            day,
+            time,
+            kind: kind_of(row.extension()),
+            bytes: row.size_bytes,
+            undo: 0,
+            file: None,
+            link: Some((list.link(row, 0), short(row.expires_at))),
+            older: Vec::new(),
+            ended: false,
+            kept: false,
+            safe: false,
+            same: false,
+            due: None,
+            ends: ends(row.expires_at),
+        }
+    }));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+    entries
+}
+
+pub fn snapshots(history: &mut History, revisions: Vec<Revision>) -> io::Result<Vec<UploadItem>> {
+    revisions
+        .into_iter()
+        .map(|revision| {
+            history
+                .snapshot_revision(revision)?
+                .ok_or_else(|| io::Error::other("A capture changed. Try again."))
+        })
+        .collect()
+}
+
+pub fn duration(seconds: f64) -> Option<String> {
+    (seconds.is_finite() && seconds > 0.0).then(|| {
+        let seconds = (seconds.ceil() as u64).max(1);
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    })
+}
+
+/// As the Finder and the web say it.
+pub fn size_text(bytes: u64) -> String {
+    let bytes = bytes as f64;
+    match bytes {
+        ..1e3 => format!("{bytes} B"),
+        ..999_500.0 => format!("{:.0} KB", bytes / 1e3),
+        ..9_950_000.0 => format!("{:.1} MB", bytes / 1e6),
+        ..999_500_000.0 => format!("{:.0} MB", bytes / 1e6),
+        _ => format!("{:.2} GB", bytes / 1e9),
+    }
+}
+
+/// `1.2 of 10 GB`.
+pub fn space_text(space: Space) -> String {
+    let used = size_text(space.used);
+    let Some(limit) = space.limit else {
+        return used;
+    };
+    let limit = match limit {
+        1_000_000_000.. if limit % 1_000_000_000 == 0 => format!("{} GB", limit / 1_000_000_000),
+        _ => size_text(limit),
+    };
+    let unit = |text: &str| text.rsplit(' ').next().map(str::to_owned);
+    let same = unit(&used) == unit(&limit);
+    let used = used.split(' ').next().filter(|_| same).unwrap_or(&used);
+    format!("{used} of {limit}")
+}
+
+#[derive(Default)]
+pub struct Thumbnail {
+    pub image: Option<Image>,
+    pub duration: Option<String>,
+}
+
+/// The entry and its output.
+pub type Picture = (Key, u64);
+
+struct Request {
+    size: PixelSize,
+    /// `None`: of the server.
+    pictures: Vec<(Picture, Option<PathBuf>)>,
+    folder: Option<PathBuf>,
+    credentials: Option<Credentials>,
+}
+
+/// Decodes on a thread of its own until the sender is dropped. A new request ends the last one.
+fn thumbnails<S: Shell>(
+    done: impl Fn(PixelSize, Picture, Thumbnail) + Send + 'static,
+) -> Sender<Request> {
+    let (send, receive) = mpsc::channel::<Request>();
+    thread::spawn(move || {
+        let mut client: Option<Client> = None;
+        let mut folder: Option<PathBuf> = None;
+        let mut size = PixelSize::default();
+        let mut pictures = Vec::<(Picture, Option<PathBuf>)>::new().into_iter();
+        loop {
+            let request = match receive.try_recv() {
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => {
+                    if let Some((picture, file)) = pictures.next() {
+                        let thumbnail = match (&file, &picture.0, &folder) {
+                            (Some(file), ..) => S::thumbnail(file, size),
+                            (None, Key::Cloud(id), Some(folder)) => {
+                                small::<S>(folder, id, client.as_ref(), size)
+                            }
+                            _ => Thumbnail::default(),
+                        };
+                        done(size, picture, thumbnail);
+                        continue;
+                    }
+                    receive.recv().ok()
+                }
+                newer => newer.ok(),
+            };
+            let Some(request) = request else { return };
+            // The connection of the last one goes on for the same account.
+            client = match (client, request.credentials) {
+                (Some(client), Some(new)) if client.is_of(&new) => Some(client),
+                (_, new) => new.map(Client::new),
+            };
+            (size, folder) = (request.size, request.folder);
+            pictures = request.pictures.into_iter();
+        }
+    });
+    send
+}
+
+/// The small picture of the server, from the disk once it was here.
+fn small<S: Shell>(folder: &Path, id: &str, client: Option<&Client>, size: PixelSize) -> Thumbnail {
+    let file = folder.join(format!("{id}.jpg"));
+    if !file.exists() {
+        let got = client.and_then(|client| client.over(|client| client.thumb(id)).ok());
+        let kept = got.map(|bytes| {
+            fs::create_dir_all(folder)?;
+            write_atomic(&file, &bytes)
+        });
+        if !matches!(kept, Some(Ok(()))) {
+            return Thumbnail::default();
+        }
+    }
+    S::thumbnail(&file, size)
+}
+
+#[derive(Default)]
+struct Loss {
+    /// Captures here with a link.
+    linked: usize,
+    /// All of these have one that is not past the date known here.
+    live: bool,
+    links: Links,
+    edits: bool,
+    upload: bool,
+    trim: bool,
+    /// Cards chosen that are only on the server.
+    elsewhere: usize,
+}
+
+#[derive(Default)]
+struct Links {
+    /// Whose links can be deleted from here; `None`: there are none.
+    ours: Option<String>,
+    others: bool,
+}
+
+/// `None`: there is nothing to ask. `count`: of captures here.
+fn deletion(platform: Platform, count: usize, loss: &Loss) -> Option<Question> {
+    let more = loss.elsewhere;
+    if count == 0 {
+        return Some(Question {
+            title: match more {
+                1 => "Delete this file from the cloud?".into(),
+                _ => format!("Delete {more} files from the cloud?"),
+            },
+            details: "It is only there: others can no longer open it, and it does not come back."
+                .into(),
+            act: "Delete from Cloud",
+            more: None,
+            leave: "Cancel",
+            careful: true,
+        });
+    }
+    let asks = loss.linked > 0 || loss.edits || loss.upload || loss.trim || more > 0;
+    if count == 1 && !asks {
+        return None;
+    }
+    let bin = platform.bin();
+    let mut details = format!("The local files go to the {bin}. Files you saved elsewhere stay.");
+    for (told, sentence) in [
+        (loss.edits, " Unsaved edits will be lost."),
+        (
+            loss.upload,
+            " Uploads that are still in progress will be cancelled.",
+        ),
+        (loss.trim, " A trim in progress will be discarded."),
+    ] {
+        if told {
+            details.push_str(sentence);
+        }
+    }
+    if loss.linked > 0 {
+        let who = match loss.linked {
+            1 if count == 1 => "This capture".into(),
+            all if all == count => "All of them".into(),
+            some => format!("{some} of {count} captures"),
+        };
+        let one = loss.linked == 1;
+        let state = match (loss.live, one) {
+            (true, true) => "has a link that others can open",
+            (true, false) => "have a link that others can open",
+            (false, true) => "was shared; the link may still work",
+            (false, false) => "were shared; the links may still work",
+        };
+        details.push_str(&format!(" {who} {state}."));
+    }
+    let ours = loss.links.ours.is_some() || more > 0;
+    if ours {
+        let one = loss.linked + more == 1 && !loss.links.others;
+        let keep = match (loss.live || loss.linked == 0, one) {
+            (true, true) => "the link works until it expires",
+            (true, false) => "the links work until they expire",
+            (false, true) => "the link stays as it is",
+            (false, false) => "the links stay as they are",
+        };
+        let stop = match (&loss.links.ours, loss.links.others, one) {
+            (Some(ours), true, _) => format!("links of {ours} stop working and do"),
+            (_, _, true) => "the link stops working and does".into(),
+            _ => "the links stop working and do".into(),
+        };
+        details.push_str(&format!(
+            "\n\nHere only: {keep}.\nIn the cloud too: {stop} not come back from the {bin}."
+        ));
+        if more > 0 {
+            let some = if more == 1 { "One is" } else { "Some are" };
+            details.push_str(&format!(" {some} only in the cloud."));
+        }
+        if loss.links.others {
+            details.push(' ');
+            details.push_str(OTHERS_STAY);
+        }
+    } else if loss.links.others {
+        details.push_str("\n\n");
+        details.push_str(NOT_OURS);
+    }
+    Some(Question {
+        title: if count + more == 1 {
+            "Delete this capture?".into()
+        } else {
+            format!("Delete {} captures?", count + more)
+        },
+        details,
+        act: if ours { "Delete Here Only" } else { "Delete" },
+        more: ours.then_some("Delete Here and in Cloud"),
+        leave: "Cancel",
+        careful: true,
+    })
+}
+
+const NOT_OURS: &str = "Links of an account that is not connected here stay.";
+const OTHERS_STAY: &str = "Links of another account or server stay.";
+const NOT_COPIED: &str = "Could not copy the selection.";
+const NOT_DRAGGED: &str = "Could not prepare the selection.";
+
+/// What the window can say of the server.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Cloud {
+    /// No account.
+    #[default]
+    Off,
+    /// For the first time.
+    Reading,
+    Ready,
+    /// No answer; what is shown is from this long ago.
+    Away(Option<String>),
+}
+
+fn ago(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    match minutes {
+        0..60 => format!("{} min ago", minutes.max(1)),
+        60..1440 => format!("{} h ago", minutes / 60),
+        _ => format!("{} d ago", minutes / 1440),
+    }
+}
+
+impl<S: Shell> Captures<S> {
+    pub fn open_library(&self) {
+        self.shell.cancel();
+        if let Some(library) = self.library() {
+            return library.show();
+        }
+        let system = self.shell.clone();
+        let requests = thumbnails::<S>(move |size, picture, thumbnail| {
+            system.post(move || {
+                S::with(|captures| {
+                    if let Some(library) = captures.library() {
+                        library.update(|library| library.thumbnail(size, picture, thumbnail));
+                    }
+                });
+            });
+        });
+        let library = self.shell.open_library(
+            move |command| {
+                S::with(|captures| match command {
+                    Command::Thumbnails(size, pictures) => {
+                        let _ = requests.send(Request {
+                            size,
+                            pictures,
+                            folder: captures.sync.borrow().folder.clone(),
+                            credentials: captures.uploads.borrow().credentials(),
+                        });
+                    }
+                    command => captures.library_command(command),
+                });
+            },
+            || {
+                S::with(|captures| {
+                    captures.library.take();
+                });
+            },
+        );
+        self.library.replace(library);
+        self.refresh_library();
+        self.show_cloud();
+        self.look_at_cloud();
+    }
+
+    pub(crate) fn library(&self) -> Option<S::Host<Library>> {
+        self.library.borrow().clone()
+    }
+
+    pub(crate) fn refresh_library(&self) {
+        if self.library().is_none() {
+            return;
+        }
+        let list = self.list();
+        self.look_up(
+            move |history| Ok(S::entries(history, &list)),
+            |captures, entries| match (captures.library(), entries) {
+                (Some(library), Ok(entries)) => library.update(|library| library.replace(entries)),
+                (Some(_), Err(error)) => captures
+                    .shell
+                    .fail("Could not load the Library.", error.to_string()),
+                (None, _) => {}
+            },
+        );
+    }
+
+    /// Whether the server answers, and what is under way.
+    pub(crate) fn show_cloud(&self) {
+        let Some(library) = self.library() else {
+            return;
+        };
+        let mut tracks: HashMap<_, _> = {
+            let uploads = self.uploads.borrow();
+            let up = uploads.tracks.borrow();
+            let up = up.iter();
+            up.map(|(id, track)| (Key::Local(*id), *track)).collect()
+        };
+        let connected = self.uploads.borrow().owner().is_some();
+        let away = {
+            let sync = self.sync.borrow();
+            let down = sync.tracks();
+            tracks.extend(down.map(|(id, track)| (Key::Cloud(id.clone()), track)));
+            sync.away
+        };
+        let list = self.list();
+        let read_at = list.read_at;
+        let cloud = match () {
+            () if !connected => Cloud::Off,
+            () if away => {
+                let since = (read_at > 0).then(|| ago(now().saturating_sub(read_at)));
+                Cloud::Away(since)
+            }
+            () if read_at == 0 => Cloud::Reading,
+            () => Cloud::Ready,
+        };
+        library.update(|library| library.tell(cloud, list.space, tracks));
+    }
+
+    pub(crate) fn look_up<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut History) -> io::Result<T> + Send + 'static,
+        done: impl FnOnce(&Self, io::Result<T>) + Send + 'static,
+    ) {
+        let system = self.shell.clone();
+        self.send(Order::Library(Box::new(move |history| {
+            let history = history.as_mut();
+            let result = history
+                .map_err(|error| io::Error::other(error.to_string()))
+                .and_then(apply);
+            system.post(move || S::with(|captures| done(captures, result)));
+        })));
+    }
+
+    fn library_command(&self, command: Command) {
+        match command {
+            Command::Focused => self.look_at_cloud(),
+            Command::Retry => self.read_cloud(),
+            Command::Connect => self.connect_library(),
+            Command::Settings => self.shell.show_general(),
+            Command::CleanUp(what) => {
+                self.shell
+                    .present(move |captures| captures.ask_to_clean(what));
+            }
+            Command::Open(id) => self.open_editor(Some(id)),
+            Command::Browse(url) => self.open_link(&url),
+            Command::Look(id, size) => self.look(id, size),
+            Command::Upload(revisions) => self.upload_all(revisions),
+            Command::Download(ids) => self.download(&ids),
+            Command::Cancel(keys) => {
+                for key in keys {
+                    match key {
+                        Key::Local(id) => {
+                            let cancelled = self.uploads.borrow_mut().edited(id);
+                            if let Some(place) = self.place(id).filter(|_| cancelled) {
+                                place.tell(Status::Failed("Upload cancelled"));
+                            }
+                        }
+                        Key::Cloud(id) => self.stop_download(&id),
+                    }
+                }
+                self.report();
+            }
+            Command::CopyLinks(links) => {
+                let (change, count) = (self.shell.change(), links.len());
+                self.current_links(links, move |captures, links| {
+                    if links.len() < count {
+                        let why = "Copy, Save or close its window first.".into();
+                        return captures.shell.fail("A capture changed.", why);
+                    }
+                    match captures.shell.replace(change, urls(&links)) {
+                        Ok(_) => captures.compare_links(),
+                        Err(why) => captures.shell.fail("Could not copy the link.", why),
+                    }
+                });
+            }
+            Command::Copy(revisions) => self.copy_items(revisions),
+            Command::Save(revisions) => self.look_up(
+                move |history| snapshots(history, revisions),
+                |captures, items| match items {
+                    Ok(items) => {
+                        for item in items {
+                            captures.save(Revision::from(&item.item), item.snapshot);
+                        }
+                    }
+                    Err(error) => captures
+                        .shell
+                        .fail("Could not save the selection.", error.to_string()),
+                },
+            ),
+            Command::Drag(gesture, revisions) => self.look_up(
+                move |history| snapshots(history, revisions),
+                move |captures, items| {
+                    if let Some(library) = captures.library()
+                        && let Some(items) = captures.unchanged(NOT_DRAGGED, items)
+                    {
+                        library.update(|library| library.drag_files(gesture, items));
+                    }
+                },
+            ),
+            Command::Show(ids) => self.show_files(ids),
+            Command::Keep(ids, keep) => self.look_up(
+                move |history| history.keep(&ids, keep),
+                |captures, kept| {
+                    if let Err(error) = kept {
+                        let what = "Could not change how long the captures stay.";
+                        captures.shell.fail(what, error.to_string());
+                    }
+                    captures.refresh_library();
+                },
+            ),
+            Command::Delete(ids, rows) => self.ask_about(ids, rows),
+            Command::DeleteLinks { links, older } => {
+                self.shell
+                    .present(move |captures| captures.ask_to_delete_links(links, older));
+            }
+            Command::Thumbnails(..) => unreachable!("sent to the thread"),
+        }
+    }
+
+    /// First what is here of it, then the picture itself; a video stays at its first one.
+    fn look(&self, id: String, size: PixelSize) {
+        let list = self.list();
+        let row = list.rows.iter().find(|row| row.public_id == id).cloned();
+        let Some((row, folder)) = row.zip(self.sync.borrow().folder.clone()) else {
+            return;
+        };
+        let client = self.uploads.borrow().credentials().map(Client::new);
+        let system = self.shell.clone();
+        thread::spawn(move || {
+            let show = |image: Option<Image>, whole| {
+                let id = row.public_id.clone();
+                system.post(move || {
+                    S::with(|captures| {
+                        if let Some(library) = captures.library() {
+                            library.update(|library| library.looked(&id, image, whole));
+                        }
+                    });
+                });
+            };
+            let whole = row.extension() != Some("mp4");
+            show(
+                small::<S>(&folder, &row.public_id, client.as_ref(), size).image,
+                !whole,
+            );
+            let (Some(client), Some(kind)) = (client.filter(|_| whole), row.extension()) else {
+                return;
+            };
+            let file = folder.join(format!("{}-look.{kind}", row.public_id));
+            let got = fetch(&client, &row, &file, &Default::default(), |_| {});
+            show(
+                got.ok().and_then(|()| S::thumbnail(&file, size).image),
+                true,
+            );
+            let _ = fs::remove_file(file);
+        });
+    }
+
+    /// `None`: the user is told.
+    fn unchanged(
+        &self,
+        what: &'static str,
+        items: io::Result<Vec<UploadItem>>,
+    ) -> Option<Vec<UploadItem>> {
+        match items {
+            Ok(items) if items.iter().all(|one| self.shows(&one.item)) => return Some(items),
+            Ok(_) => self.shell.fail(
+                "A capture changed.",
+                "Copy, Save or close its window first.".into(),
+            ),
+            Err(error) => self.shell.fail(what, error.to_string()),
+        }
+        None
+    }
+
+    /// One picture as an image, everything else as files.
+    fn copy_items(&self, revisions: Vec<Revision>) {
+        let Some(change) = self.shell.clear(self.shell.change()) else {
+            return self
+                .shell
+                .fail(NOT_COPIED, "Another application uses the clipboard.".into());
+        };
+        self.compare_links();
+        self.look_up(
+            move |history| snapshots(history, revisions),
+            move |captures, items| {
+                let Some(items) = captures.unchanged(NOT_COPIED, items) else {
+                    return;
+                };
+                let is_png = |one: &UploadItem| {
+                    let kind = one.snapshot.extension();
+                    kind.is_some_and(|kind| kind == "png")
+                };
+                if items.len() == 1 && is_png(&items[0]) {
+                    let shell = captures.shell.clone();
+                    let claim = shell.claim_at(change);
+                    let copy = move |_: &mut History| {
+                        let png = fs::read(&items[0].snapshot)?;
+                        let (image, scale) = shell.decode(&png)?;
+                        shell
+                            .copy(claim, &image, scale, Arc::new(png), Change::default())
+                            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+                    };
+                    return captures.look_up(copy, |captures, copied: io::Result<()>| {
+                        if let Err(error) = copied {
+                            captures.shell.fail(NOT_COPIED, error.to_string());
+                        }
+                    });
+                }
+                let files = items.iter().map(|one| one.snapshot.clone()).collect();
+                if let Err(why) = captures.shell.replace(change, Clip::Files(files)) {
+                    captures.shell.fail(NOT_COPIED, why);
+                }
+            },
+        );
+    }
+
+    /// `rows`: of files only on the server.
+    fn ask_about(&self, ids: Vec<u64>, rows: Vec<Upload>) {
+        self.look_up(
+            move |history| {
+                let chosen = |item: &&Item| ids.contains(&item.meta.created_at);
+                Ok(history.items().iter().filter(chosen).cloned().collect())
+            },
+            move |captures, items: io::Result<Vec<Item>>| {
+                captures.shell.present(move |captures| match items {
+                    _ if captures.library().is_none() => {}
+                    Ok(items) if items.is_empty() && rows.is_empty() => captures.refresh_library(),
+                    Ok(items) => captures.delete(&items, rows),
+                    Err(error) => captures
+                        .shell
+                        .fail("Could not delete the selection.", error.to_string()),
+                });
+            },
+        );
+    }
+
+    fn links(&self, items: &[Item]) -> Links {
+        let owner = self.uploads.borrow().owner();
+        let owns = |link: &Upload| owner.as_ref().is_some_and(|owner| owner.owns(link));
+        let all = || items.iter().flat_map(|item| &item.meta.uploads);
+        Links {
+            ours: all().any(owns).then(|| owner.as_ref().unwrap().name()),
+            others: all().any(|link| !owns(link)),
+        }
+    }
+
+    fn ask_to_clean(&self, what: CleanUp) {
+        let CleanUp {
+            safe,
+            only,
+            ending,
+            frees,
+        } = what;
+        let count = safe.len() + only.len();
+        let bin = S::PLATFORM.bin();
+        let mut details = Vec::new();
+        if !safe.is_empty() {
+            details.push(format!(
+                "{} in the cloud too: erased here once the server confirms it, {} free. Links \
+                 keep their dates.",
+                safe.len(),
+                size_text(frees[0])
+            ));
+        }
+        if !only.is_empty() {
+            let here = only.len() - ending;
+            let ending = (ending > 0).then(|| format!("{ending} in the cloud for some days only"));
+            let here =
+                (here > 0).then(|| format!("{here} only here or with edits that are only here"));
+            let what: Vec<_> = ending.into_iter().chain(here).collect();
+            details.push(format!(
+                "{}: to the {bin}, {} free when it is emptied.",
+                what.join(", "),
+                size_text(frees[1])
+            ));
+        }
+        details.push("Files you saved elsewhere stay.".into());
+        let asked = self.shell.ask(&Question {
+            title: match count {
+                1 => "Remove this capture from this computer?".into(),
+                count => format!("Remove {count} captures from this computer?"),
+            },
+            details: details.join("\n\n"),
+            act: "Remove Here",
+            more: None,
+            leave: "Cancel",
+            careful: true,
+        });
+        if asked {
+            self.clean(safe, only);
+        }
+    }
+
+    pub(crate) fn cleaned(&self, freed: io::Result<Freed>) {
+        self.refresh_library();
+        let said = match freed {
+            Ok(Freed {
+                erased,
+                trashed,
+                left,
+            }) => {
+                let bin = S::PLATFORM.bin();
+                let erased = (erased > 0).then(|| format!("{} freed", size_text(erased)));
+                let trashed = (trashed > 0).then(|| format!("{trashed} in the {bin}"));
+                let left = (left > 0).then(|| format!("{left} not removed"));
+                let all: Vec<_> = [erased, trashed, left].into_iter().flatten().collect();
+                all.join(" · ")
+            }
+            Err(error) => {
+                return self.shell.fail("Nothing was removed.", error.to_string());
+            }
+        };
+        if let Some(library) = self.library() {
+            library.update(|library| library.cleaned(said));
+        }
+    }
+
+    /// `older`: only those of earlier versions.
+    fn ask_to_delete_links(&self, links: Vec<Upload>, older: bool) {
+        let one = links.len() == 1;
+        let title = match (older, one) {
+            (true, true) => "Delete the older link?".into(),
+            (true, false) => format!("Delete {} older links?", links.len()),
+            (false, true) => "Delete this link?".into(),
+            (false, false) => format!("Delete {} links?", links.len()),
+        };
+        let mut details = String::from(if one {
+            "Others can no longer open it, and it does not come back."
+        } else {
+            "Others can no longer open them, and they do not come back."
+        });
+        details.push_str(if older {
+            " The link of the present version stays."
+        } else {
+            " Captures on this computer stay."
+        });
+        let asked = self.shell.ask(&Question {
+            title,
+            details,
+            act: if one { "Delete Link" } else { "Delete Links" },
+            more: None,
+            leave: "Cancel",
+            careful: true,
+        });
+        if asked {
+            self.order_deletion(links);
+        }
+    }
+
+    fn delete(&self, items: &[Item], rows: Vec<Upload>) {
+        let ids: Vec<_> = items.iter().map(|item| item.meta.created_at).collect();
+        let now = self.list().time(now());
+        let live = |link: &Upload| link.expires_at > now;
+        let linked = items.iter().filter(|item| !item.meta.uploads.is_empty());
+        let loss = Loss {
+            linked: linked.clone().count(),
+            live: linked
+                .clone()
+                .all(|item| item.meta.uploads.iter().any(live)),
+            links: self.links(items),
+            edits: items.iter().any(|item| !self.shows(item)),
+            upload: ids.iter().any(|id| self.uploads.borrow().uploading(*id)),
+            trim: ids.iter().any(|id| self.trimming(*id)),
+            elsewhere: rows.len(),
+        };
+        let question = deletion(S::PLATFORM, ids.len(), &loss);
+        let answer = question.map_or(Answer::Act, |question| self.shell.choose(&question));
+        if answer == Answer::Leave {
+            return;
+        }
+        if answer == Answer::More {
+            self.delete_links(ids.clone(), rows);
+        } else if ids.is_empty() {
+            return self.order_deletion(rows);
+        }
+        for &id in &ids {
+            self.uploads.borrow_mut().edited(id);
+            if let Some(editor) = self.editors.get(id) {
+                editor.close();
+            }
+            if let Some(trim) = self.trimmers.get(id) {
+                trim.close();
+            }
+        }
+        let done = |deleted: io::Result<()>| {
+            S::with(|captures| {
+                captures.refresh_library();
+                if let Err(error) = deleted {
+                    captures
+                        .shell
+                        .fail("Some captures could not be deleted.", error.to_string());
+                }
+            });
+        };
+        self.send(Order::Delete(ids, Box::new(done)));
+    }
+}
+
+/// Captures to go from this computer.
+pub(crate) fn urls(links: &[Upload]) -> Clip {
+    let urls: Vec<_> = links.iter().map(|link| link.url.as_str()).collect();
+    Clip::Text(urls.join("\n"))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CleanUp {
+    /// In the cloud too.
+    pub safe: Vec<Revision>,
+    pub only: Vec<Revision>,
+    /// How many of `only` the server has too, but not for long.
+    pub ending: usize,
+    /// Bytes: of `safe`, of `only`.
+    pub frees: [u64; 2],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// The window has the keyboard.
+    Focused,
+    /// Of the reading of the list.
+    Retry,
+    Connect,
+    /// Where the time is that captures stay.
+    Settings,
+    CleanUp(CleanUp),
+    Open(u64),
+    Browse(String),
+    Look(String, PixelSize),
+    Copy(Vec<Revision>),
+    Save(Vec<Revision>),
+    /// The revision: of a capture here.
+    CopyLinks(Vec<(Option<Revision>, Upload)>),
+    Upload(Vec<Revision>),
+    Download(Vec<String>),
+    /// What is under way.
+    Cancel(Vec<Key>),
+    Drag(u64, Vec<Revision>),
+    Show(Vec<u64>),
+    /// Whether their time never ends.
+    Keep(Vec<u64>, bool),
+    /// Captures here, and files only on the server.
+    Delete(Vec<u64>, Vec<Upload>),
+    DeleteLinks {
+        links: Vec<Upload>,
+        older: bool,
+    },
+    Thumbnails(PixelSize, Vec<(Picture, Option<PathBuf>)>),
+}
+
+#[cfg(test)]
+mod tests;

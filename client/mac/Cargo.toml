@@ -1,0 +1,36 @@
+[package]
+name = "papershot-mac"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+build = "../core/build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+papershot-core = { path = "../core" }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVAsset", "AVAssetExportSession", "AVAssetImageGenerator", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVAssetWriter", "AVAssetWriterInput", "AVAudioSettings", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerLayer", "AVVideoComposition", "AVVideoSettings", "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video", "objc2-quartz-core"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime", "CMTimeRange", "objc2-core-audio-types", "objc2-core-video"] }
+objc2-core-text = "0.3"
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-foundation = "0.3"
+objc2-image-io = "0.3"
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CAAnimation", "CADisplayLink", "CALayer", "CAMediaTiming", "CAShapeLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["SCShareableContent", "SCScreenshotManager", "SCStream", "block2", "dispatch2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
+
+# An invented application for l2/update.sh.
+[[example]]
+name = "update"
+path = "l2/update.rs"

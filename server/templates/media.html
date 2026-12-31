@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% import "space.html" as space_bar %}
+{% block title %}Library · {{ name }}{% endblock %}
+{% block body %}
+{% include "header.html" %}
+<main class="library">
+  {% if items.is_empty() %}
+  <div class="empty">
+    <h1>{% if !paged %}Nothing here yet{% else %}No files here{% endif %}</h1>
+    {% if newcomer %}
+    <p>Pictures and recordings you upload from the app appear here.</p>
+    <p class="get-app"><a class="button" href="/devices">Get the app</a></p>
+    <p>macOS, Windows, Linux</p>
+    {% else if !paged %}
+    <p>Take a picture in the app and press Upload: it appears here.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if space.used > 0 || space.limit.is_some() %}
+  <div class="space{% if space.is_full() %} full{% endif %}">
+    <p>{% if space.is_full() %}<b>{{ space.text() }}: your space is full.</b> New uploads are refused. Delete files here, or ask an administrator for more.{% else %}{{ space.text() }}{% if space.limit.is_none() %} used{% endif %}{% endif %}</p>
+    {% if space.is_near() %}{% call space_bar::bar(space) %}{% endcall %}{% endif %}
+  </div>
+  {% endif %}
+
+  <ul class="grid">
+    {% for (item, poster) in items %}
+    <li class="card">
+      <a class="picture" href="/m/{{ item.public_id }}" title="{{ item.file_name }}">
+        {% if *poster %}
+        <img src="/f/{{ item.public_id }}/poster" alt="" loading="lazy" decoding="async">
+        {% else if item.content_type == "video/mp4" %}
+        <video src="/f/{{ item.public_id }}#t=0.1" preload="metadata" muted playsinline></video>
+        {% else %}
+        <img src="/f/{{ item.public_id }}" alt="" loading="lazy" decoding="async">
+        {% endif %}
+        {% if item.content_type != "image/png" %}<span class="kind">{% if item.content_type == "image/gif" %}GIF{% else %}Video{% endif %}</span>{% endif %}
+      </a>
+      <input type="checkbox" form="delete" name="id" value="{{ item.public_id }}" autocomplete="off" aria-label="Select {{ item.file_name }}">
+      <div class="caption">
+        <span title="{{ item.file_name }}">{{ self::moment(item.created_at, "time")|safe }} <span>· {{ crate::admin::size(item.size_bytes) }}</span></span>
+        <button class="quiet{% if item.soon(now) %} soon{% endif %}" popovertarget="expiry-{{ item.public_id }}">{{ self::until(item.expires_at)|safe }}</button>
+        <button class="quiet" data-copy="{{ base_url }}/m/{{ item.public_id }}">Copy link</button>
+      </div>
+      <form popover id="expiry-{{ item.public_id }}" method="post" action="/library/{{ item.public_id }}/expiry{{ query }}" data-live>
+        <h2>{{ item.file_name }}</h2>
+        <p>Keep for</p>
+        <div class="choices">
+          {% for (days, label) in choices %}
+          <button name="days" value="{{ days }}"{% if item.lasts(**days, now) %} aria-current="true"{% endif %}>{{ label }}</button>
+          {% endfor %}
+        </div>
+        <hr>
+        <button class="danger" formaction="/library/delete{{ query }}" name="id" value="{{ item.public_id }}">Delete now</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+
+  {% if let Some(older) = older %}
+  <p class="more"><a class="button" href="{{ older }}">Older</a></p>
+  {% endif %}
+
+  <div class="bar selection" hidden>
+    <button class="quiet" type="reset" form="delete" aria-label="Clear the selection">✕</button>
+    <span class="count" role="status"><span data-count></span> selected</span>
+    <button type="button" data-all>{% if paged || older.is_some() %}All on this page{% else %}Select all{% endif %}</button>
+    <button class="danger" popovertarget="delete">Delete</button>
+  </div>
+
+  {# Ticks restored by a reload would land on other files once the list has moved. #}
+  <form popover id="delete" method="post" action="/library/delete{{ query }}" autocomplete="off" data-live>
+    <h2>Delete the selected files?</h2>
+    <p>Their links stop working. This cannot be undone.</p>
+    <div class="row">
+      <button type="button" popovertarget="delete" popovertargetaction="hide" autofocus>Cancel</button>
+      <button class="danger">Delete<span data-count></span></button>
+    </div>
+  </form>
+</main>
+{% endblock %}

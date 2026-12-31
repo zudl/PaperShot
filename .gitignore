@@ -1,0 +1,14 @@
+.DS_Store
+.idea/
+.vscode/
+
+/client/target/
+/client/branding.env
+
+/server/target/
+/server/.env
+/server/Data/
+/server/LICENSE
+/server/THIRD_PARTY.md
+/THIRD_PARTY.md
+

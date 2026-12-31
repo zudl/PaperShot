@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!THIRD_PARTY.md
+!src
+!migrations
+!templates
+!assets

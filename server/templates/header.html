@@ -1,0 +1,10 @@
+<header class="bar">
+  <strong class="mark">{{ name }}</strong>
+  <nav>
+    <a href="/library"{% if page == "media" %} aria-current="page"{% endif %}>Library</a>
+    <a href="/devices"{% if page == "devices" %} aria-current="page"{% endif %}>Devices</a>
+    {% if admin %}<a href="/admin"{% if page == "server" %} aria-current="page"{% endif %}>Admin</a>{% endif %}
+  </nav>
+  <span class="who" title="{{ email }}">{{ email }}</span>
+  <form method="post" action="/auth/logout"><button>Sign out</button></form>
+</header>

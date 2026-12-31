@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Admin · {{ name }}{% endblock %}
+{% block body %}
+{% include "header.html" %}
+<main class="server">
+  {% include "tabs.html" %}
+  <section>
+    <h2>Find a file by its link</h2>
+    <form class="find" method="post" action="/admin/find"><input name="what" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Link" placeholder="Paste the link" required><button>Find</button></form>
+    {% match answer %}
+    {% when Answer::Found with (file) %}
+    <div class="found">
+      <div>
+        <b><a href="/admin/people/{{ file.account }}">{{ file.owner }}</a></b>
+        <small>{{ KINDS[file.kind].0 }}, {{ self::size(file.bytes) }} · Uploaded {{ self::moment(file.uploaded_at, "minute")|safe }} · Link ends {{ self::moment(file.expires_at, "day")|safe }}</small>
+      </div>
+      <button class="danger" popovertarget="delete">Delete…</button>
+    </div>
+    <form popover id="delete" method="post" action="/admin/files/{{ file.id }}/delete">
+      <h2>Delete this file?</h2>
+      <p>A {{ KINDS[file.kind].0 }} of {{ file.owner }}, {{ self::size(file.bytes) }}. The link stops working at once. A preview that a chat has kept can stay there. This cannot be undone.</p>
+      <div class="row">
+        <button type="button" popovertarget="delete" popovertargetaction="hide" autofocus>Cancel</button>
+        <button class="danger">Delete</button>
+      </div>
+    </form>
+    <p>The picture and its name are not shown here.</p>
+    {% when Answer::Deleted with (file) %}
+    <p class="well" role="status"><b>Deleted.</b> The link opens nothing any more. The file was of <a href="/admin/people/{{ file.account }}">{{ file.owner }}</a>: tell them, the server does not.</p>
+    {% when Answer::Nothing %}
+    <p role="status">No file under this link: expired, deleted already, or never here.</p>
+    {% when Answer::Foreign %}
+    <p role="status">This is no whole link of a file here. The links start with {{ addresses.join(" or ") }}.</p>
+    {% endmatch %}
+  </section>
+</main>
+{% endblock %}

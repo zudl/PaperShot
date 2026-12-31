@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>papershot-mac</string>
+    <key>CFBundleIconFile</key>
+    <string>app</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>The microphone is used when you enable it for a recording.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Your screen is captured for screenshots and recordings.</string>
+</dict>
+</plist>

@@ -1,0 +1,13 @@
+name: papershot
+services:
+  server:
+    image: ${PAPERSHOT_IMAGE:-ghcr.io/zudl/papershot:latest}
+    user: ${PAPERSHOT_USER:-1000:1000}
+    env_file: .env
+    environment: { PORT: "9023", PAPERSHOT_DATA: /data, PAPERSHOT_CLIENT: /client }
+    ports:
+      - "127.0.0.1:${PORT:-9023}:9023"
+    volumes:
+      - ${PAPERSHOT_DATA_DIR:-./Data}:/data
+      - ${PAPERSHOT_CLIENT_DIR:-./Client}:/client:ro
+    restart: unless-stopped

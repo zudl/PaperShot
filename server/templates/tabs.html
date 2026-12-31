@@ -1,0 +1,5 @@
+<nav class="tabs" aria-label="Admin">
+  <a href="/admin"{% if tab == "overview" %} aria-current="page"{% endif %}>Overview</a>
+  <a href="/admin/people"{% if tab == "people" %} aria-current="page"{% endif %}>People</a>
+  <a href="/admin/system"{% if tab == "system" %} aria-current="page"{% endif %}>Server</a>
+</nav>

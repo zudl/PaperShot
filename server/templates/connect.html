@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Connect · {{ name }}{% endblock %}
+{% block body %}
+<main class="panel">
+  <h1>Connect this computer?</h1>
+  <dl>
+    <dt>App</dt><dd>{{ device }}</dd>
+    <dt>Account</dt><dd>{{ email }}</dd>
+  </dl>
+  <p>It will upload to your account for 90 days. Continue only if you just pressed Connect in the app.</p>
+  <form method="post" action="/connect">
+    <input type="hidden" name="port" value="{{ port }}">
+    <input type="hidden" name="state" value="{{ state }}">
+    <input type="hidden" name="challenge" value="{{ challenge }}">
+    <input type="hidden" name="device" value="{{ device }}">
+    <a class="button" href="/library">Cancel</a>
+    <button class="primary">Connect</button>
+  </form>
+</main>
+{% endblock %}

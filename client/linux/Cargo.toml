@@ -1,0 +1,50 @@
+[package]
+name = "papershot-linux"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+build = "../core/build.rs"
+
+[lints]
+workspace = true
+
+[lib]
+name = "papershot_linux"
+
+[[bin]]
+name = "papershot"
+path = "src/main.rs"
+
+# The only one with GStreamer in it: what a recording loads goes with this process.
+[[bin]]
+name = "papershot-media"
+path = "src/bin/media/main.rs"
+
+# Recording and playing in the bed of l2.
+[[example]]
+name = "l2-media"
+path = "l2/media.rs"
+
+[dependencies]
+papershot-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cairo-rs = "0.22.11"
+gio = "0.22.11"
+glib = "0.22.11"
+glib-unix = "0.22.8"
+gstreamer = "0.25.4"
+gstreamer-app = "0.25.2"
+gstreamer-video = "0.25.4"
+jpeg-encoder = "0.7.1"
+libc = "0.2.192"
+pango = { version = "0.22.9", features = ["v1_44"] }
+pangocairo = "0.22.9"
+pipewire = "0.10.1"
+png = "0.18.1"
+x11rb = { version = "0.14.0", features = ["cursor", "randr", "render", "shape", "shm", "xfixes", "xinput", "xkb", "xtest"] }
+xkbcommon = "0.9.0"
+zune-core = "0.5"
+zune-jpeg = "0.5.19"

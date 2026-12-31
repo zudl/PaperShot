@@ -1,0 +1,136 @@
+# Client
+
+## Crates
+
+| Crate (`client/<dir>`) | Forbidden |
+|---|---|
+| `core` (`papershot-core`): state, rules, painting | OS calls, `cfg(target_os)` |
+| `mac` (`papershot-mac`), `win` (`papershot-win`), `linux`: what the OS does | product logic |
+
+- `Canvas` on CoreGraphics / Direct2D. Even-odd, round caps and joins, y down. `Image` = sRGB BGRA8 premultiplied, tight rows.
+- Linux: `docs/linux.md`.
+- `Surface` = state + `paint` + `event` → effects. Only the state in `core` calls the shell, through `Shell` traits, one type per system (`settings` apart).
+- Redaction: colours only from pixels at the edges of redacted areas, never under them or outside the crop; none left: solid. `Source::clean` replaces pixels before any scaling, for screen and export.
+- `Document::canvas` grows around marks more than half a stroke outside the crop or capture, 8 pt margin. `fit_canvas` shares the undo step, never on a live selection. White padding unless the capture is transparent. Cropped pixels stay hidden. Area limit: the larger of 60 MP and twice the base. Redactions and spotlights never widen it.
+- `Document::paint` = screen only.
+- `tools::Annotator`: `document()` includes unfinished text; `escape` = `None` → may close.
+- Windows paints into DXGI flip-model swap chains: older ones and `ID2D1HwndRenderTarget` can stay blank (`DXGI_STATUS_OCCLUDED`). `WM_CLOSE` asks `Surface::close`; `Host::close` does not.
+- A ScreenCaptureKit callback never waits for another (deadlock).
+- `swift client/mac/scripts/icons.swift` makes `.icns`, `client/win/icons.res`.
+
+## Overlay
+
+- `core/overlay::Overlay` = selection on the frozen frame of 1 monitor; `core/overlay::Selection` = all of them, one closes, all close. Click = moved < 3 pt, targets the front window under the pointer, none: the monitor.
+- macOS window click: desktop-independent ScreenCaptureKit image with shadow and alpha. Fallback: frozen crop. Previous area: window frame. Annotation, recording: screen areas. PNG keeps alpha, TIFF is on white. Windows: `capture/window`: WGC of it and what it owns, own shadow; HDR, no answer: frozen crop. Redaction skips alpha-zero samples.
+- Main thread hung 10 s under it: abort. Dialogs: `app::present`, after the selection.
+- Windows: a captured texture is drawn on its capture device; `GraphicsCaptureItem` cached until `WM_DISPLAYCHANGE`; D3D devices go with their windows.
+
+## Annotating, Editor
+
+- Screenshots open from memory with the keyboard. Drop keys held or pressed before focus. The next capture replaces only an untouched window that opened itself.
+- With `ToolSettings` a chosen area is annotated (`Command::Annotating`: other monitors rest), its handles work under every tool. Every output ends it: `Command::Finish`, document in pixels of the area, then in the history. `Esc` ends text, crop, selection, then discards.
+- One Editor per item. Stored on output, focus loss, closing (hidden until the writer answers, back on failure). Enter returns focus after filling the clipboard. Drag waits for edits, hides the window, closes on drop.
+- Edited pixels leave through `draw` in `core/history/writer`; unchanged: output reused.
+- Drawing a crop applies it on release. In the Editor a handle change waits for Crop, Enter, another tool, output, drag, close; Esc and undo drop it.
+- Output: at most 60 MP and 16384 a side (or the picture's own). Its lock closes with the sizes.
+- `Stretch`: in other proportions marks follow points; text, widths take the lesser scale.
+- `Event::Scroll::notches` = a wheel: macOS without phases, Windows by the input source, unknown: whole 120s. Else fingers.
+- One colour, width, opacity except for the highlighter; text: own size. No opacity for redactions and spotlights. Marks fade as one `Canvas` group.
+- `core/slip`: progress fills the Upload button, then a strip under it tells the result. «Copied» only while the clipboard is at its receipt, compared (`Command::CheckLink`) at first sight, on focus and hover; else it offers Copy (`copy_link`: the link shown, never an upload). A copied link leaves after 5 s, not under the pointer; the rest stays. An edit sends it back, and `Esc` when it would close the window. Over a player: `Command::Cover`, the shell cuts it out.
+- `Effect::Animate` → one `Event::Frame`; the display clock runs only between. Hidden, no animations: `Duration::MAX`.
+- Tool settings: only what a surface changed is stored (`ToolSettings::merge`). A rebind reaches open Editors.
+- Widths: points in settings and the toolbar (`Annotator::density`), pixels in a document.
+
+## Capture
+
+- macOS: one `SCScreenshotManager` frame per display. Include own windows except bar and outline of a running recording, shown from its first picture.
+- Windows: one WGC frame per monitor; HDR scRGB float / SDR white, clamped, to sRGB. Bar and outline: display affinity.
+
+## Recording
+
+- `Encoding`, on every system: the rate is only a ceiling, a quantizer floor ends refinement, whole pictures after 10 s.
+- `meta.json` last. On stop, or at the start after a kill, `file::whole`: both sounds mixed into one track (players take only the first), index first. Failed: kept for the next start. Nothing to play: deleted.
+- macOS: source timeline, else the clock; last frame repeated, missing sound silent up to 1 s behind (the encoder ignores gaps). A microphone without samples for 3 s ends recording.
+- `file::Feed` never blocks; full → ends with a message. After the end nothing is admitted, later queued samples dropped (privacy). System sound is converted to one layout: `AVAssetWriter` fails when it changes. One recording until its file is in history; clipboard claimed at Stop, not emptied (`Claim::later`); tray «saving…».
+- Stream error, full disk, display gone, sleep: file kept, reason shown. Quit finishes first, exports too; the folder within 5 s.
+- No capture before Record. Windows: one opaque window per control (swap chains lack transparency), layered ones for shade and border.
+- Starts once setup windows and menus are gone. Frames are held under a pressed Stop, tray menu, confirmation; Stop counts from there.
+- Windows `recorder::record`: one monitor, physical desktop pixels, new file. WGC → D3D11 crop/scale/NV12 →
+  MF H.264 (narrow range; matrix by height, as players guess: no tag reaches the file), fixed-rate repeats on idle, 2 s fragments. Stop remuxes with `moov` first;
+  sample readback failure preserves fragments. WASAPI mixes the initial default render endpoint and selected mic to
+  QPC-aligned stereo 48 kHz AAC; no output, or lost midway: told once, recording goes on. GIF uses shared writer.
+- Handles snap to sample boundaries, exclusive end. Exported on outputs, tab, closing, one by one, each its own cut. Uncut = the original file.
+- Trim of an MP4: samples as they are at a sync start, else encoded again (no hidden frame before the cut stays), as Balanced; index first. ~40 ms of sound outside the cut may stay. GIF: whole frames and delays, first kept frame composited.
+- Windows player: `IMFMediaEngine` in a disabled child window, shown at its first frame; without a sound output only muted, else no picture.
+
+## Clipboard, drag
+
+- Copy: PNG + bitmap. macOS uses 72 dpi × scale and `host::Claim`: empty on acceptance, fill on completion unless superseded. Windows: `exchange::Claim`, same; `CF_DIBV5` and 96 dpi PNG: Paint keeps dimensions at any scale. A recording: file reference only.
+- Written by captures and Copy, never edits, trims. A link asked for replaces the copy at the same count.
+- Drag: history file as one item carrying file URL (`CF_HDROP` on Windows) + PNG + bitmap; no promises. Failed copy → `CopyFailed`, the rest of the effect batch is dropped.
+
+## Library
+
+- Copy claims at the gesture; one screenshot as image, else files.
+- Show in Finder / Explorer: saved files of the present version, else one snapshot: never the only file, they may move it.
+- Delete, retention: the item goes to the Trash (Recycle Bin asks before what it does not take), saved files stay; refused: retention tries again. Delete asks for several items, links, unsaved edits, uploads, trims. `Meta::keep`: no retention.
+- `core/cloud::List` = all live files of the account, read whole or not at all: when the window opens, gets the keyboard (at most each 30 s), after uploads, deletions. No answer: the last one, with its age. Another account or none → list and small pictures deleted, late answers dropped.
+- `History::sync`: the server decides over links known before the reading: dates changed, missing ones forgotten. A card = item, or row without one.
+- Uploads only by Upload. One press = one batch: links copied at its end, unless the clipboard changed. `current_links`: only of a revision still shown. Links end by the server's clock (`List::time`).
+- Download: `cloud/<id>-new.*`, size and SHA-256 checked, then `History::bring`, with the link if the latest list has it: new id, so retention begins; `uploadedAt` is shown.
+- Erased for good only here (`history::remove`): a list read for this act, of the link's account, has the file's SHA-256 for > 7 more days; chosen revision; no original or cut. Else Trash. Clean-up reads for itself; retention erases only with a reading. Kept, in use: stays.
+- Links go only by Delete Here and in Cloud, Delete Link(s), on their own thread; 404 = deleted. Failure: Try Again. Of another account: stay.
+
+## Local data
+
+`~/Library/Application Support/<folder>`, `%LOCALAPPDATA%\<folder>`; `<folder>` = `brand::FOLDER`, one process each: macOS `lock`, Windows mutex.
+
+```
+settings.json                              `settings::Settings`
+reserve.json                               `upload::ways::Known`
+history/<id>/<time>.png|mp4|gif            screenshot output or original recording
+history/<id>/<rev>/<time>.png|mp4|gif      snapshot hard link (`Item::snapshot`; of a trim in `<rev>-shared`) or immutable trim export
+history/<id>/original.png                  pre-edit screenshot, local only
+history/<id>/meta.json                     `history::Meta` (fixture in `client/core/testdata/meta.json`)
+history/<id>/export.json                   `saved::Export`, of the last Save
+cloud/list.json, cloud/<id>.jpg            `cloud::List`, small pictures
+```
+
+- `<id>`: epoch ms, only the folder's name. First capture: clipboard, media file, then `meta.json`; a download: `meta.json` first.
+- Atomic renames in order: `meta.json` with new `rev` → output → `outputRev`. At start `rev != outputRev` is rendered first. Annotated first save: `original.png` before metadata. An original alone is deleted.
+- `core/saved`: only Save writes to the person's folder, the snapshot of its own revision, off the main thread, one at a time; Quit is refused meanwhile. Its last file still ours (size, SHA-256) → replaced; else a new number.
+- Trim: exported and synced off the writer with a `Hold`; the writer clears an unpublished next revision, moves the file in, selects it in `meta.json` with one rename. Reset selects the original under a new revision.
+- Only `core/history/writer` changes the rest, upload metadata too. Windows PNGs carry no scale.
+- `format` in `meta.json`, `settings.json`: raised when an older app would lose something. Higher: capture shown, copied, never opened, written, expired; settings read only, told once. Other files: caches, unreadable = empty.
+- Start: index loaded, temp files swept; item without a readable `meta.json` is rebuilt from its output (MP4 and GIF finished first; it, `original.png` → `*.kept`, never shown: redactions lost). Retention runs at start, on change, at captures; skips a living `history::Hold`.
+
+## Settings
+
+- `core/settings::State` owns the file, atomically. Bad fields spoil no other; `tools` is one. retentionDays: absent 180, invalid or settings unreadable 365.
+- Folders (`saveTo`): default `<name>` in the system's Pictures, Videos (GIF too), made when needed; chosen ones never.
+- Start at login: once for new installations (no data folder) in Applications, Programs or `/usr`; elsewhere `loginDue` waits.
+- Windows questions: `TaskDialogIndirect`, so every manifest has common controls 6. Hotkeys, tray rest under one. Session end saves; uploads block it.
+- Account: token, `accountId`, email (only shown) by server key in `sign-in.json` (0600, macOS: no backups), Windows a generic credential (`<folder>:<key>`); Disconnect deletes it.
+
+## Upload
+
+- Server precedence: `PAPERSHOT_BASE_URL`, Settings, built-in. `brand::PRESET` is written into empty settings: updates lack it. Invalid server settings: no fallback. Saved after `GET /server`. Links, list, sign-in are bound to `serverKey`, proven for the address (`ways::identify`), and `accountId`. Sign-in uses IPv4 loopback (`docs/server.md`).
+- Without a server the first upload opens Advanced and waits (`needs_server`) for check and sign-in; Cancel, timeout, closing Settings drop it. HTTP 401 clears the session and offers Connect in the window (`captures::Place`: Editor or Trim). A later sign-in alone retries nothing.
+- `upload/ways.rs`: other addresses of the same server, from it (daily, with the token), the user (Advanced, `settings.json`). Twice no answer, a foreign one, or < 64 KiB of a chunk → all others are asked at once; one with a valid `proof` (`docs/server.md`) is used until the main one is back (asked at launch and hourly before an upload); none has one → the upload ends. Each proves itself before a token, the main one once per run (`Ways::ready`).
+- No room (`space_limit`): nothing is sent, a question tells what helps.
+- Poster of a video: first picture, sent after the bytes within 5 s; failures are ignored.
+- One worker, one snapshot at a time; dropped connections resume at the server offset, three times without progress.
+- An edit cancels work for the old revision at once, a cut at the release of its handle. Pending: dropped. Active: stops at a request boundary, one DELETE; the same revision waits. Published before: kept, no link, told. An account change stops it too. Quit asks while uploads or link deletions are outstanding; refused while a trim is saved.
+- Unsaved failure after complete was sent → one DELETE with the job's own token; it fails → `MayBeOnline`, told.
+- After complete, the writer checks `rev == outputRev == Upload.outputRev` and saves the upload before the link is issued. Delivery checks only for a draft (moved Trim handles); an accepted offer asks the history again. An upload after editing creates a new link.
+
+## Updates
+
+Feed and key are compiled in; without, or in a debug build: no check.
+
+- `update-{macos,windows,linux,linux-arm64}.json` + `.minisig`, zip (universal), `.exe`, `.deb`. Checked: signature, edition (id), system, architecture, higher version, size, SHA-256.
+- First check after 60 s, then daily. No answer: `/updates` of the server in use, every address. The first clears `<data>/update`, with the previous copy; replacements wait in its `new`.
+- Settings: one button, the next act (`Updates::step`).
+- `Captures::busy` greys the line; windows close as at Quit. The new copy (`--replace <old> <seals>`) waits for the end of its standard input (held by the old process), compares the seals (code directory hash, SHA-256) of itself and, last, the installed one, exchanges once, starts.
+- `System::replaceable` (another volume than the data, not only this user's, Windows: outside their profile) or `accepts` refuses, or an exchange failed (`--not-updated`): shown, not replaced.
+- Tests: `client/mac/l2/update.sh`, `client/win/l2/update.sh`.
