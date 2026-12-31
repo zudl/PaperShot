@@ -246,6 +246,8 @@ impl State {
     fn face(&self, part: Part) -> Face {
         match part {
             Part::Action("edit.copy") => Face::Primary("Copy".to_owned()),
+            Part::Action("edit.save") => Face::Quiet("Save As…".to_owned()),
+            Part::Action("edit.upload") => Face::Quiet("Upload".to_owned()),
             Part::ApplyCrop => Face::Primary("Crop".to_owned()),
             Part::Percentage => Face::Quiet(format!("{}%", self.style.opacity)),
             Part::Percent(percent) => Face::Quiet(format!("{percent}%")),
@@ -464,7 +466,7 @@ impl Toolbar {
     fn lay_out(&mut self, [left, right]: &[Groups; 2], dock: Dock, measure: &dyn TextMeasure) {
         let theme = self.theme;
         let first = left.iter().flatten().count();
-        let wide = self.line(first, right, (0.0, 0.0), measure);
+        let mut wide = self.line(first, right, (0.0, 0.0), measure);
         let (padding, height) = match dock {
             Dock::Bottom => {
                 let height = theme.px(Self::HEIGHT);
@@ -477,8 +479,18 @@ impl Toolbar {
                 let options = left.last().map_or(0, Vec::len) as f64;
                 let free = theme.px(OPTIONS) - options * theme.px(Theme::CONTROL_HEIGHT);
                 let used = self.line(0, left, (0.0, 0.0), measure);
+                let rest = used + free + theme.px(GROUP_GAP) + 2.0 * padding;
+                if rest + wide + 2.0 * theme.px(MARGIN) > self.surface.width {
+                    // A narrow screen has no room for the words.
+                    for item in &mut self.items[first..] {
+                        if let Part::Action(id @ ("edit.save" | "edit.upload")) = item.part {
+                            item.button.face = Face::Icon(icon(id));
+                        }
+                    }
+                    wide = self.line(first, right, (0.0, 0.0), measure);
+                }
                 let size = Size {
-                    width: used + free + theme.px(GROUP_GAP) + wide + 2.0 * padding,
+                    width: rest + wide,
                     height: theme.px(TOOL_HEIGHT) + 2.0 * padding,
                 };
                 self.panel = place(size, area, self.surface, theme.px(MARGIN), theme.px(40.0));
@@ -724,6 +736,7 @@ impl Toolbar {
                         at: Point::new(rect.x, rect.bottom() + self.theme.px(4.0)),
                         items: choices.iter().map(|(_, title)| title.clone()).collect(),
                         checked,
+                        lines: Vec::new(),
                     }));
                     self.menu = Some(choices);
                 }
@@ -1164,4 +1177,62 @@ fn place(size: Size, area: Rect, surface: Rect, margin: f64, top: f64) -> Rect {
         size.width,
         size.height,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::recording::RecordingCanvas;
+
+    #[test]
+    fn the_overlay_has_words_only_where_the_whole_row_fits() {
+        let measure = RecordingCanvas::default();
+        let shown = |width: f64| {
+            let mut bar = Toolbar::new(Platform::Mac, Rc::new(Keymap::new(Platform::Mac)));
+            let size = Size {
+                width,
+                height: 600.0,
+            };
+            bar.set_view(View {
+                size,
+                ..View::default()
+            });
+            let px = PixelSize {
+                width: 9,
+                height: 9,
+            };
+            let state = State {
+                tool: Tool::Arrow,
+                target: Tool::Arrow,
+                style: ToolStyle {
+                    color: Color::BLACK,
+                    width: 2.0,
+                    dashed: false,
+                    fill: Fill::Outline,
+                    redact: RedactLook::Blur,
+                    opacity: OPAQUE,
+                },
+                waiting: None,
+                output: px,
+                full: px,
+                undo: false,
+                redo: false,
+                window: false,
+                free: false,
+                limited: false,
+                sample: None,
+            };
+            let at = Dock::Beside(Rect::new(width / 2.0, 100.0, 9.0, 9.0));
+            bar.show::<()>(state, at, &measure, &mut Vec::new());
+            let of = |part| bar.items.iter().find(|item| item.part == part).unwrap();
+            let words = matches!(of(Part::Action("edit.save")).button.face, Face::Quiet(_));
+            let slider = of(Part::Width).button.control.rect.width;
+            (words, slider == SLIDER, bar.panel.width)
+        };
+        let (words, whole, needs) = shown(2000.0);
+        assert!(words && whole);
+        assert!(shown(needs + 2.0 * MARGIN).0);
+        let (words, whole, panel) = shown(needs + 2.0 * MARGIN - 1.0);
+        assert!(!words && whole && panel < needs);
+    }
 }

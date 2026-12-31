@@ -426,7 +426,8 @@ impl Title {
         let (left, right) = self.name_room();
         let hint = self
             .hinted()
-            .filter(|_| self.hint_in_row && self.offered.is_none());
+            .filter(|_| self.hint_in_row && self.offered.is_none())
+            .filter(|_| !matches!(self.status, Some(Status::Failed(_))));
         let (text, color) = match &self.status {
             _ if let Some(index) = hint => (self.hint(index), theme.secondary),
             Some(status) => (status.text(), theme.text),

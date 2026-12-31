@@ -292,8 +292,10 @@ impl Theme {
             ink = self.on_accent;
         } else if lit {
             ink = self.lit();
-        } else if matches!(face, Some(Face::Danger(_))) {
+        } else if matches!(face, Some(Face::Danger(_))) && control.hovered {
             ink = self.failure();
+        } else if let Some(Face::Alarm(_, color)) = face {
+            ink = *color;
         } else if selected {
             ink = if self.dark {
                 Color::rgb(244, 249, 255)
@@ -328,7 +330,12 @@ impl Theme {
         } else if !matches!(
             face,
             Some(
-                Face::Icon(_) | Face::Danger(_) | Face::Quiet(_) | Face::Lit(_) | Face::Marked(..)
+                Face::Icon(_)
+                    | Face::Danger(_)
+                    | Face::Quiet(_)
+                    | Face::Alarm(..)
+                    | Face::Lit(_)
+                    | Face::Marked(..)
             )
         ) {
             let face = if primary {
@@ -408,6 +415,10 @@ impl Default for Control {
 }
 
 impl Control {
+    pub fn is_hovered(&self) -> bool {
+        self.hovered
+    }
+
     pub fn redraw<C>(&self) -> Effect<C> {
         const RING: f64 = 12.0;
         Effect::Redraw(self.rect.inset(-RING))
@@ -491,11 +502,13 @@ pub enum Face {
     Primary(String),
     Plain(String),
     Quiet(String),
+    /// Quiet, in a colour of its own.
+    Alarm(String, Color),
     /// Quiet, but has something new to give.
     Lit(String),
     /// Lines in a 16 × 16 box.
     Icon(Path),
-    /// As `Icon`, for what takes something away.
+    /// As `Icon`, for what takes something away: red under the pointer.
     Danger(Path),
     /// Quiet, after such lines.
     Marked(Path, String),
@@ -519,7 +532,11 @@ impl Button {
 
     pub fn width(&self, theme: &Theme, measure: &dyn TextMeasure) -> f64 {
         match &self.face {
-            Face::Primary(text) | Face::Plain(text) | Face::Quiet(text) | Face::Lit(text) => {
+            Face::Primary(text)
+            | Face::Plain(text)
+            | Face::Quiet(text)
+            | Face::Alarm(text, _)
+            | Face::Lit(text) => {
                 (theme.measure(measure, text).width + 2.0 * theme.px(Theme::PADDING)).ceil()
             }
             Face::Icon(_) | Face::Danger(_) => theme.px(Theme::CONTROL_HEIGHT),
@@ -567,7 +584,11 @@ impl Button {
         let radius = theme.px(Theme::RADIUS);
         let ink = theme.face(canvas, control, Some(&self.face), self.selected);
         match &self.face {
-            Face::Primary(text) | Face::Plain(text) | Face::Quiet(text) | Face::Lit(text) => {
+            Face::Primary(text)
+            | Face::Plain(text)
+            | Face::Quiet(text)
+            | Face::Alarm(text, _)
+            | Face::Lit(text) => {
                 let full = theme.measure(canvas, text).width;
                 let room = rect.width - 2.0 * theme.px(Theme::PADDING / 2.0);
                 let small = Theme {
@@ -674,6 +695,10 @@ pub struct Dropdown {
     pub control: Control,
     pub items: Vec<String>,
     pub chosen: usize,
+    /// Shown while the first is chosen.
+    pub name: Option<String>,
+    /// As in `Menu`.
+    pub lines: Vec<usize>,
     open: bool,
 }
 
@@ -717,6 +742,7 @@ impl Dropdown {
                 at: Point::new(rect.x, rect.bottom() + rect.height / 7.0),
                 items: self.items.clone(),
                 checked: Some(self.chosen),
+                lines: self.lines.clone(),
             }));
         }
         false
@@ -735,7 +761,8 @@ impl Dropdown {
             side,
             side,
         );
-        if let Some(text) = self.items.get(self.chosen) {
+        let name = self.name.as_ref().filter(|_| self.chosen == 0);
+        if let Some(text) = name.or(self.items.get(self.chosen)) {
             let left = rect.x + padding;
             canvas.save();
             canvas.clip(&Path::rect(Rect::new(

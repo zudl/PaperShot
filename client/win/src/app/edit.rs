@@ -115,6 +115,10 @@ impl captures::Shell for System {
             .ok()
     }
 
+    fn claimed(&self, claim: &Claim) -> Option<isize> {
+        Some(claim.0 as isize)
+    }
+
     fn claim_at(&self, change: isize) -> Claim {
         Claim::at(change as u32)
     }
@@ -130,11 +134,11 @@ impl captures::Shell for System {
     fn clear(&self, change: isize) -> Option<isize> {
         let cleared = exchange::clear(self.window(), change as u32);
         let cleared = cleared.inspect_err(|_| {
-            let what = "The old version is still on the clipboard.";
+            let what = "The old copy is still on the clipboard.";
             fail(
                 self.window(),
                 what,
-                "Copy again when the changes are saved.",
+                "Another application uses the clipboard.",
             );
         });
         cleared.ok()?.map(|number| number as isize)
@@ -269,6 +273,9 @@ impl captures::Shell for System {
 
     fn entries(history: &History, list: &List) -> Vec<Entry> {
         library::entries(history, list)
+    }
+    fn day(at: u64) -> String {
+        library::day(at)
     }
 }
 

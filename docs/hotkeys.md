@@ -2,10 +2,10 @@
 
 ## System
 
-- `client/core/src/keymap/defaults.rs` supplies Settings, menus and tooltips.
-- Scopes: global, select (area selection), edit (overlay annotation + Editor), library. Global conflicts with all scopes, the others only within themselves.
+- `client/core/src/keymap/defaults.rs`: Settings, menus, tooltips.
+- Scopes: global, select (area selection), edit (overlay annotation + Editor), library. Global conflicts with all, others within themselves.
 - Physical keys with US labels on both platforms. Initial key down with exact modifiers. Default Cmd/Ctrl with + and − follow the layout.
-- `settings.json` stores overrides in `keys`, e.g. `{"keys":{"capture.area.copy":["Alt+Meta+Digit5"],"library.open":[]}}`. `[]` disables an action. Invalid entries are ignored. A nonempty array with no valid entries or a conflicting override falls back to defaults. Resetting one action refuses conflicts.
+- `settings.json` stores overrides in `keys`, e.g. `{"keys":{"capture.area.copy":["Alt+Meta+Digit5"],"library.open":[]}}`. `[]` disables an action. Invalid entries are ignored; none valid, or a conflict: defaults. Resetting one action refuses conflicts.
 - Global chords require a non-Shift modifier, F1–F24 or PrtScn. Rebinding reserves Esc and Backspace. OS refusal marks a loaded or reset-all chord Taken. Rebind and reset-one refuse a newly taken chord.
 - Esc exits selection, closes Editor keeping edits and never stops recording.
 - `⌘W`, `Ctrl+W` = close button of Editor, Trim, Library, Settings, before bindings.
@@ -28,4 +28,4 @@ Trim: Space plays, ←/→ step, Esc closes keeping the cut. Edit bindings inclu
 
 ## Library
 
-Click selects, Shift extends, Cmd/Ctrl or the circle ticks; then clicks toggle, a drag selects a run, from a ticked card takes files out. Cmd/Ctrl+A: all shown. Arrows navigate, Enter or double-click opens. Esc: sheet, ticks, never the window. Space is inert.
+Click selects one, Shift extends from the last clicked, Cmd/Ctrl or the circle toggles; the bookmark protects. A drag from a circle ticks a run, from a ticked one unticks; from a card takes its file out, or all selected. Cmd/Ctrl+A: all shown. Arrows navigate, Enter, double-click open. Esc: sheet, selection, never the window.

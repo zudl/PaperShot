@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::canvas::{Canvas, Color, Font, TextMeasure};
+use crate::canvas::{Canvas, Color, Font, Image, Path, Sampling, Stroke, TextMeasure};
 use crate::event::Event;
 use crate::geometry::{Point, Rect};
 
@@ -12,12 +12,54 @@ pub trait Surface {
 
     /// The canvas starts transparent, clipped to the part to repaint.
     fn paint(&mut self, canvas: &mut dyn Canvas);
+
+    /// `Some`: `paint` shows these and nothing else. A canvas as large as a monitor is expensive.
+    fn plates(&self) -> Option<Plates> {
+        None
+    }
+
+    /// What `Plates::painted` holds.
+    fn paint_over(&mut self, _: &mut dyn Canvas) {}
+
     fn event(&mut self, event: &Event, text: &dyn TextMeasure) -> Vec<Effect<Self::Command>>;
 
     /// The user closes the window with its native button, after `Event::Focus(false)`.
     fn close(&mut self, _: &dyn TextMeasure) -> Vec<Effect<Self::Command>> {
         vec![Effect::Close]
     }
+}
+
+/// Flat parts of a surface, which a shell can show without a canvas. On whole pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Plate {
+    /// Not scaled, at the origin.
+    Image(Image),
+    Fill(Rect, Color),
+    /// Inside the edges.
+    Border(Rect, f64, Color),
+}
+
+impl Plate {
+    pub fn paint(&self, canvas: &mut dyn Canvas) {
+        match self {
+            Self::Image(image) => canvas.image(image, image.size.into(), Sampling::Nearest),
+            Self::Fill(rect, color) => canvas.fill(&Path::rect(*rect), *color),
+            Self::Border(rect, width, color) => {
+                let line = Stroke {
+                    width: *width,
+                    dash: None,
+                };
+                canvas.stroke(&Path::rect(rect.inset(width / 2.0)), line, *color);
+            }
+        }
+    }
+}
+
+pub struct Plates {
+    /// Back to front.
+    pub flat: Vec<Plate>,
+    /// Over them: the only part that needs a canvas.
+    pub painted: Option<Rect>,
 }
 
 /// The handle of an open surface. Does not keep it open.
@@ -84,6 +126,8 @@ pub struct Menu {
     /// A tab comes before a shortcut.
     pub items: Vec<String>,
     pub checked: Option<usize>,
+    /// The items that have a line above them.
+    pub lines: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

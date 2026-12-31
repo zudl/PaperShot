@@ -27,7 +27,7 @@ use papershot_core::brand::{FOLDER, NAME};
 use papershot_core::canvas::{Image, TextMeasure};
 use papershot_core::captures::{self, Answer, Busy, Captures, Place, QUIT_TIMEOUT, Question};
 use papershot_core::cloud::List;
-use papershot_core::document::{Document, whole};
+use papershot_core::document::{Document, cut, whole};
 use papershot_core::editor::trim::{Command as TrimCommand, Store, Trim};
 use papershot_core::editor::{Command as EditorCommand, Editor, Output};
 use papershot_core::event::{Key, Modifiers};
@@ -755,6 +755,8 @@ impl App {
     ) {
         let claim = Claim::new();
         self.captures.previous.set(Some((display, area)));
+        // The picture of the display goes with its window.
+        let (frame, area) = (cut(&frame, area), whole(area.size()));
         self.cancel();
         let started = Instant::now();
         self.capturing.set(Some(started));
@@ -1054,6 +1056,10 @@ impl captures::Shell for System {
         Some(Claim::new())
     }
 
+    fn claimed(&self, claim: &Claim) -> Option<isize> {
+        Some(claim.change)
+    }
+
     fn claim_at(&self, change: isize) -> Claim {
         Claim::at(&NSPasteboard::generalPasteboard(), change)
     }
@@ -1191,6 +1197,9 @@ impl captures::Shell for System {
 
     fn entries(history: &History, list: &List) -> Vec<Entry> {
         library::entries(history, list)
+    }
+    fn day(at: u64) -> String {
+        library::day(at)
     }
 }
 

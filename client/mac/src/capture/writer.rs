@@ -5,11 +5,10 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 
 use dispatch2::DispatchQueue;
-use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::NSBitmapImageRep;
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSData, NSDate, NSDateFormatter, NSLocale, NSSize, NSString, ns_string};
+use objc2_foundation::{NSData, NSDate, NSDateFormatter, NSLocale, NSString, ns_string};
 use papershot_core::canvas::{Canvas, Image};
 use papershot_core::geometry::PixelSize;
 use papershot_core::history::writer::{self, Change, Shell, Writer};
@@ -17,7 +16,7 @@ use papershot_core::history::{Hold, Item, now};
 use papershot_core::library::Thumbnail;
 
 use crate::app;
-use crate::canvas::{cg_image, jpeg, png, render};
+use crate::canvas::{self, cg_image, jpeg, png, render};
 use crate::host::Claim;
 use crate::{library, trim};
 
@@ -63,7 +62,7 @@ impl Shell for System {
         png: Arc<Vec<u8>>,
         change: Change,
     ) -> Option<()> {
-        let tiff = tiff(image, scale)?.to_vec();
+        let tiff = tiff(image.clone(), scale)?;
         DispatchQueue::main().exec_async(move || {
             match claim.image_change(&NSData::with_bytes(&png), &NSData::from_vec(tiff)) {
                 Ok(Some(value)) => {
@@ -129,12 +128,10 @@ fn decode_image(data: &NSData) -> Option<(Image, f64)> {
 
 pub(crate) fn clipboard_tiff(data: &NSData) -> Option<Retained<NSData>> {
     let (image, scale) = decode_image(data)?;
-    tiff(&image, scale)
+    tiff(image, scale).map(NSData::from_vec)
 }
 
-fn tiff(image: &Image, scale: f64) -> Option<Retained<NSData>> {
-    let (width, height) = (f64::from(image.size.width), f64::from(image.size.height));
-    let mut image = image.clone();
+fn tiff(mut image: Image, scale: f64) -> Option<Vec<u8>> {
     if image
         .pixels
         .iter()
@@ -150,9 +147,7 @@ fn tiff(image: &Image, scale: f64) -> Option<Retained<NSData>> {
             pixel[3] = 255;
         }
     }
-    let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &*cg_image(&image)?);
-    bitmap.setSize(NSSize::new(width / scale, height / scale));
-    bitmap.TIFFRepresentation()
+    canvas::tiff(&*cg_image(&image)?, scale)
 }
 
 pub fn local_time() -> String {

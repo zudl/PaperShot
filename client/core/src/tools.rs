@@ -308,8 +308,9 @@ struct Typing {
 /// The top corner a label grows from, away from its arrow.
 #[derive(Clone, Copy)]
 struct Anchor {
-    corner: Point,
-    leftward: bool,
+    /// The corner of a plain label, the middle of one with an arrow: its tail is there.
+    at: Point,
+    centred: bool,
 }
 
 impl Anchor {
@@ -324,12 +325,13 @@ impl Anchor {
             return None;
         };
         let area = label_box(text, stretch.apply(*at), content, &annotation.style);
-        let leftward = pointer.is_some_and(|tip| stretch.apply(tip).x > area.x + area.width / 2.0);
-        let x = if leftward { area.right() } else { area.x };
-        Some(Self {
-            corner: Point::new(x, area.y),
-            leftward,
-        })
+        let centred = pointer.is_some();
+        let at = if centred {
+            area.center()
+        } else {
+            Point::new(area.x, area.y)
+        };
+        Some(Self { at, centred })
     }
 
     fn lay_out(
@@ -350,18 +352,21 @@ impl Anchor {
         };
         let Rect { width, height, .. } = label_box(text, *at, content, style);
         let limit = stretch.apply_to(limit).inset(style.outline());
-        let left = |x: f64, leftward: bool| if leftward { x - width } else { x };
         let place = |x: f64, y: f64| {
             let x = x.min(limit.right() - width).max(limit.x);
             let y = y.min(limit.bottom() - height).max(limit.y);
             Rect::new(x, y, width, height)
         };
-        let Point { x, y } = self.corner;
-        let preferred = left(x, self.leftward);
-        let mut area = place(preferred, y);
+        let Point { x, y } = self.at;
+        let (left, top) = if self.centred {
+            (x - width / 2.0, y - height / 2.0)
+        } else {
+            (x, y)
+        };
+        let mut area = place(left, top);
         if let Some(tip) = pointer.map(|tip| stretch.apply(tip)) {
             let shaft = |area: Rect| distance(pointer_start(area, tip), tip);
-            let drawn = shaft(Rect::new(preferred, y, width, height));
+            let drawn = shaft(Rect::new(x, top, 0.0, height));
             let visible = style.width * 4.0;
             // An arrow drawn shorter may stay so.
             let enough = if drawn > 0.0 {
@@ -369,15 +374,21 @@ impl Anchor {
             } else {
                 visible
             };
-            let other = left(2.0 * tip.x - x, !self.leftward);
+            // A text that grows over the tip moves away from it.
+            let (before, behind) = (tip.x - enough - width, tip.x + enough);
+            let aside = if x <= tip.x {
+                [before, behind]
+            } else {
+                [behind, before]
+            };
             let fits = |x: &f64| *x >= limit.x && x + width <= limit.right();
             let gap = style.font().size;
-            let whole = [preferred, other].into_iter().filter(fits);
-            let clear = whole
-                .chain([preferred, other])
-                .map(|x| place(x, y))
-                .chain([tip.y - gap - height, tip.y + gap].map(|y| place(preferred, y)))
-                // Mirroring rounds.
+            let clear = [left]
+                .into_iter()
+                .chain(aside.into_iter().filter(fits))
+                .map(|x| place(x, top))
+                .chain([tip.y - gap - height, tip.y + gap].map(|y| place(left, y)))
+                // Moving rounds.
                 .find(|area| shaft(*area) + 0.001 >= enough);
             area = clear.unwrap_or(area);
         }
@@ -1018,7 +1029,7 @@ impl Annotator {
         self.typing = Some(Typing {
             index,
             anchor,
-            place: stretch.undo(anchor.corner),
+            place: stretch.undo(anchor.at),
         });
         self.lay_out_text(text)
     }

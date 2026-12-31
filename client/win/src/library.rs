@@ -46,12 +46,20 @@ pub(crate) fn open(
     Ok(host)
 }
 
+pub(crate) fn day(ms: u64) -> String {
+    full(&local(ms))
+}
+
+fn full(time: &SYSTEMTIME) -> String {
+    let day = DAYS[usize::from(time.wDayOfWeek)];
+    format!("{day}, {}", date(time))
+}
+
 pub(crate) fn entries(history: &History, list: &List) -> Vec<Entry> {
     let captured = |ms| {
         let time = local(ms);
-        let day = DAYS[usize::from(time.wDayOfWeek)];
         (
-            format!("{day}, {}", date(&time)),
+            full(&time),
             format!("{:02}:{:02}", time.wHour, time.wMinute),
         )
     };

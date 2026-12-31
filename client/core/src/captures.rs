@@ -20,7 +20,7 @@ use crate::editor::trim::{self, Exports, Trim};
 use crate::editor::{Command as EditorCommand, Editor, Output};
 use crate::geometry::PixelRect;
 use crate::history::writer::{
-    self, Capture, Edit, Found, HandedOut, Opened, Order, Stored, changed, drain,
+    self, Capture, Change, Edit, Found, HandedOut, Opened, Order, Stored, changed, drain,
 };
 use crate::history::{History, Hold, Item, Revision};
 use crate::keymap::Keymap;
@@ -72,6 +72,8 @@ pub trait Shell: flow::Shell + recorder::Shell {
     fn change(&self) -> isize;
     /// Empties the clipboard for something still being made. `None`: the user is told.
     fn claim(&self) -> Option<Claim<Self>>;
+    /// The count at which it holds.
+    fn claimed(&self, claim: &Claim<Self>) -> Option<isize>;
     /// For what is there at `change`.
     fn claim_at(&self, change: isize) -> Claim<Self>;
     /// The count after it; `None`: something newer was there.
@@ -118,6 +120,8 @@ pub trait Shell: flow::Shell + recorder::Shell {
     ) -> Option<Self::Host<Library>>;
     /// `library::entries` with the dates of the system. On the thread of the writer.
     fn entries(history: &History, list: &List) -> Vec<Entry>;
+    /// A local day, as `library::entries` takes it.
+    fn day(at: u64) -> String;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,9 +182,20 @@ impl Busy {
     }
 }
 
+/// What we put on the clipboard last.
+struct Ours {
+    /// The captures it is of.
+    ids: Vec<u64>,
+    /// The count after it, or of the claim while it is still being made.
+    change: isize,
+    /// The count once that is there.
+    made: Change,
+}
+
 struct Asked<S: Shell> {
     output: Option<Output>,
     claim: Option<Claim<S>>,
+    copied: Change,
     /// The count of the clipboard when an upload was asked for.
     receipt: Option<isize>,
     _promise: Option<Arc<()>>,
@@ -310,6 +325,7 @@ pub struct Captures<S: Shell> {
     /// Until its file is in the history.
     pub recording: RefCell<recorder::Flow<S>>,
     pub exports: Exports,
+    ours: RefCell<Option<Ours>>,
     /// The last chosen area, never a whole display.
     pub previous: Cell<Option<(S::Display, PixelRect)>>,
     pub(crate) uploads: RefCell<Flow<S>>,
@@ -317,6 +333,8 @@ pub struct Captures<S: Shell> {
     promise: Arc<()>,
     pub(crate) sync: RefCell<Sync>,
     pub(crate) library: RefCell<Option<S::Host<Library>>>,
+    /// That the Library was read on: it says Today.
+    pub(crate) day: RefCell<String>,
     /// Shared by every Save As… from its press to its end, but not while the person is asked where:
     /// the captures are in the Library, and quitting loses nothing.
     saves: Arc<()>,
@@ -352,11 +370,13 @@ impl<S: Shell> Captures<S> {
             fresh: RefCell::default(),
             trimmers: Windows::default(),
             exports: Exports::default(),
+            ours: RefCell::default(),
             previous: Cell::default(),
             uploads: RefCell::new(uploads),
             promise: Arc::default(),
             sync: RefCell::default(),
             library: RefCell::default(),
+            day: RefCell::default(),
             saves: Arc::default(),
             turn: Arc::default(),
             unplaced: RefCell::default(),
@@ -441,6 +461,7 @@ impl<S: Shell> Captures<S> {
                 let _promise = promise;
                 S::with(|captures| {
                     let revision = Revision::from(&opened.item);
+                    captures.put(vec![revision.item], change);
                     let copied = change.is_some() || output == Output::CopyFile;
                     if let Some(editor) = captures.show(display, opened).filter(|_| copied) {
                         editor.update(Editor::opened_copied);
@@ -489,6 +510,7 @@ impl<S: Shell> Captures<S> {
                 self.copy_refused(why);
                 None
             });
+            self.put(vec![revision.item], change);
             self.compare_links();
         }
         match (output, file) {
@@ -855,7 +877,7 @@ impl<S: Shell> Captures<S> {
     ) {
         match asked {
             EditorCommand::Store { document, output } => {
-                let mut asked = self.asked(output);
+                let mut asked = self.asked(id, output);
                 let copy = asked.claim.take_if(|_| output == Some(Output::Copy));
                 self.send(Order::Edit(Edit {
                     id,
@@ -863,6 +885,7 @@ impl<S: Shell> Captures<S> {
                     scale,
                     document,
                     copy,
+                    copied: asked.copied.clone(),
                     hand_out: output.is_some_and(Output::hands_out),
                     stored: Box::new(move |stored| {
                         S::with(|captures| {
@@ -898,6 +921,35 @@ impl<S: Shell> Captures<S> {
             EditorCommand::CheckLink => self.compare_links(),
             EditorCommand::Reveal(file) => self.shell.reveal(vec![file]),
             EditorCommand::Delete => self.delete_here(id, self.fresh.borrow().contains(&id)),
+        }
+    }
+
+    /// `ids` are on the clipboard, since `change`.
+    pub(crate) fn put(&self, ids: Vec<u64>, change: Option<isize>) {
+        if let Some(change) = change {
+            self.put_later(ids, change, Change::default());
+        }
+    }
+
+    /// `change`: of the claim. `made` gets the count of the copy.
+    pub(crate) fn put_later(&self, ids: Vec<u64>, change: isize, made: Change) {
+        // The answer to an older copy can come after a newer claim.
+        if self.shell.change() == change {
+            self.ours.replace(Some(Ours { ids, change, made }));
+        }
+    }
+
+    /// `ids` are deleted: what we copied of them alone goes, also when it is still being made.
+    pub(crate) fn take_back(&self, ids: &[u64]) {
+        // Not borrowed below: a refusal is told, and other events can run meanwhile.
+        let change = self.ours.borrow().as_ref().and_then(|ours| {
+            let all = ours.ids.iter().all(|id| ids.contains(id));
+            all.then(|| ours.made.get().copied().unwrap_or(ours.change))
+        });
+        if let Some(change) = change
+            && self.shell.clear(change).is_some()
+        {
+            self.compare_links();
         }
     }
 
@@ -949,7 +1001,7 @@ impl<S: Shell> Captures<S> {
 
     /// A save of the cut of `id`; `write` takes what follows its answer.
     pub fn trim(&self, id: u64, store: &trim::Store, write: impl FnOnce(Stored)) {
-        let asked = self.asked(store.output);
+        let asked = self.asked(id, store.output);
         changed(&self.shell);
         write(Box::new(move |stored| {
             S::with(|captures| captures.stored(id, asked, stored));
@@ -981,12 +1033,18 @@ impl<S: Shell> Captures<S> {
         Arc::strong_count(&self.promise) > 1 || self.uploads.borrow().has_work()
     }
 
-    fn asked(&self, output: Option<Output>) -> Asked<S> {
+    fn asked(&self, id: u64, output: Option<Output>) -> Asked<S> {
         let receipt = (output == Some(Output::Upload)).then(|| self.shell.change());
         let claim = output.filter(|output| output.copies());
+        let claim = claim.and_then(|_| self.shell.claim());
+        let copied = Change::default();
+        if let Some(change) = claim.as_ref().and_then(|claim| self.shell.claimed(claim)) {
+            self.put_later(vec![id], change, copied.clone());
+        }
         Asked {
             output,
-            claim: claim.and_then(|_| self.shell.claim()),
+            claim,
+            copied,
             receipt,
             _promise: self.promise_for(output),
         }

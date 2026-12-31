@@ -90,6 +90,7 @@ pub struct Edit<S: Shell> {
     pub scale: f64,
     pub document: Document,
     pub copy: Option<S::Claim>,
+    pub copied: Change,
     pub hand_out: bool,
     pub stored: Stored,
 }
@@ -345,6 +346,7 @@ impl<S: Shell> Writer<S> {
             stored,
         } = capture;
         let original = cut(&frame, area);
+        drop(frame);
         let edited = document != Document::default();
         let image = if edited {
             draw(&self.shell, original.clone(), &document).ok_or(NOT_ENCODED)?
@@ -406,6 +408,7 @@ impl<S: Shell> Writer<S> {
             scale,
             document,
             copy,
+            copied,
             hand_out,
             stored,
         } = edit;
@@ -415,7 +418,7 @@ impl<S: Shell> Writer<S> {
                     let png = Arc::new(fs::read(&item.output)?);
                     let (image, scale) = self.shell.decode(&png).map_err(|_| NOT_ENCODED)?;
                     self.shell
-                        .copy(claim, &image, scale, png, Change::default())
+                        .copy(claim, &image, scale, png, copied)
                         .ok_or(NOT_ENCODED)?;
                 }
                 item
@@ -426,7 +429,7 @@ impl<S: Shell> Writer<S> {
                 // Only now: no later save could replace a copy the history does not know.
                 if let Some(claim) = copy {
                     self.shell
-                        .copy(claim, &image, scale, Arc::new(png), Change::default())
+                        .copy(claim, &image, scale, Arc::new(png), copied)
                         .ok_or(NOT_ENCODED)?;
                 }
                 item

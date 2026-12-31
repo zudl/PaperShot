@@ -47,6 +47,10 @@ impl Rect {
         )
     }
 
+    pub fn center(self) -> Point {
+        Point::new(self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
     pub fn right(self) -> f64 {
         self.x + self.width
     }
@@ -67,6 +71,22 @@ impl Rect {
             self.width - 2.0 * by,
             self.height - 2.0 * by,
         )
+    }
+
+    /// Above, below, left and right of `hole`, which lies inside.
+    pub fn around(self, hole: Self) -> [Self; 4] {
+        let (width, height) = (hole.x - self.x, hole.height);
+        [
+            Self::new(self.x, self.y, self.width, hole.y - self.y),
+            Self::new(
+                self.x,
+                hole.bottom(),
+                self.width,
+                self.bottom() - hole.bottom(),
+            ),
+            Self::new(self.x, hole.y, width, height),
+            Self::new(hole.right(), hole.y, self.right() - hole.right(), height),
+        ]
     }
 }
 

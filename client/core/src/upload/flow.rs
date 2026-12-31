@@ -1,7 +1,7 @@
 //! The account and the uploads in work, on the main thread.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -132,6 +132,8 @@ pub struct Flow<S: captures::Shell> {
     active: Vec<Active<S>>,
     /// Orders to delete links without an answer.
     deleting: usize,
+    /// Items whose link still came under their deletion: told of when they stay.
+    withheld: HashSet<u64>,
     /// By item; what failed stays until the next try.
     pub(crate) tracks: RefCell<BTreeMap<u64, Track>>,
     batches: RefCell<Vec<Batch>>,
@@ -188,6 +190,7 @@ impl<S: captures::Shell> Flow<S> {
             waiting: Vec::new(),
             active: Vec::new(),
             deleting: 0,
+            withheld: HashSet::new(),
             tracks: RefCell::default(),
             batches: RefCell::default(),
         };
@@ -598,9 +601,18 @@ impl<S: captures::Shell> Flow<S> {
     /// The capture goes; `everywhere`: with its links.
     pub(crate) fn discard(&mut self, id: u64, everywhere: bool) {
         self.edited(id);
+        self.withheld.remove(&id);
         for active in &mut self.active {
             active.deleted |= everywhere && active.job.capture.item.meta.created_at == id;
         }
+    }
+
+    /// The Trash has refused it. `true`: its canceled upload is online all the same.
+    fn stays(&mut self, id: u64) -> bool {
+        for active in &mut self.active {
+            active.deleted &= active.job.capture.item.meta.created_at != id;
+        }
+        self.withheld.remove(&id)
     }
 
     /// `now`: of the server.
@@ -660,6 +672,10 @@ impl<S: captures::Shell> Flow<S> {
         }
         let active = self.active.remove(position);
         if active.cancelled {
+            if active.deleted && matches!(notice, Notice::LinkReady(..)) {
+                let item = &active.job.capture.item;
+                self.withheld.insert(item.meta.created_at);
+            }
             return None;
         }
         let result = match notice {
@@ -857,18 +873,22 @@ impl<S: captures::Shell> Captures<S> {
         let finished = self.uploads.borrow().finished();
         for batch in finished {
             let count = batch.links.len();
+            let asked = batch.links.clone();
             self.current_links(batch.links, move |captures, links| {
                 let changed = batch.changed + count - links.len();
-                let copied = !links.is_empty()
-                    && matches!(
-                        captures.shell.replace(batch.change, urls(&links)),
-                        Ok(Some(_))
-                    );
+                let copied =
+                    (!links.is_empty()).then(|| captures.shell.replace(batch.change, urls(&links)));
+                let copied = copied.and_then(|copied| copied.ok().flatten());
+                let given = asked.iter().filter(|(_, link)| links.contains(link));
+                let ids = given.map(|(revision, _)| Some(revision.as_ref()?.item));
+                if let Some(ids) = ids.collect() {
+                    captures.put(ids, copied);
+                }
                 captures.compare_links();
                 let said = links.len() + batch.failed + changed > 0;
                 if let Some(library) = captures.library().filter(|_| said) {
                     library.update(|library| {
-                        library.uploaded(links.len(), batch.failed, changed, copied)
+                        library.uploaded(links.len(), batch.failed, changed, copied.is_some())
                     });
                 }
             });
@@ -1039,6 +1059,31 @@ impl<S: captures::Shell> Captures<S> {
         Ok(())
     }
 
+    fn tell_published(&self) {
+        self.shell.fail(
+            "The upload finished before it could be canceled.",
+            "The previous version is online. You can delete it on the web.".into(),
+        );
+    }
+
+    /// Those of `ids` that the Trash has refused.
+    pub(crate) fn uploads_stay(&self, ids: Vec<u64>) {
+        self.look_up(
+            move |history| {
+                let left = history.items().iter().map(|item| item.meta.created_at);
+                Ok(left.filter(|id| ids.contains(id)).collect::<Vec<_>>())
+            },
+            |captures, left| {
+                for id in left.into_iter().flatten() {
+                    let online = captures.uploads.borrow_mut().stays(id);
+                    if online {
+                        captures.tell_published();
+                    }
+                }
+            },
+        );
+    }
+
     fn notified(&self, notice: Notice) {
         let refused = matches!(notice, Notice::Failed(_, Failure::SignInRequired));
         let online = match &notice {
@@ -1063,10 +1108,7 @@ impl<S: captures::Shell> Captures<S> {
                 self.shell
                     .present(move |captures| captures.offer_deletion(vec![link], &why));
             } else if published {
-                self.shell.fail(
-                    "The upload finished before it could be canceled.",
-                    "The previous version is online. You can delete it on the web.".into(),
-                );
+                self.tell_published();
             }
             return;
         };
@@ -1119,6 +1161,7 @@ impl<S: captures::Shell> Captures<S> {
         let copied = job.clipboard.map(|at| self.shell.replace(at, text));
         // Refused, it is offered as well.
         let receipt = copied.and_then(|copied| copied.ok().flatten());
+        self.put(vec![revision.item], receipt);
         self.compare_links();
         if let Some(place) = self.place_of(revision) {
             place.tell(Status::Linked { link, receipt });
@@ -1199,6 +1242,7 @@ impl<S: captures::Shell> Captures<S> {
                 }
                 match captures.shell.replace(change, urls(&links)) {
                     Ok(receipt) => {
+                        captures.put(vec![revision.item], receipt);
                         captures.compare_links();
                         if let Some(place) = place {
                             place.tell(Status::Linked { link, receipt });

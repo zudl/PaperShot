@@ -1,6 +1,7 @@
 mod field;
 pub mod front;
 pub mod keys;
+mod scene;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -27,22 +28,24 @@ use objc2_app_kit::{
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowDepth,
     NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
+use objc2_core_foundation::{CFRetained, CFType};
 use objc2_core_graphics::CGContext;
 use objc2_foundation::{
     NSArray, NSData, NSNotification, NSObject, NSObjectNSDelayedPerforming, NSObjectProtocol,
     NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSURL,
     NSUserDefaults, ns_string,
 };
-use objc2_quartz_core::CADisplayLink;
+use objc2_quartz_core::{CADisplayLink, CALayer};
 use papershot_core::ear;
 use papershot_core::event::{Button, Event, Key, Modifiers, View};
 use papershot_core::geometry::{Point, Rect, Size};
-use papershot_core::surface::{Clip, Cursor, Effect, Menu, Surface, Window};
+use papershot_core::surface::{Clip, Cursor, Effect, Menu, Plates, Surface, Window};
 
 use crate::canvas::{CgCanvas, CoreText, Picture};
 use crate::capture::writer::clipboard_tiff;
 use field::Field;
 use front::{OrdinaryWindow, give_keyboard, is_active};
+use scene::Scene;
 
 pub enum Kind<'a> {
     /// Borderless, above everything; takes the keyboard while the active application stays active.
@@ -239,6 +242,8 @@ impl<S: Surface + 'static> Open<S> {
 /// `Open` without its type: an Objective-C class cannot be generic.
 trait Client {
     fn paint(&self, canvas: &mut CgCanvas);
+    fn plates(&self) -> Option<Plates>;
+    fn paint_over(&self, canvas: &mut CgCanvas);
     fn event(self: Rc<Self>, view: &SurfaceView, event: &Event);
     fn close(self: Rc<Self>, view: &SurfaceView);
     fn closed(&self);
@@ -247,6 +252,14 @@ trait Client {
 impl<S: Surface + 'static> Client for Open<S> {
     fn paint(&self, canvas: &mut CgCanvas) {
         self.surface.borrow_mut().paint(canvas);
+    }
+
+    fn plates(&self) -> Option<Plates> {
+        self.surface.borrow().plates()
+    }
+
+    fn paint_over(&self, canvas: &mut CgCanvas) {
+        self.surface.borrow_mut().paint_over(canvas);
     }
 
     fn event(self: Rc<Self>, view: &SurfaceView, event: &Event) {
@@ -285,6 +298,8 @@ pub struct Ivars {
     moves: Cell<bool>,
     picked: Cell<Option<usize>>,
     picture: RefCell<Option<Picture>>,
+    /// Instead of a painted layer, while the surface has plates.
+    scene: RefCell<Option<Scene>>,
     moved: RefCell<Option<Rc<dyn Fn()>>>,
     events: RefCell<VecDeque<Event>>,
     settling: Cell<bool>,
@@ -337,6 +352,32 @@ define_class!(
 );
 
 define_class!(
+    #[unsafe(super(CALayer))]
+    #[name = "ShotLayer"]
+    struct Layer;
+
+    impl Layer {
+        #[unsafe(method(display))]
+        fn display(&self) {
+            let view = self.delegate().and_then(|view| {
+                let view: Retained<AnyObject> = view.into();
+                view.downcast::<SurfaceView>().ok()
+            });
+            if !view.is_some_and(|view| view.show_plates(self)) {
+                let _: () = unsafe { msg_send![super(self), display] };
+            }
+        }
+    }
+);
+
+impl Layer {
+    fn new() -> Retained<Self> {
+        let this = Self::alloc().set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "ShotSurfaceView"]
@@ -361,6 +402,12 @@ define_class!(
         fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool {
             let acts = NSWindowStyleMask::NonactivatingPanel | NSWindowStyleMask::FullSizeContentView;
             self.window().is_some_and(|window| window.styleMask().intersects(acts))
+        }
+
+        /// The layer of AppKit soon paints on the GPU, whose buffers take 230 MB for any window.
+        #[unsafe(method_id(makeBackingLayer))]
+        fn make_backing_layer(&self) -> Retained<CALayer> {
+            Layer::new().into_super()
         }
 
         #[unsafe(method(drawRect:))]
@@ -671,6 +718,7 @@ impl SurfaceView {
             moves: Cell::default(),
             picked: Cell::default(),
             picture: RefCell::default(),
+            scene: RefCell::default(),
             moved: RefCell::default(),
             events: RefCell::default(),
             settling: Cell::default(),
@@ -694,6 +742,24 @@ impl SurfaceView {
         };
         this.addTrackingArea(&area);
         this
+    }
+
+    /// `false`: the surface has none and is painted.
+    fn show_plates(&self, on: &CALayer) -> bool {
+        let client = self.ivars().client.borrow().clone();
+        let mut scene = self.ivars().scene.borrow_mut();
+        let Some((client, plates)) = client.and_then(|client| {
+            let plates = client.plates()?;
+            Some((client, plates))
+        }) else {
+            scene.take();
+            return false;
+        };
+        let scene = scene.get_or_insert_default();
+        scene.show(on, self.scale(), &plates, |canvas| {
+            client.paint_over(canvas)
+        });
+        true
     }
 
     fn show(&self, kind: &Kind, frame: NSRect) {
@@ -841,6 +907,8 @@ impl SurfaceView {
             owner.removeChildWindow(&window);
         }
         window.close();
+        ivars.scene.take();
+        ivars.picture.take();
         front::left(&window);
         // This may run inside an event of the window: it has to outlive the event.
         let _ = Retained::autorelease_ptr(window);
@@ -859,6 +927,10 @@ impl SurfaceView {
             return;
         }
         let scale = self.scale();
+        // AppKit does it only for its own layers.
+        if let Some(layer) = self.layer() {
+            layer.setContentsScale(scale);
+        }
         let size = self.bounds().size;
         let names =
             unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
@@ -1109,6 +1181,9 @@ impl SurfaceView {
         let native = NSMenu::new(self.mtm());
         native.setAutoenablesItems(false);
         for (index, title) in menu.items.iter().enumerate() {
+            if menu.lines.contains(&index) {
+                native.addItem(&NSMenuItem::separatorItem(self.mtm()));
+            }
             let item = unsafe {
                 native.addItemWithTitle_action_keyEquivalent(
                     &NSString::from_str(&title.replace('\t', "    ")),
@@ -1239,7 +1314,7 @@ pub const REFUSED: &str = "Could not write to the clipboard.";
 /// in its place.
 pub struct Claim {
     pasteboard: String,
-    change: isize,
+    pub change: isize,
 }
 
 impl Claim {
@@ -1270,20 +1345,24 @@ impl Claim {
 
     /// One image in both formats. `Some` identifies the pasteboard ownership of this write.
     pub fn image_change(self, png: &NSData, tiff: &NSData) -> Result<Option<isize>, ()> {
-        self.write_change(vec![image_item(png, tiff)])
+        self.write_change(|pasteboard| write_image(pasteboard, png, tiff))
     }
 
     pub fn files_change(self, files: &[PathBuf]) -> Result<Option<isize>, ()> {
-        self.write_change(files.iter().map(|file| file_item(file)).collect())
+        let items = files.iter().map(|file| file_item(file)).collect();
+        self.write_change(|pasteboard| write_items(pasteboard, items).map(Some).ok_or(()))
     }
 
-    fn write_change(self, items: Vec<Retained<NSPasteboardItem>>) -> Result<Option<isize>, ()> {
+    fn write_change(
+        self,
+        write: impl FnOnce(&NSPasteboard) -> Result<Option<isize>, ()>,
+    ) -> Result<Option<isize>, ()> {
         let name = NSString::from_str(&self.pasteboard);
         let pasteboard = NSPasteboard::pasteboardWithName(&name);
         if pasteboard.changeCount() != self.change {
             return Ok(None);
         }
-        write_items(&pasteboard, items).map(Some).ok_or(())
+        write(&pasteboard)
     }
 }
 
@@ -1294,7 +1373,9 @@ pub fn replace(
     clip: &Clip,
 ) -> Result<Option<isize>, String> {
     let claim = Claim::at(pasteboard, change);
-    claim.write_change(items(clip)).map_err(|()| REFUSED.into())
+    let written =
+        claim.write_change(|pasteboard| write_items(pasteboard, items(clip)).map(Some).ok_or(()));
+    written.map_err(|()| REFUSED.into())
 }
 
 /// Empties the clipboard if it is still at `change`, and gives the count after it.
@@ -1302,11 +1383,43 @@ pub fn clear(pasteboard: &NSPasteboard, change: isize) -> Option<isize> {
     (pasteboard.changeCount() == change).then(|| pasteboard.clearContents())
 }
 
-fn image_item(png: &NSData, tiff: &NSData) -> Retained<NSPasteboardItem> {
-    let item = NSPasteboardItem::new();
-    item.setData_forType(png, unsafe { NSPasteboardTypePNG });
-    item.setData_forType(tiff, unsafe { NSPasteboardTypeTIFF });
-    item
+/// By the C interface: `NSPasteboard` keeps what was written through it in this process until the
+/// next copy, and the bitmap of a screen has 30 MB. As `Claim::image_change`.
+fn write_image(
+    pasteboard: &NSPasteboard,
+    png: &NSData,
+    tiff: &NSData,
+) -> Result<Option<isize>, ()> {
+    const CLIENT_IS_OWNER: u32 = 1 << 1;
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C-unwind" {
+        fn PasteboardCreate(name: &NSString, made: *mut Option<NonNull<CFType>>) -> i32;
+        fn PasteboardClear(pasteboard: &CFType) -> i32;
+        fn PasteboardSynchronize(pasteboard: &CFType) -> u32;
+        fn PasteboardPutItemFlavor(
+            pasteboard: &CFType,
+            item: usize,
+            kind: &NSString,
+            data: &NSData,
+            flags: u32,
+        ) -> i32;
+    }
+    unsafe {
+        let mut made = None;
+        PasteboardCreate(&pasteboard.name(), &mut made);
+        let own = CFRetained::from_raw(made.ok_or(())?);
+        if PasteboardClear(&own) != 0 {
+            return Err(());
+        }
+        let put = |kind, data| PasteboardPutItemFlavor(&own, 1, kind, data, 0) == 0;
+        let written = put(NSPasteboardTypePNG, png) && put(NSPasteboardTypeTIFF, tiff);
+        // Right after the clearing it is still the old one.
+        let change = pasteboard.changeCount();
+        if PasteboardSynchronize(&own) & CLIENT_IS_OWNER == 0 {
+            return Ok(None);
+        }
+        written.then_some(Some(change)).ok_or(())
+    }
 }
 
 fn items(clip: &Clip) -> Vec<Retained<NSPasteboardItem>> {
@@ -1393,6 +1506,8 @@ mod tests {
             Some(pasteboard.changeCount())
         );
         assert_eq!(png().unwrap().to_vec(), b"new");
+        let tiff = pasteboard.dataForType(unsafe { NSPasteboardTypeTIFF });
+        assert_eq!(tiff.unwrap().to_vec(), b"new");
 
         let claim = Claim::on(&pasteboard);
         put("newer");

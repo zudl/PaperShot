@@ -389,7 +389,7 @@ pub fn whole(size: PixelSize) -> PixelRect {
     }
 }
 
-pub(crate) fn cut(image: &Image, area: PixelRect) -> Image {
+pub fn cut(image: &Image, area: PixelRect) -> Image {
     if area.size() == image.size {
         return image.clone();
     }
@@ -822,12 +822,15 @@ pub fn label_box(measure: &dyn TextMeasure, at: Point, text: &str, style: &Style
     area
 }
 
-/// Where the arrow of a label leaves its text.
+/// Where the arrow of a label leaves its text: on the way from its middle to the tip.
 pub fn pointer_start(text: Rect, tip: Point) -> Point {
-    Point::new(
-        tip.x.clamp(text.x, text.right()),
-        tip.y.clamp(text.y, text.bottom()),
-    )
+    let middle = text.center();
+    let (x, y) = (tip.x - middle.x, tip.y - middle.y);
+    let part = |half: f64, way: f64| if way == 0.0 { 1.0 } else { half / way.abs() };
+    let part = part(text.width / 2.0, x)
+        .min(part(text.height / 2.0, y))
+        .min(1.0);
+    Point::new(middle.x + x * part, middle.y + y * part)
 }
 
 fn paint_label(canvas: &mut dyn Canvas, at: Point, text: &str, style: &Style) {

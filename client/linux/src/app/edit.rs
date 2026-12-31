@@ -92,6 +92,10 @@ impl Shell for System {
             .ok()
     }
 
+    fn claimed(&self, claim: &Claim) -> Option<isize> {
+        claim.change
+    }
+
     fn claim_at(&self, change: isize) -> Claim {
         Claim {
             change: Some(change),
@@ -109,8 +113,8 @@ impl Shell for System {
     fn clear(&self, change: isize) -> Option<isize> {
         let cleared = exchange::clear(change);
         let cleared = cleared.inspect_err(|_| {
-            let what = "The old version is still on the clipboard.";
-            let why = "Copy again when the changes are saved.";
+            let what = "The old copy is still on the clipboard.";
+            let why = "Another application uses the clipboard.";
             with(|app| app.fail(what, why));
         });
         cleared.ok()?
@@ -220,6 +224,9 @@ impl Shell for System {
 
     fn entries(history: &History, list: &List) -> Vec<Entry> {
         library::entries(history, list)
+    }
+    fn day(at: u64) -> String {
+        library::day(at)
     }
 }
 

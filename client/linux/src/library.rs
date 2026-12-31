@@ -47,8 +47,12 @@ pub fn moment(ms: u64) -> (String, String) {
     (text(ms, "%b %-d"), text(ms, "%H:%M"))
 }
 
+pub fn day(ms: u64) -> String {
+    text(ms, "%a, %b %-d, %Y")
+}
+
 pub fn entries(history: &History, list: &List) -> Vec<Entry> {
-    let captured = |ms| (text(ms, "%a, %b %-d, %Y"), text(ms, "%H:%M"));
+    let captured = |ms| (day(ms), text(ms, "%H:%M"));
     library::entries(history, list, now(), captured, |ms| moment(ms).0)
 }
 

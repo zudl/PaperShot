@@ -2,10 +2,11 @@
 
 mod storage;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use storage::Storage;
 
@@ -14,9 +15,11 @@ use super::{
 };
 use crate::canvas::{Canvas, Color, Image, Path, Sampling, Stroke, TextMeasure};
 use crate::cloud::Space;
-use crate::event::{Button as PointerButton, Event, Key as Pressed, Modifiers, View};
-use crate::geometry::{PixelSize, Point, Rect, Size};
-use crate::history::{Hold, Revision, UploadItem, now};
+use crate::event::{
+    Button as PointerButton, DRAG_THRESHOLD, Event, Key as Pressed, Modifiers, View,
+};
+use crate::geometry::{PixelSize, Point, Rect, Size, Transform};
+use crate::history::{Hold, Revision, SAFE_MS, UploadItem, now};
 use crate::keymap::{Keymap, Platform, Scope};
 use crate::surface::{Effect, Menu, Surface};
 use crate::title::show_label;
@@ -26,13 +29,18 @@ use crate::widgets::{Button, Dropdown, Face, Scroll, Theme, paint_icon};
 
 const TILE_WIDTH: f64 = 164.0;
 const PREVIEW_HEIGHT: f64 = 94.0;
-const TILE_HEIGHT: f64 = 138.0;
-const ROW_HEIGHT: f64 = 150.0;
+const TILE_HEIGHT: f64 = 120.0;
+const ROW_HEIGHT: f64 = 132.0;
 const CACHE: usize = 64;
-const TOP: f64 = 92.0;
+const TOP: f64 = 50.0;
+/// Of the buttons in it.
+const TOP_ROW: f64 = 11.0;
 const FOOT: f64 = 34.0;
 const DAY: u64 = 24 * 60 * 60 * 1000;
 const SOON: u64 = 7 * DAY;
+/// Of the grid, where a run of ticks scrolls it.
+const EDGE: f64 = 24.0;
+const SCROLL_EVERY: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Act {
@@ -45,53 +53,50 @@ enum Act {
     More,
     Save,
     Keep,
-    Release,
     Browse,
     Cancel,
     DeleteOlder,
     DeleteLinks,
 }
 
-const ACTS: [(Act, f64); 7] = [
-    (Act::Copy, 54.0),
-    (Act::CopyLink, 84.0),
-    (Act::Upload, 76.0),
-    (Act::Download, 92.0),
-    (Act::Show, 118.0),
-    (Act::Delete, 68.0),
-    (Act::More, 32.0),
+/// From the left. Of one capture, `Copy` or `Download` and `Upload` or `CopyLink`.
+const ACTS: [Act; 6] = [
+    Act::Copy,
+    Act::Download,
+    Act::Upload,
+    Act::CopyLink,
+    Act::More,
+    Act::Delete,
 ];
 const PLACES: [(Option<Place>, f64); 4] = [
-    (None, 56.0),
-    (Some(Place::Local), 82.0),
-    (Some(Place::Both), 130.0),
-    (Some(Place::Cloud), 82.0),
-];
-const KINDS: [Option<Kind>; 4] = [
-    None,
-    Some(Kind::Screenshot),
-    Some(Kind::Video),
-    Some(Kind::Gif),
+    (None, 34.0),
+    (Some(Place::Local), 68.0),
+    (Some(Place::Both), 118.0),
+    (Some(Place::Cloud), 72.0),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Only {
     All,
-    LastWeek,
+    Of(Kind),
     Soon,
     Failed,
     Kept,
     Older,
 }
 
-const ONLY: [(Only, &str); 6] = [
-    (Only::All, "More filters"),
-    (Only::LastWeek, "Last 7 days"),
+const ONLY: [(Only, &str); 8] = [
+    (Only::All, "All"),
+    (Only::Of(Kind::Screenshot), "Screenshots"),
+    (Only::Of(Kind::Video), "Videos"),
+    (Only::Of(Kind::Gif), "GIFs"),
     (Only::Soon, "Ending soon"),
     (Only::Failed, "Failed"),
-    (Only::Kept, "Kept local"),
+    (Only::Kept, "Protected"),
     (Only::Older, "Older links"),
 ];
+const ENDING: usize = 4;
+const FAILED: usize = 5;
 
 fn mark(place: Place) -> &'static str {
     match place {
@@ -122,10 +127,16 @@ fn ending(entry: &Entry, now: u64) -> Option<(&'static str, u64)> {
     );
     let (what, left) = match (entry.place(), link, due) {
         (Place::Cloud | Place::Both, Some(left), _) => ("Link ends in", left),
-        (Place::Local, _, Some(left)) | (Place::Both, None, Some(left)) => ("Local ends in", left),
+        (Place::Local, _, Some(left)) | (Place::Both, None, Some(left)) => ("Cleanup in", left),
         _ => return None,
     };
     Some((what, days(left)))
+}
+
+/// All that are here.
+fn is_kept(chosen: &[&Entry]) -> bool {
+    let mut here = chosen.iter().filter(|entry| entry.is_here());
+    here.all(|entry| entry.kept)
 }
 
 /// From 80 % of the limit on.
@@ -142,19 +153,35 @@ struct Row {
 }
 
 enum Pull {
-    /// Of the selection, into another application.
-    Files,
-    /// Selects from here to there, beside what was selected.
-    Run(BTreeSet<Key>),
+    /// Into another application, once `asked`. Without a movement a click.
+    Files { asked: bool, toggles: bool },
+    /// A click on the bookmark.
+    Keep,
+    /// Ticks from here to the pointer, or takes them away, beside what was selected.
+    Run { before: BTreeSet<Key>, on: bool },
 }
 
 struct Press {
+    from: Point,
     at: Point,
-    index: usize,
+    /// The list can change under it.
+    key: Key,
     pull: Pull,
-    /// Without a movement it ends the selection of this one.
-    lets_go: bool,
     moved: bool,
+}
+
+impl Press {
+    /// `true`: no click any more.
+    fn moves(&mut self, at: Point, scale: f64) -> bool {
+        let far = (at.x - self.from.x).hypot(at.y - self.from.y) >= scale * DRAG_THRESHOLD;
+        self.at = at;
+        self.moved |= far;
+        self.moved
+    }
+
+    fn runs(&self) -> bool {
+        matches!(self.pull, Pull::Run { .. })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,12 +231,12 @@ pub struct Library {
     /// Arrows pressed while loading. Dropped, they would leave another selection to delete.
     early: Vec<(Pressed, Modifiers)>,
     selected: BTreeSet<Key>,
-    /// A press adds or takes away.
-    ticking: bool,
     anchor: Option<Key>,
     focus: Option<Key>,
-    hovered: Option<usize>,
+    pointer: Option<Point>,
     press: Option<Press>,
+    /// An `Event::Wake` is due.
+    scrolls: bool,
     gesture: u64,
     /// The items another application takes files of.
     dragged: Vec<Hold>,
@@ -219,10 +246,10 @@ pub struct Library {
     acts: [Button; ACTS.len()],
     place: Option<Place>,
     places: [Button; PLACES.len()],
-    kinds: Dropdown,
     only: Dropdown,
     connect: Button,
     clear: Button,
+    deselect: Button,
     soon: Button,
     failed: Button,
     /// Of the menu that is open.
@@ -256,7 +283,8 @@ impl Library {
     pub fn new(platform: Platform, keys: Rc<Keymap>) -> Self {
         let plain = |text: &str| Button::new(Face::Plain(text.into()));
         let quiet = |text: &str| Button::new(Face::Quiet(text.into()));
-        let kinds = ["All types", "Screenshots", "Videos", "GIFs"];
+        let mut only = Dropdown::new(ONLY.map(|(_, name)| name.into()).into(), 0);
+        (only.name, only.lines) = (Some("Filter".into()), vec![ENDING]);
         let mut library = Self {
             platform,
             keys,
@@ -274,22 +302,26 @@ impl Library {
             loading: true,
             early: Vec::new(),
             selected: BTreeSet::new(),
-            ticking: false,
             anchor: None,
             focus: None,
-            hovered: None,
+            pointer: None,
             press: None,
+            scrolls: false,
             gesture: 0,
             dragged: Vec::new(),
             requested: Vec::new(),
             thumbnails: VecDeque::new(),
-            acts: ACTS.map(|_| plain("")),
+            acts: ACTS.map(|act| match act {
+                Act::More => Button::new(Face::Icon(icon("more"))),
+                Act::Delete => Button::new(Face::Danger(icon("delete"))),
+                _ => plain(""),
+            }),
             place: None,
             places: PLACES.map(|_| quiet("")),
-            kinds: Dropdown::new(kinds.map(Into::into).into(), 0),
-            only: Dropdown::new(ONLY.map(|(_, name)| name.into()).into(), 0),
+            only,
             connect: plain("Connect…"),
             clear: plain("Clear Filters"),
+            deselect: Button::new(Face::Icon(icon("close"))),
             soon: quiet(""),
             failed: quiet(""),
             menu: Vec::new(),
@@ -297,7 +329,7 @@ impl Library {
             done: None,
             look: None,
             storage: None,
-            manage: plain("Storage & Clean Up…"),
+            manage: plain("Storage…"),
         };
         library.update_controls();
         library
@@ -309,7 +341,13 @@ impl Library {
     }
 
     pub fn drag_files(&mut self, gesture: u64, items: Vec<UploadItem>) -> Vec<Effect<Command>> {
-        if self.gesture == gesture && self.press.as_ref().is_some_and(|press| press.moved) {
+        let waits = |press: &Press| matches!(press.pull, Pull::Files { asked: true, .. });
+        if self.gesture == gesture && self.press.as_ref().is_some_and(waits) {
+            // The selection can have changed while they were prepared.
+            let ready = items.iter().map(|one| Revision::from(&one.item));
+            if self.pulled_files().map(|(files, _)| files) != Some(ready.collect()) {
+                return Vec::new();
+            }
             let files = items.into_iter().map(|item| (item.snapshot, item.hold));
             let (files, holds) = files.unzip();
             self.dragged = holds;
@@ -323,7 +361,6 @@ impl Library {
             return Vec::new();
         }
         self.loading = false;
-        self.press = None;
         self.all = entries;
         let mut out = Vec::new();
         self.filter(&mut out);
@@ -361,7 +398,6 @@ impl Library {
             self.place = None;
         }
         if moved_only && self.only() != Only::Failed {
-            // Progress comes all the time: it must not end a press.
             self.update_controls();
             out.push(Effect::Redraw(self.bounds));
         } else {
@@ -494,17 +530,15 @@ impl Library {
         ONLY[self.only.chosen].0
     }
 
-    /// Whether the menus let it through; the places count what does.
     fn fits(&self, entry: &Entry, only: Only, now: u64) -> bool {
-        KINDS[self.kinds.chosen].is_none_or(|kind| kind == entry.kind)
-            && match only {
-                Only::All => true,
-                Only::LastWeek => entry.at.saturating_add(SOON) > now,
-                Only::Soon => ending(entry, now).is_some(),
-                Only::Failed => self.has_failed(entry),
-                Only::Kept => entry.kept,
-                Only::Older => !entry.older.is_empty(),
-            }
+        match only {
+            Only::All => true,
+            Only::Of(kind) => entry.kind == kind,
+            Only::Soon => ending(entry, now).is_some(),
+            Only::Failed => self.has_failed(entry),
+            Only::Kept => entry.kept,
+            Only::Older => !entry.older.is_empty(),
+        }
     }
 
     fn filter(&mut self, out: &mut Vec<Effect<Command>>) {
@@ -513,19 +547,25 @@ impl Library {
             self.place.is_none_or(|place| place == entry.place()) && self.fits(entry, only, now)
         });
         self.shown = shown.map(|(index, _)| index).collect();
-        let mut selected = std::mem::take(&mut self.selected);
-        selected.retain(|key| self.index(key).is_some());
-        self.selected = selected;
-        self.ticking &= !self.selected.is_empty();
-        self.focus = self.focus.take().filter(|key| self.index(key).is_some());
-        self.anchor = self.anchor.take().filter(|key| self.index(key).is_some());
-        self.hovered = None;
-        self.press = None;
+        let shown: HashSet<_> = self.shown.iter().map(|&at| &self.all[at].key).collect();
+        self.selected.retain(|key| shown.contains(key));
+        self.focus.take_if(|key| !shown.contains(key));
+        self.anchor.take_if(|key| !shown.contains(key));
+        self.press.take_if(|press| !shown.contains(&press.key));
+        if let Some(Pull::Run { before, .. }) = self.press.as_mut().map(|press| &mut press.pull) {
+            before.retain(|key| shown.contains(key));
+        }
         self.layout_rows();
         self.update_controls();
         self.requested.clear();
         self.request(out);
         out.push(Effect::Redraw(self.bounds));
+    }
+
+    #[cfg(test)]
+    pub fn deselect_at(&self) -> Point {
+        let rect = self.deselect.control.rect;
+        Point::new(rect.x + 1.0, rect.y + 1.0)
     }
 
     #[cfg(test)]
@@ -543,9 +583,9 @@ impl Library {
 
     fn let_go(&mut self) {
         self.selected.clear();
-        self.ticking = false;
         self.anchor = None;
         self.focus = None;
+        self.press = None;
     }
 
     fn layout_rows(&mut self) {
@@ -623,7 +663,10 @@ impl Library {
         };
         let some = |count: usize, command| (count > 0).then_some((count, command));
         match act {
-            Act::Copy => files().map(|all| (all.len(), Command::Copy(all))),
+            Act::Copy => {
+                let written = revisions(&is_written);
+                some(written.len(), Command::Copy(written))
+            }
             Act::Save => files().map(|all| (all.len(), Command::Save(all))),
             Act::Show => files().map(|all| {
                 let ids: Vec<_> = all.iter().map(|one| one.item).collect();
@@ -655,12 +698,9 @@ impl Library {
                 some(ids.len(), Command::Download(ids))
             }
             Act::Keep => {
-                let ids = ids(&|entry| !entry.kept);
-                some(ids.len(), Command::Keep(ids, true))
-            }
-            Act::Release => {
-                let ids = ids(&|entry| entry.kept);
-                some(ids.len(), Command::Keep(ids, false))
+                let keep = !is_kept(chosen);
+                let ids = ids(&|entry| entry.kept != keep);
+                some(ids.len(), Command::Keep(ids, keep))
             }
             Act::Browse => match chosen {
                 [entry] => {
@@ -706,17 +746,16 @@ impl Library {
             false => one.into(),
         };
         match act {
-            Act::Copy => "Copy".into(),
+            Act::Copy => counted("Copy"),
             Act::CopyLink if several && count > 1 => format!("Copy Links {count}"),
             Act::CopyLink => "Copy Link".into(),
             Act::Upload => counted("Upload"),
             Act::Download => counted("Download"),
             Act::Show => show_label(self.platform).into(),
             Act::Delete => "Delete…".into(),
-            Act::More => "•••".into(),
+            Act::More => String::new(),
             Act::Save => "Save As…".into(),
-            Act::Keep => "Keep Local".into(),
-            Act::Release => "Stop Keeping".into(),
+            Act::Keep => "Protect from Cleanup".into(),
             Act::Browse => "Open in Browser".into(),
             Act::Cancel => "Cancel Transfer".into(),
             Act::DeleteOlder if count > 1 => "Delete Older Links…".into(),
@@ -727,15 +766,18 @@ impl Library {
     }
 
     fn update_controls(&mut self) {
-        for (index, (act, _)) in ACTS.into_iter().enumerate() {
-            let count = self.command(act).map_or(0, |(count, _)| count);
+        let chosen = self.chosen();
+        let counts = ACTS.map(|act| self.command_for(act, &chosen).map_or(0, |(count, _)| count));
+        for (index, (act, count)) in ACTS.into_iter().zip(counts).enumerate() {
             let label = self.label(act, count);
             let button = &mut self.acts[index];
-            button.face = Face::Plain(label);
             button.control.enabled = match act {
                 Act::More => !self.selected.is_empty(),
                 _ => count > 0,
             };
+            if let Face::Plain(text) = &mut button.face {
+                *text = label;
+            }
         }
         if let Some(mut look) = self.look.take() {
             let key = Key::Cloud(look.id.clone());
@@ -746,77 +788,86 @@ impl Library {
             }
             self.look = Some(look);
         }
-        let (now, only) = (now(), self.only());
-        let mut counts = [0; PLACES.len()];
-        let (mut soon, mut failed) = (0, 0);
-        for entry in &self.all {
-            soon += usize::from(ending(entry, now).is_some());
-            failed += usize::from(self.has_failed(entry));
-            if self.fits(entry, only, now) {
-                for (count, (place, _)) in counts.iter_mut().zip(PLACES) {
-                    *count += usize::from(place.is_none_or(|place| place == entry.place()));
-                }
-            }
-        }
-        for ((button, count), (place, _)) in self.places.iter_mut().zip(counts).zip(PLACES) {
+        let now = now();
+        let ending = |entry: &&Entry| ending(entry, now).is_some();
+        let soon = self.all.iter().filter(ending).count();
+        let failed = self.all.iter().filter(|entry| self.has_failed(entry));
+        let failed = failed.count();
+        for (button, (place, _)) in self.places.iter_mut().zip(PLACES) {
             button.selected = self.place == place;
             button.face = match place {
-                None => Face::Quiet(format!("All {count}")),
-                Some(place) => {
-                    let text = format!("{} {count}", place_name(place));
-                    Face::Marked(icon(mark(place)), text)
-                }
+                None => Face::Quiet("All".into()),
+                Some(place) => Face::Marked(icon(mark(place)), place_name(place).into()),
             };
         }
-        self.soon.face = Face::Quiet(format!("{soon} ending soon"));
-        self.failed.face = Face::Quiet(format!("{failed} failed"));
+        self.soon.face = Face::Alarm(format!("{soon} ending soon"), self.theme.warning());
+        self.failed.face = Face::Alarm(format!("{failed} failed"), self.theme.failure());
         let away = matches!(self.cloud, Cloud::Away(_));
         let label = if away { "Try Again" } else { "Connect…" };
         self.connect.face = Face::Plain(label.into());
-        self.place_controls(soon > 0, failed > 0);
+        self.place_controls(soon, failed);
     }
 
     /// What is not there has no place.
-    fn place_controls(&mut self, soon: bool, failed: bool) {
+    fn place_controls(&mut self, soon: usize, failed: usize) {
         let theme = self.theme;
         let px = |n| theme.px(n);
         let row = |x: f64, y: f64, width: f64| Rect::new(px(x), px(y), px(width), px(26.0));
-        let mut left = 20.0;
-        for (button, (_, width)) in self.acts.iter_mut().zip(ACTS) {
-            button.control.rect = row(left, 13.0, width);
-            left += width + 7.0;
+        let there = |on: bool, rect: Rect| if on { rect } else { Rect::default() };
+        let end = self.bounds.width / theme.scale - 20.0;
+        let several = self.selected.len() > 1;
+        let picks = !self.selected.is_empty();
+        let mut right = end;
+        for (button, act) in self.acts.iter_mut().zip(ACTS).rev() {
+            let text = match &button.face {
+                Face::Plain(text) => text.chars().count() as f64,
+                _ => 0.0,
+            };
+            let width = match act {
+                Act::More | Act::Delete => 33.0,
+                Act::Copy if !several => 52.0,
+                // The same place for both: nothing moves when the link comes.
+                Act::Upload | Act::CopyLink if !several => 80.0,
+                _ => text * 6.4 + 22.0,
+            };
+            let on = button.control.enabled;
+            button.control.rect = there(on, row(right - width, TOP_ROW, width));
+            if on {
+                right -= width + if act == Act::Delete { 16.0 } else { 6.0 };
+            }
         }
-        let connected = self.cloud != Cloud::Off;
+        self.deselect.control.rect = there(picks, row(15.0, TOP_ROW, 26.0));
+        let connected = self.is_connected();
         let mut left = 20.0;
         for (button, (_, width)) in self.places.iter_mut().zip(PLACES) {
-            button.control.rect = if connected {
-                row(left, 55.0, width)
-            } else {
-                Rect::default()
-            };
+            button.control.rect = there(connected && !picks, row(left, TOP_ROW, width));
             left += width;
         }
-        let end = self.bounds.width / theme.scale - 20.0;
-        self.only.control.rect = row(end - 108.0, 55.0, 108.0);
-        self.kinds.control.rect = row(end - 108.0 - 8.0 - 106.0, 55.0, 106.0);
+        self.only.control.rect = there(!picks, row(end - 108.0, TOP_ROW, 108.0));
         let foot = self.bounds.height / theme.scale - FOOT + 4.0;
-        let free = self.selected.is_empty() && self.said.is_none();
-        self.manage.control.rect = row(end - 142.0, foot, 142.0);
+        self.manage.control.rect = row(end - 77.0, foot, 77.0);
         let away = matches!(self.cloud, Cloud::Away(_));
-        self.connect.control.rect = match () {
-            () if !connected => row(150.0, 55.0, 86.0),
-            () if away && free => row(end - 142.0 - 90.0, foot, 82.0),
-            () => Rect::default(),
+        let mut right = end - 77.0 - 5.0;
+        self.connect.control.rect = if away {
+            right -= 82.0;
+            row(right, foot, 82.0)
+        } else {
+            there(!connected && !picks, row(100.0, TOP_ROW, 86.0))
         };
-        let mut right = end - 142.0 - 4.0;
-        for (button, is_there) in [(&mut self.failed, failed), (&mut self.soon, soon)] {
-            // The menu of the filters has them too.
-            button.control.rect = if is_there && free && !away && right > 460.0 {
-                right -= 100.0;
-                row(right, foot, 96.0)
-            } else {
-                Rect::default()
-            };
+        // Of what is said at the left.
+        let long = away || self.said.is_some();
+        let room = if long { 400.0 } else { 290.0 };
+        for (button, count, text) in [
+            (&mut self.failed, failed, 56.0),
+            (&mut self.soon, soon, 96.0),
+        ] {
+            let width = text + 7.0 * f64::from(count.max(1).ilog10());
+            // The filter has them too.
+            let on = count > 0 && right - width > room;
+            button.control.rect = there(on, row(right - width, foot, width));
+            if on {
+                right -= width + 3.0;
+            }
         }
         let is_filtered = self.shown.is_empty() && !self.all.is_empty();
         self.clear.control.rect = if is_filtered {
@@ -848,6 +899,63 @@ impl Library {
     fn tick(&self, tile: Rect) -> Rect {
         let px = |value| self.theme.px(value);
         Rect::new(tile.x + px(7.0), tile.y + px(7.0), px(20.0), px(20.0))
+    }
+
+    /// Around the circle, larger than it.
+    fn tick_target(&self, tile: Rect) -> Rect {
+        let side = self.theme.px(36.0);
+        Rect::new(tile.x, tile.y, side, side)
+    }
+
+    /// Of a card with a copy here, opposite the circle.
+    fn bookmark(&self, index: usize, tile: Rect) -> Option<(Rect, Rect)> {
+        let px = |value| self.theme.px(value);
+        let side = px(32.0);
+        let target = Rect::new(tile.right() - side, tile.y, side, side);
+        let at = Rect::new(
+            tile.right() - px(27.0),
+            tile.y + px(7.0),
+            px(20.0),
+            px(20.0),
+        );
+        self.entry(index).is_here().then_some((at, target))
+    }
+
+    /// The name of the button under the pointer that shows none.
+    fn hint(&self) -> Option<(String, Rect)> {
+        let close = match (&self.look, &self.storage) {
+            (Some(look), _) => Some(&look.buttons[CLOSE].0),
+            (_, Some(storage)) => Some(storage.close()),
+            _ => None,
+        };
+        let over = |button: &Button| {
+            let control = &button.control;
+            (control.is_hovered() && control.rect.width > 0.0).then_some(control.rect)
+        };
+        if let Some(close) = close {
+            return Some(("Close".into(), over(close)?));
+        }
+        if let Some(at) = over(&self.deselect) {
+            return Some(("Deselect  Esc".into(), at));
+        }
+        for (button, act) in self.acts.iter().zip(ACTS) {
+            let name = match act {
+                Act::More => "More".into(),
+                Act::Delete => self.keys.hint("library.delete", self.platform),
+                _ => continue,
+            };
+            if let Some(at) = over(button) {
+                return Some((name, at));
+            }
+        }
+        let pointer = self.pointer.filter(|_| self.press.is_none())?;
+        let (index, tile) = self.hit(pointer)?;
+        let (at, target) = self.bookmark(index, tile)?;
+        let name = match self.entry(index).kept {
+            true => "Protected from cleanup",
+            false => "Protect from cleanup",
+        };
+        target.contains(pointer).then(|| (name.into(), at))
     }
 
     fn hit(&self, point: Point) -> Option<(usize, Rect)> {
@@ -963,9 +1071,17 @@ impl Library {
     }
 
     fn add_run(&mut self, from: usize, to: usize) {
+        self.set_run(from, to, true);
+    }
+
+    fn set_run(&mut self, from: usize, to: usize, on: bool) {
         for index in from.min(to)..=from.max(to) {
             let key = self.entry(index).key.clone();
-            self.selected.insert(key);
+            if on {
+                self.selected.insert(key);
+            } else {
+                self.selected.remove(&key);
+            }
         }
     }
 
@@ -1004,7 +1120,6 @@ impl Library {
         } else {
             self.select_only(target);
         }
-        self.ticking = self.selected.len() > 1;
         let row = &self.rows[self.rows.partition_point(|row| row.entries.end <= target)];
         let offset = self.scroll.offset();
         let next = if row.top < offset {
@@ -1028,64 +1143,180 @@ impl Library {
             Platform::Mac => modifiers.meta,
             Platform::Windows | Platform::Linux => modifiers.control,
         };
-        if modifiers.shift {
+        let on_tick = self.tick_target(tile).contains(at);
+        let bookmark = self.bookmark(index, tile);
+        let on_keep = bookmark.is_some_and(|(_, target)| target.contains(at));
+        if modifiers.shift && !on_keep {
             self.select_to(index, toggles);
-            self.ticking = true;
             return None;
         }
-        let ticks = toggles || self.tick(tile).contains(at);
-        if clicks == 2 && !ticks && !self.ticking {
+        if clicks == 2 && !toggles && !on_tick && !on_keep {
             return self.open(index);
         }
         let key = self.entry(index).key.clone();
-        let was = self.selected.contains(&key);
-        let before = self.selected.clone();
-        self.ticking |= ticks;
-        if !self.ticking {
-            self.select_only(index);
-        } else if !was {
-            self.selected.insert(key.clone());
-            self.anchor = Some(key.clone());
-            self.focus = Some(key);
-        }
-        let pull = if self.ticking && !was {
-            Pull::Run(before)
+        let pull = if on_keep {
+            Pull::Keep
+        } else if on_tick {
+            Pull::Run {
+                before: self.selected.clone(),
+                on: !self.selected.contains(&key),
+            }
         } else {
-            Pull::Files
+            Pull::Files {
+                asked: false,
+                toggles,
+            }
         };
         self.press = Some(Press {
+            from: at,
             at,
-            index,
+            key,
             pull,
-            lets_go: self.ticking && was,
             moved: false,
         });
+        self.run();
         None
     }
 
-    fn pulled(&mut self, at: Point) -> Option<Command> {
-        let press = self.press.as_ref()?;
-        let far = (at.x - press.at.x).hypot(at.y - press.at.y) >= self.theme.px(4.0);
-        match &press.pull {
-            Pull::Files if press.moved || !far => None,
-            Pull::Files => {
-                let Some((_, Command::Copy(all))) = self.command(Act::Copy) else {
-                    return None;
-                };
-                self.press.as_mut()?.moved = true;
-                Some(Command::Drag(self.gesture, all))
-            }
-            Pull::Run(before) => {
-                let (before, from) = (before.clone(), press.index);
-                let (to, _) = self.hit(at)?;
-                self.selected = before;
-                self.add_run(from, to);
+    /// On the release: a drag of a card leaves the selection as it is.
+    fn clicked(&mut self, key: Key, toggles: bool) {
+        if !toggles {
+            self.selected = BTreeSet::from([key.clone()]);
+        } else if !self.selected.remove(&key) {
+            self.selected.insert(key.clone());
+        }
+        self.anchor = Some(key.clone());
+        self.focus = Some(key);
+    }
+
+    fn pulled(&mut self, at: Point, out: &mut Vec<Effect<Command>>) -> Option<Command> {
+        let press = self.press.as_mut()?;
+        if !press.moves(at, self.theme.scale) {
+            return None;
+        }
+        match press.pull {
+            Pull::Keep | Pull::Files { asked: true, .. } => None,
+            Pull::Files { .. } => self.drag(out),
+            Pull::Run { .. } => {
+                self.run();
+                if !self.scrolls && self.scroll_step() != 0.0 {
+                    self.scrolls = true;
+                    out.push(Effect::WakeAfter(SCROLL_EVERY));
+                }
                 None
             }
         }
     }
 
+    /// Of the pressed card, or of all selected when it is one of them; and how many cards that is.
+    /// `None`: some are not written yet.
+    fn pulled_files(&self) -> Option<(Vec<Revision>, usize)> {
+        let key = &self.press.as_ref()?.key;
+        let entries = if self.selected.contains(key) {
+            self.chosen()
+        } else {
+            vec![self.entry(self.index(key)?)]
+        };
+        let here = entries.iter().filter(|entry| entry.is_here());
+        let files = here.map(|entry| entry.file.as_ref().and(entry.revision()));
+        Some((files.collect::<Option<_>>()?, entries.len()))
+    }
+
+    /// Asked again with the next movement until all are written.
+    fn drag(&mut self, out: &mut Vec<Effect<Command>>) -> Option<Command> {
+        let (files, count) = self.pulled_files()?;
+        let said = match (files.len(), count) {
+            (0, _) => Some("Download from Cloud first".into()),
+            (some, all) if some < all => {
+                Some(format!("{some} of {all} · {} Cloud only", all - some))
+            }
+            _ => None,
+        };
+        if let Pull::Files { asked, .. } = &mut self.press.as_mut()?.pull {
+            *asked = true;
+        }
+        if said.is_some() {
+            (self.said, self.done) = (said, None);
+            self.update_controls();
+            out.push(Effect::Redraw(self.bounds));
+        }
+        (!files.is_empty()).then_some(Command::Drag(self.gesture, files))
+    }
+
+    /// Ticks what lies between the pressed circle and the pointer.
+    fn run(&mut self) {
+        let Some(Press {
+            at,
+            key,
+            pull: Pull::Run { before, on },
+            ..
+        }) = &self.press
+        else {
+            return;
+        };
+        let (at, key, on) = (*at, key.clone(), *on);
+        let Some(from) = self.index(&key) else {
+            return;
+        };
+        let (before, to) = (before.clone(), self.nearest(at, from));
+        self.selected = before;
+        self.set_run(from, to, on);
+        self.anchor = Some(key);
+        self.focus = Some(self.entry(to).key.clone());
+    }
+
+    /// The card at the pointer, also beside the cards; between two days the one nearer to `from`.
+    fn nearest(&self, at: Point, from: usize) -> usize {
+        let view = self.viewport;
+        let y = at.y.clamp(view.y, (view.bottom() - 1.0).max(view.y));
+        let y = y - view.y + self.scroll.offset();
+        let row = self.rows.partition_point(|row| row.bottom <= y);
+        let row = &self.rows[row.min(self.rows.len() - 1)];
+        let first = row.entries.start;
+        if row.entries.is_empty() {
+            return if from < first { first - 1 } else { first };
+        }
+        let stride = self.theme.px(TILE_WIDTH + 12.0);
+        let column = ((at.x - self.cell(row, first).x) / stride).max(0.0) as usize;
+        (first + column).min(row.entries.end - 1)
+    }
+
+    /// How far the list goes next under a run of ticks; faster further out.
+    fn scroll_step(&self) -> f64 {
+        let runs = |press: &&Press| press.moved && press.runs();
+        let Some(press) = self.press.as_ref().filter(runs) else {
+            return 0.0;
+        };
+        let (view, edge) = (self.viewport, self.theme.px(EDGE));
+        let above = view.y + edge - press.at.y;
+        let below = press.at.y - (view.bottom() - edge);
+        let step = |depth: f64| (depth / (2.0 * edge)).min(1.0) * self.theme.px(14.0);
+        if above > 0.0 {
+            -step(above).max(1.0)
+        } else if below > 0.0 {
+            step(below).max(1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn scroll_run(&mut self, out: &mut Vec<Effect<Command>>) {
+        let offset = self.scroll.offset() + self.scroll_step();
+        self.scrolls = self
+            .scroll
+            .set(offset, self.content_height(), self.viewport.height);
+        if self.scrolls {
+            self.run();
+            self.update_controls();
+            self.request(out);
+            out.push(Effect::Redraw(self.bounds));
+            out.push(Effect::WakeAfter(SCROLL_EVERY));
+        }
+    }
+
     fn open(&mut self, index: usize) -> Option<Command> {
+        // What opens gets the release.
+        self.press = None;
         let entry = self.entry(index);
         let id = match &entry.key {
             Key::Local(id) => return Some(Command::Open(*id)),
@@ -1107,12 +1338,11 @@ impl Library {
     }
 
     fn open_menu(&mut self, at: Point, out: &mut Vec<Effect<Command>>) {
-        const ALL: [Act; 13] = [
+        const ALL: [Act; 12] = [
             Act::Copy,
             Act::Save,
             Act::Show,
             Act::Keep,
-            Act::Release,
             Act::Upload,
             Act::Download,
             Act::Cancel,
@@ -1122,29 +1352,45 @@ impl Library {
             Act::DeleteLinks,
             Act::Delete,
         ];
+        let chosen = self.chosen();
         let acts = ALL
             .iter()
-            .filter_map(|&act| Some((act, self.command(act)?.0)));
+            .filter_map(|&act| Some((act, self.command_for(act, &chosen)?.0)));
         let (acts, items) = acts
             .map(|(act, count)| (act, self.label(act, count)))
             .unzip();
+        let acts: Vec<Act> = acts;
+        let group = |act: &Act| match act {
+            Act::Copy | Act::Save | Act::Show => 0,
+            Act::Keep | Act::Upload | Act::Download | Act::Cancel => 1,
+            Act::Delete => 3,
+            _ => 2,
+        };
+        let starts = |index: &usize| group(&acts[*index]) != group(&acts[index - 1]);
+        let lines = (1..acts.len()).filter(starts).collect();
+        let keep = acts.iter().position(|act| *act == Act::Keep);
+        let checked = keep.filter(|_| is_kept(&chosen));
         self.menu = acts;
-        let checked = None;
-        out.push(Effect::Menu(Menu { at, items, checked }));
+        out.push(Effect::Menu(Menu {
+            at,
+            items,
+            checked,
+            lines,
+        }));
     }
 
-    /// The second line of a card.
-    fn words(&self, entry: &Entry, now: u64) -> (String, Color) {
+    /// What somebody should know, in place of the size.
+    fn alarm(&self, entry: &Entry, now: u64) -> Option<(String, Color)> {
         let theme = &self.theme;
         match self.tracks.get(&entry.key) {
-            Some(Track::Waiting) => return ("Waiting…".into(), theme.lit()),
+            Some(Track::Waiting) => return Some(("Waiting…".into(), theme.lit())),
             Some(Track::Moving(done)) => {
                 let what = if entry.is_here() {
                     "Uploading"
                 } else {
                     "Downloading"
                 };
-                return (format!("{what} {:.0}%", done * 100.0), theme.lit());
+                return Some((format!("{what} {:.0}%", done * 100.0), theme.lit()));
             }
             Some(Track::Failed(_)) => {
                 let what = if entry.is_here() {
@@ -1152,42 +1398,98 @@ impl Library {
                 } else {
                     "Download failed"
                 };
-                return (what.into(), theme.failure());
+                return Some((what.into(), theme.failure()));
             }
             None => {}
         }
         if !entry.older.is_empty() {
-            return ("Older link live".into(), theme.warning());
+            return Some(("Older link live".into(), theme.warning()));
         }
         if let Some((what, days)) = ending(entry, now) {
-            return (format!("{what} {days}d"), theme.warning());
+            return Some((format!("{what} {days}d"), theme.warning()));
         }
-        let text = match entry.place() {
-            _ if entry.kept => "Kept local",
-            Place::Local if entry.ended => "Link expired",
-            place => place_name(place),
-        };
-        (text.into(), theme.secondary)
+        let is_ended = entry.ended && entry.place() == Place::Local;
+        is_ended.then(|| ("Link expired".into(), theme.secondary))
     }
 
-    fn details(&self) -> String {
+    /// The longer one first.
+    fn details(&self) -> [String; 2] {
         let chosen = self.chosen();
         let bytes: u64 = chosen.iter().map(|entry| entry.bytes).sum();
-        let mut said = format!("{} selected · {}", chosen.len(), size_text(bytes));
+        let count = format!("{} selected", chosen.len());
+        let mut more = String::new();
         if let [entry] = chosen[..] {
             if let Some(Track::Failed(why)) = self.tracks.get(&entry.key) {
-                return format!("{} · {why}", self.words(entry, now()).0);
+                let what = self
+                    .alarm(entry, now())
+                    .map_or(String::new(), |(what, _)| what);
+                return [format!("{what} · {why}"), (*why).into()];
             }
             if let Some((_, day)) = &entry.link {
-                said.push_str(&format!(" · Link ends {day}"));
+                more.push_str(&format!(" · Link ends {day}"));
             }
             if entry.kept {
-                said.push_str(" · Kept local");
+                more.push_str(" · Protected");
             } else if let Some((_, day)) = &entry.due {
-                said.push_str(&format!(" · Local until {day}"));
+                more.push_str(&format!(" · Local until {day}"));
             }
         }
-        said
+        [
+            format!("{count} · {}{more}", size_text(bytes)),
+            format!("{count}{more}"),
+        ]
+    }
+
+    fn paint_top(&self, canvas: &mut dyn Canvas) {
+        let theme = &self.theme;
+        let px = |n| theme.px(n);
+        let bar = Rect {
+            height: px(TOP - 1.0),
+            ..self.bounds
+        };
+        canvas.fill(&Path::rect(bar), theme.bar_top());
+        let line = Rect {
+            y: bar.bottom() - px(1.0),
+            height: px(1.0),
+            ..bar
+        };
+        canvas.fill(&Path::rect(line), theme.edge());
+        let middle = px(TOP_ROW + 13.0);
+        if !self.selected.is_empty() {
+            self.deselect.paint(canvas, theme);
+            let acts = self.acts.iter().zip(ACTS);
+            let acts = acts.filter(|(button, _)| button.control.enabled);
+            let mut end = self.bounds.width;
+            for (button, act) in acts {
+                if matches!(act, Act::More | Act::Delete) {
+                    theme.group(canvas, button.control.rect);
+                }
+                button.paint(canvas, theme);
+                end = end.min(button.control.rect.x);
+            }
+            let left = px(47.0);
+            let room = Rect::new(left, 0.0, (end - px(10.0) - left).max(0.0), bar.height);
+            let [long, short] = self.details();
+            let fits = theme.measure(canvas, &long).width <= room.width;
+            canvas.save();
+            canvas.clip(&Path::rect(room));
+            let said = if fits { long } else { short };
+            theme.text(canvas, &said, left, middle, theme.text);
+            canvas.restore();
+            return;
+        }
+        if self.is_connected() {
+            let [first, .., last] = &self.places;
+            let group = crate::document::union(first.control.rect, last.control.rect);
+            theme.group(canvas, group);
+            for button in &self.places {
+                button.paint(canvas, theme);
+            }
+        } else {
+            theme.text(canvas, "Local only", px(24.0), middle, theme.text);
+            self.connect.paint(canvas, theme);
+        }
+        self.only.paint(canvas, theme);
     }
 
     fn paint_foot(&self, canvas: &mut dyn Canvas) {
@@ -1206,11 +1508,14 @@ impl Library {
         };
         canvas.fill(&Path::rect(line), theme.edge());
         let middle = foot.y + foot.height / 2.0;
-        let said = self.said.clone();
-        let said = said.or_else(|| (!self.selected.is_empty()).then(|| self.details()));
-        if let Some(said) = said {
-            self.manage.paint(canvas, theme);
-            return theme.text(canvas, &said, px(20.0), middle, theme.text);
+        self.manage.paint(canvas, theme);
+        for button in [&self.connect, &self.soon, &self.failed] {
+            if button.control.rect.y >= foot.y {
+                button.paint(canvas, theme);
+            }
+        }
+        if let Some(said) = &self.said {
+            return theme.text(canvas, said, px(20.0), middle, theme.text);
         }
         let here = self.all.iter().filter(|entry| entry.is_here());
         let here: u64 = here.map(|entry| entry.bytes + entry.undo).sum();
@@ -1232,7 +1537,14 @@ impl Library {
                 total(canvas, "mark.cloud", &stored);
                 if let Some(part) = nearly_full(self.space) {
                     let bar = Rect::new(left, middle - px(2.0), px(64.0), px(4.0));
-                    self.paint_bar(canvas, bar, part);
+                    let next = [&self.soon, &self.failed, &self.manage];
+                    let next = next.map(|button| button.control.rect);
+                    if next
+                        .iter()
+                        .all(|next| next.width == 0.0 || bar.right() < next.x)
+                    {
+                        self.paint_bar(canvas, bar, part);
+                    }
                 }
             }
             Cloud::Away(since) => {
@@ -1241,12 +1553,6 @@ impl Library {
                     None => "Cannot reach the server".into(),
                 };
                 total(canvas, "mark.cloud", &text);
-            }
-        }
-        self.manage.paint(canvas, theme);
-        for button in [&self.connect, &self.soon, &self.failed] {
-            if button.control.rect.y >= foot.y {
-                button.paint(canvas, theme);
             }
         }
     }
@@ -1306,26 +1612,29 @@ impl Library {
         let x = tile.x + px(9.0);
         let middle = preview.bottom() + px(13.0);
         theme.text(canvas, &entry.time, x, middle, theme.text);
-        let size = size_text(entry.bytes);
-        let right = tile.right() - px(9.0) - theme.measure(canvas, &size).width;
-        theme.text(canvas, &size, right, middle, theme.secondary);
-        let place = entry.place();
-        let tint = if place == Place::Local {
-            theme.secondary
-        } else {
-            theme.lit()
-        };
-        let middle = preview.bottom() + px(31.0);
+        let x = x + theme.measure(canvas, &entry.time).width + px(6.0);
+        let size = || (size_text(entry.bytes), theme.secondary);
+        let (words, color) = self.alarm(entry, now).unwrap_or_else(size);
+        theme.text(canvas, &words, x, middle, color);
         let side = px(16.0);
-        let at = Rect::new(x, (middle - side / 2.0).round(), side, side);
-        paint_icon(canvas, &icon(mark(place)), at, tint);
-        let (words, color) = self.words(entry, now);
-        canvas.save();
-        canvas.clip(&Path::rect(tile.inset(px(4.0))));
-        theme.text(canvas, &words, at.right() + px(5.0), middle, color);
-        canvas.restore();
-        if self.ticking || self.hovered == Some(index) {
-            self.paint_tick(canvas, self.tick(tile), selected && self.ticking);
+        let y = (middle - side / 2.0).round();
+        let at = Rect::new(tile.right() - px(7.0) - side, y, side, side);
+        let place = entry.place();
+        // Longer words say themselves that it is on its way.
+        let has_room = x + theme.measure(canvas, &words).width <= at.x;
+        if place != Place::Local && has_room {
+            paint_icon(canvas, &icon(mark(place)), at, theme.lit());
+        }
+        let press = self.press.as_ref();
+        let runs = press.is_some_and(Press::runs);
+        let hovered = self
+            .pointer
+            .is_some_and(|at| self.hit(at).is_some_and(|one| one.0 == index));
+        if runs || !self.selected.is_empty() || hovered {
+            self.paint_tick(canvas, self.tick(tile), selected);
+        }
+        if let Some((at, _)) = self.bookmark(index, tile).filter(|_| hovered || entry.kept) {
+            self.paint_bookmark(canvas, at, entry.kept);
         }
         if selected {
             let focused = self.focus.as_ref() == Some(&entry.key);
@@ -1334,24 +1643,40 @@ impl Library {
         }
     }
 
+    fn paint_bookmark(&self, canvas: &mut dyn Canvas, at: Rect, kept: bool) {
+        self.paint_disc(canvas, at, Color::BLACK.with_alpha(90));
+        let (lines, inner) = (icon("keep"), at.inset(self.theme.px(3.0)));
+        if kept {
+            canvas.save();
+            canvas.transform(Transform::map(Rect::new(0.0, 0.0, 16.0, 16.0), inner));
+            canvas.fill(&lines, Color::WHITE);
+            canvas.restore();
+        }
+        paint_icon(canvas, &lines, inner, Color::WHITE);
+    }
+
     fn paint_tick(&self, canvas: &mut dyn Canvas, at: Rect, on: bool) {
-        let theme = &self.theme;
-        let round = Path::ellipse(at);
         let ground = if on {
-            theme.accent
+            self.theme.accent
         } else {
             Color::BLACK.with_alpha(90)
         };
+        self.paint_disc(canvas, at, ground);
+        if on {
+            let inner = at.inset(self.theme.px(3.0));
+            paint_icon(canvas, &icon("mark.tick"), inner, Color::WHITE);
+        }
+    }
+
+    fn paint_disc(&self, canvas: &mut dyn Canvas, at: Rect, ground: Color) {
+        let theme = &self.theme;
+        let round = Path::ellipse(at);
         canvas.fill(&round, ground);
         let line = Stroke {
             width: theme.px(1.0),
             dash: None,
         };
         canvas.stroke(&round, line, Color::WHITE.with_alpha(200));
-        if on {
-            let inner = at.inset(theme.px(3.0));
-            paint_icon(canvas, &icon("mark.tick"), inner, Color::WHITE);
-        }
     }
 
     fn paint_look(&self, canvas: &mut dyn Canvas, look: &Look) {
@@ -1455,7 +1780,7 @@ impl Look {
                 (button(Face::Primary, "Download"), Act::Download),
                 (button(Face::Plain, "Copy Link"), Act::CopyLink),
                 (button(Face::Plain, browse), Act::Browse),
-                (button(Face::Quiet, "✕"), Act::More),
+                (Button::new(Face::Icon(icon("close"))), Act::More),
             ],
         }
     }
@@ -1505,28 +1830,7 @@ impl Surface for Library {
         let theme = self.theme;
         let px = |n| theme.px(n);
         canvas.fill(&Path::rect(self.bounds), theme.background);
-        let bar = Rect {
-            height: px(TOP - 1.0),
-            ..self.bounds
-        };
-        theme.bar(canvas, bar);
-        for button in &self.acts {
-            button.paint(canvas, &theme);
-        }
-        if self.is_connected() {
-            let [first, .., last] = &self.places;
-            let group = crate::document::union(first.control.rect, last.control.rect);
-            theme.group(canvas, group);
-            for button in &self.places {
-                button.paint(canvas, &theme);
-            }
-        } else {
-            let middle = px(55.0) + px(13.0);
-            theme.text(canvas, "Local only", px(24.0), middle, theme.text);
-            self.connect.paint(canvas, &theme);
-        }
-        self.kinds.paint(canvas, &theme);
-        self.only.paint(canvas, &theme);
+        self.paint_top(canvas);
         if self.shown.is_empty() {
             let lines = match (self.loading, self.all.is_empty()) {
                 (true, _) => ["Loading captures…", ""],
@@ -1572,10 +1876,34 @@ impl Surface for Library {
         if let Some(storage) = &self.storage {
             self.paint_storage(canvas, storage);
         }
+        if let Some((text, of)) = self.hint() {
+            theme.hint(canvas, &text, of, of, self.bounds);
+        }
     }
 
     fn event(&mut self, event: &Event, _: &dyn TextMeasure) -> Vec<Effect<Command>> {
+        let before = self.hint();
+        let mut out = self.handle(event);
+        if before != self.hint() {
+            out.push(Effect::Redraw(self.bounds));
+        }
+        out
+    }
+}
+
+impl Library {
+    fn handle(&mut self, event: &Event) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
+        let hovered = |library: &Self| Some(library.hit(library.pointer?)?.0);
+        let was = hovered(self);
+        match *event {
+            Event::PointerMove { at, .. } => self.pointer = Some(at),
+            Event::PointerLeave => self.pointer = None,
+            _ => {}
+        }
+        if was != hovered(self) {
+            out.push(Effect::Redraw(self.viewport));
+        }
         match *event {
             Event::View(view) => {
                 self.change_view(view);
@@ -1583,11 +1911,26 @@ impl Surface for Library {
                 out.push(Effect::Redraw(self.bounds));
                 return out;
             }
-            Event::Focus(on) => {
-                self.press = None;
-                if on {
-                    out.push(Effect::Command(Command::Focused));
+            Event::Focus(true) => {
+                let now = now();
+                let stale = self.all.iter().any(|entry| {
+                    let ends = |left: u64| entry.ends.is_some_and(|at| at <= now + left);
+                    let older = entry.older.iter().any(|link| link.expires_at <= now);
+                    older || ends(0) || entry.safe && ends(SAFE_MS)
+                });
+                out.push(Effect::Command(Command::Focused { stale }));
+                // What is due comes nearer by itself.
+                self.filter(&mut out);
+            }
+            Event::Focus(false) => {
+                if self.press.take().is_some_and(|press| press.runs()) {
+                    // The empty circles go.
+                    out.push(Effect::Redraw(self.viewport));
                 }
+            }
+            Event::Wake => {
+                self.scroll_run(&mut out);
+                return out;
             }
             Event::Menu(picked) if !self.menu.is_empty() => {
                 let acts = std::mem::take(&mut self.menu);
@@ -1613,13 +1956,14 @@ impl Surface for Library {
             out.push(Effect::Redraw(self.bounds));
         }
         let mut act = None;
-        for (button, (one, _)) in self.acts.iter_mut().zip(ACTS) {
+        for (button, one) in self.acts.iter_mut().zip(ACTS) {
             if button.event(event, &mut out) {
                 act = Some(one);
             }
         }
         if act == Some(Act::More) {
-            let of = self.acts[ACTS.len() - 1].control.rect;
+            let more = ACTS.iter().position(|act| *act == Act::More);
+            let of = self.acts[more.unwrap_or(0)].control.rect;
             self.open_menu(Point::new(of.x, of.bottom() + self.theme.px(4.0)), &mut out);
             return out;
         }
@@ -1630,17 +1974,22 @@ impl Surface for Library {
                 filtered = true;
             }
         }
-        filtered |= self.kinds.event(event, &mut out);
         filtered |= self.only.event(event, &mut out);
         for (button, only) in [
             (&mut self.clear, 0),
-            (&mut self.soon, 2),
-            (&mut self.failed, 3),
+            (&mut self.soon, ENDING),
+            (&mut self.failed, FAILED),
         ] {
             if button.event(event, &mut out) {
-                (self.place, self.kinds.chosen, self.only.chosen) = (None, 0, only);
+                (self.place, self.only.chosen) = (None, only);
                 filtered = true;
             }
+        }
+        if self.deselect.event(event, &mut out) {
+            self.let_go();
+            self.update_controls();
+            out.push(Effect::Redraw(self.bounds));
+            return out;
         }
         if self.manage.event(event, &mut out) {
             self.open_storage();
@@ -1667,7 +2016,7 @@ impl Surface for Library {
                     self.viewport.height,
                 ) {
                     self.request(&mut out);
-                    self.hovered = self.hit(at).map(|(index, _)| index);
+                    self.run();
                     out.push(Effect::Redraw(self.viewport));
                 }
             }
@@ -1686,9 +2035,9 @@ impl Surface for Library {
                 ..
             } => {
                 if let Some((index, _)) = self.hit(at) {
+                    self.press = None;
                     if !self.selected.contains(&self.entry(index).key) {
                         self.select_only(index);
-                        self.ticking = false;
                     }
                     self.update_controls();
                     out.push(Effect::Redraw(self.bounds));
@@ -1697,29 +2046,33 @@ impl Surface for Library {
                 }
             }
             Event::PointerMove { at, .. } => {
-                let hovered = self.hit(at).map(|(index, _)| index);
-                if hovered != self.hovered {
-                    self.hovered = hovered;
-                    out.push(Effect::Redraw(self.viewport));
-                }
-                command = self.pulled(at);
-            }
-            Event::PointerLeave if self.hovered.take().is_some() => {
-                out.push(Effect::Redraw(self.viewport));
+                command = self.pulled(at, &mut out);
             }
             Event::PointerUp {
                 at,
                 button: PointerButton::Primary,
                 ..
             } => {
-                if let Some(press) = self.press.take()
-                    && press.lets_go
-                    && !press.moved
-                    && self.hit(at).is_some_and(|(index, _)| index == press.index)
-                {
-                    let key = self.entry(press.index).key.clone();
-                    self.selected.remove(&key);
-                    self.ticking = !self.selected.is_empty();
+                // The last movement can be missing.
+                let scale = self.theme.scale;
+                let press = self.press.as_mut();
+                if press.is_some_and(|press| press.at != at && press.moves(at, scale)) {
+                    self.run();
+                }
+                if let Some(press) = self.press.take() {
+                    match press.pull {
+                        Pull::Files { toggles, .. } if !press.moved => {
+                            self.clicked(press.key, toggles);
+                        }
+                        Pull::Keep if !press.moved => {
+                            let entry = self.index(&press.key).map(|index| self.entry(index));
+                            let entry =
+                                entry.and_then(|entry| self.command_for(Act::Keep, &[entry]));
+                            command = entry.map(|(_, command)| command);
+                        }
+                        _ => {}
+                    }
+                    out.push(Effect::Redraw(self.bounds));
                 }
             }
             Event::DragEnd { .. } => self.dragged.clear(),
@@ -1730,6 +2083,7 @@ impl Surface for Library {
             } => {
                 // Never the window: what this was meant for can have gone by itself a moment ago.
                 self.let_go();
+                out.push(Effect::Redraw(self.bounds));
             }
             Event::KeyDown {
                 key:
@@ -1748,7 +2102,6 @@ impl Surface for Library {
                 ..
             } if self.platform.command(modifiers) && !self.shown.is_empty() => {
                 self.add_run(0, self.shown.len() - 1);
-                self.ticking = true;
             }
             Event::KeyDown {
                 key: Pressed::Enter | Pressed::NumpadEnter,
@@ -1778,6 +2131,9 @@ impl Surface for Library {
             }
         }
         if before != self.selected {
+            if matches!(event, Event::KeyDown { .. }) {
+                self.press = None;
+            }
             self.update_controls();
             out.push(Effect::Redraw(self.bounds));
         }

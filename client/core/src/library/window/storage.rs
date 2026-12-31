@@ -1,4 +1,4 @@
-//! Storage & Clean Up: what takes the space, and what can go. Nothing goes without a list of it.
+//! Storage: what takes the space, and what can go. Nothing goes without a list of it.
 
 use std::collections::BTreeSet;
 
@@ -9,23 +9,14 @@ const WIDTH: f64 = 500.0;
 const PAD: f64 = 22.0;
 /// Of a line in the list.
 const LINE: f64 = 54.0;
-const MONTH: u64 = 30 * DAY;
 
 /// What is offered, with what it is.
-const OFFERS: [(&str, &str); 4] = [
+const OFFERS: [(&str, &str); 2] = [
     (
         "Already in Cloud",
         "The same file stays in Cloud until its link expires.",
     ),
     ("Largest recordings", "Choose which local copies to remove."),
-    (
-        "No active links, over 30 days old",
-        "Choose which local copies to remove.",
-    ),
-    (
-        "Due within 7 days",
-        "Removed when due unless marked Keep Local.",
-    ),
 ];
 const IN_CLOUD: usize = 0;
 
@@ -50,12 +41,16 @@ impl Storage {
             offer: None,
             ticked: BTreeSet::new(),
             scroll: Scroll::default(),
-            close: button(Face::Quiet, "✕"),
+            close: Button::new(Face::Icon(icon("close"))),
             settings: button(Face::Plain, "Change…"),
             offers: OFFERS.map(|_| button(Face::Plain, "Review…")),
             back: button(Face::Plain, "Back"),
             remove: button(Face::Primary, ""),
         }
+    }
+
+    pub(super) fn close(&self) -> &Button {
+        &self.close
     }
 
     fn list(&self, theme: &Theme) -> Rect {
@@ -89,11 +84,6 @@ impl Library {
 
     /// Captures here that `offer` is about.
     fn offered(&self, offer: usize) -> Vec<&Entry> {
-        let now = now();
-        let is_due = |entry: &Entry| {
-            let due = entry.due.as_ref();
-            due.is_some_and(|(at, _)| *at <= now + SOON)
-        };
         let fits = |entry: &&Entry| {
             entry.is_here()
                 && entry.file.is_some()
@@ -101,9 +91,7 @@ impl Library {
                 && !self.is_moving(entry)
                 && match offer {
                     IN_CLOUD => self.is_online() && entry.safe && entry.older.is_empty(),
-                    1 => entry.kind != Kind::Screenshot,
-                    2 => entry.links().next().is_none() && entry.at.saturating_add(MONTH) < now,
-                    _ => is_due(entry),
+                    _ => entry.kind != Kind::Screenshot,
                 }
         };
         let mut all: Vec<_> = self.all.iter().filter(fits).collect();
@@ -150,19 +138,20 @@ impl Library {
         let Some(storage) = &mut self.storage else {
             return;
         };
-        let height = px(456.0).min(bounds.height - px(20.0));
+        let first = storage.offer.is_none();
+        let height = px(if first { 334.0 } else { 456.0 }).min(bounds.height - px(20.0));
         let width = px(WIDTH).min(bounds.width - px(40.0));
         let (x, y) = ((bounds.width - width) / 2.0, (bounds.height - height) / 2.0);
         let area = Rect::new(x.round(), y.round(), width, height);
         storage.area = area;
         let right = area.right() - px(PAD);
         let side = |y: f64, width: f64| Rect::new(right - px(width), y, px(width), px(26.0));
-        storage.close.control.rect = side(area.y + px(12.0), 26.0);
-        let first = storage.offer.is_none();
+        let close = area.right() - px(38.0);
+        storage.close.control.rect = Rect::new(close, area.y + px(12.0), px(26.0), px(26.0));
         let there = |rect: Rect, on: bool| if on { rect } else { Rect::default() };
-        storage.settings.control.rect = there(side(area.y + px(202.0), 84.0), first);
+        storage.settings.control.rect = there(side(area.y + px(207.0), 84.0), first);
         for (index, (button, count)) in storage.offers.iter_mut().zip(&counts).enumerate() {
-            let y = area.y + px(272.0 + 40.0 * index as f64);
+            let y = area.y + px(249.0 + 40.0 * index as f64);
             button.control.rect = there(side(y, 84.0), first);
             button.control.enabled = *count > 0;
         }
@@ -279,7 +268,7 @@ impl Library {
         theme.float(canvas, storage.area);
         let title = match storage.offer {
             Some(offer) => OFFERS[offer].0,
-            None => "Storage & Clean Up",
+            None => "Storage",
         };
         let left = storage.area.x + px(PAD);
         theme.text(canvas, title, left, storage.area.y + px(25.0), theme.text);
@@ -315,7 +304,7 @@ impl Library {
             ("Local", &size_text(total)),
             &here,
             total,
-            Rect::new(left, top + px(68.0), right - left, px(8.0)),
+            Rect::new(left, top + px(76.0), right - left, px(8.0)),
         );
         if self.is_connected() {
             let cloud = [of(true, true), of(false, true)];
@@ -324,7 +313,7 @@ impl Library {
             let parts = [cloud[0], cloud[1], 0, rest];
             let used = space_text(self.space);
             let whole = self.space.limit.unwrap_or(self.space.used);
-            let bar = Rect::new(left, top + px(134.0), right - left, px(8.0));
+            let bar = Rect::new(left, top + px(142.0), right - left, px(8.0));
             self.paint_use(canvas, ("Cloud", &used), &parts, whole, bar);
         }
         let line = |canvas: &mut dyn Canvas, y: f64, text: &str, color| {
@@ -336,24 +325,18 @@ impl Library {
             Some(at.saturating_sub(id) / DAY)
         });
         let clean = match days {
-            Some(days) => format!("Automatic cleanup after {days} days"),
+            Some(days) => format!("Local cleanup after {days} days"),
             None => "Automatic cleanup".into(),
         };
-        let edge = Rect::new(left, top + px(190.0), right - left, px(1.0));
+        let edge = Rect::new(left, top + px(188.0), right - left, px(1.0));
         canvas.fill(&Path::rect(edge), theme.edge());
-        line(canvas, 208.0, &clean, theme.text);
+        line(canvas, 210.0, &clean, theme.text);
         let bin = self.platform.bin();
-        line(
-            canvas,
-            228.0,
-            "Erased if Cloud still has the same file for over 7 days.",
-            theme.secondary,
-        );
-        let note = format!("Else moved to {bin}. Keep Local and files saved elsewhere stay.");
-        line(canvas, 246.0, &note, theme.secondary);
+        let note = format!("Protected stay. To {bin} unless safe in Cloud.");
+        line(canvas, 230.0, &note, theme.secondary);
         storage.settings.paint(canvas, theme);
         for (index, ((name, _), button)) in OFFERS.iter().zip(&storage.offers).enumerate() {
-            let y = 285.0 + 40.0 * index as f64;
+            let y = 262.0 + 40.0 * index as f64;
             line(canvas, y, name, theme.text);
             let all = self.offered(index);
             let bytes = all.iter().map(|entry| entry.bytes + entry.undo).sum();
@@ -387,7 +370,7 @@ impl Library {
             Color::rgb(229, 168, 78),
             Color::rgb(120, 130, 145),
         ];
-        let above = bar.y - px(12.0);
+        let above = bar.y - px(14.0);
         theme.text(canvas, name, bar.x, above, theme.text);
         let x = bar.right() - theme.measure(canvas, total).width;
         theme.text(canvas, total, x, above, theme.text);

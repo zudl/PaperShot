@@ -4,8 +4,8 @@ use std::ptr::{NonNull, null, null_mut};
 use std::sync::Arc;
 
 use objc2_core_foundation::{
-    CFAttributedString, CFBoolean, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString,
-    CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
+    CFAttributedString, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+    CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapInfo, CGColor,
@@ -25,6 +25,8 @@ use papershot_core::canvas::{
     Canvas, Color, Font, Image, Outline, Path, Sampling, Segment, Stroke, TextMeasure,
 };
 use papershot_core::geometry::{PixelSize, Point, Rect, Size, Transform};
+
+use crate::memory::growing_data;
 
 const BGRA: u32 = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
 
@@ -290,7 +292,7 @@ impl Line {
     }
 }
 
-fn cg_color(color: Color) -> CFRetained<CGColor> {
+pub fn cg_color(color: Color) -> CFRetained<CGColor> {
     let unit = |channel: u8| f64::from(channel) / 255.0;
     CGColor::new_srgb(unit(color.r), unit(color.g), unit(color.b), unit(color.a))
 }
@@ -349,6 +351,14 @@ pub fn png(image: &CGImage, scale: f64) -> Option<Vec<u8>> {
     encoded(image, "public.png", properties.as_opaque())
 }
 
+/// Not compressed: that takes 100 ms more for a screen, and the clipboard waits.
+pub fn tiff(image: &CGImage, scale: f64) -> Option<Vec<u8>> {
+    let resolution = CFNumber::new_f64(72.0 * scale);
+    let keys = unsafe { [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight] };
+    let properties = CFDictionary::from_slices(&keys, &[&*resolution, &*resolution]);
+    encoded(image, "public.tiff", properties.as_opaque())
+}
+
 pub fn jpeg(image: &CGImage) -> Option<Vec<u8>> {
     let quality = CFNumber::new_f64(0.8);
     let keys = unsafe { [kCGImageDestinationLossyCompressionQuality] };
@@ -357,7 +367,7 @@ pub fn jpeg(image: &CGImage) -> Option<Vec<u8>> {
 }
 
 fn encoded(image: &CGImage, kind: &'static str, properties: &CFDictionary) -> Option<Vec<u8>> {
-    let data = CFMutableData::new(None, 0)?;
+    let data = growing_data()?;
     unsafe {
         let kind = CFString::from_static_str(kind);
         let destination = CGImageDestination::with_data(&data, &kind, 1, None)?;

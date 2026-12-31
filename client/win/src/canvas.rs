@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::null;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use papershot_core::geometry::{PixelSize, Point, Rect, Size, Transform};
 use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
@@ -22,6 +23,8 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BOOL, Error, GUID, IUnknown, Interface, PWSTR, Ref, Result, implement, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::capture;
+
 const PIXEL_FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
     format: DXGI_FORMAT_B8G8R8A8_UNORM,
     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -32,6 +35,7 @@ pub struct Drawing {
     dwrite: IDWriteFactory,
     metrics: [DWRITE_FONT_METRICS; 2],
     solid: ID2D1StrokeStyle,
+    device: RefCell<Option<ID3D11Device>>,
 }
 
 impl Drawing {
@@ -65,8 +69,18 @@ impl Drawing {
                 dwrite,
                 metrics,
                 solid,
+                device: RefCell::default(),
             })
         }
+    }
+
+    /// One for all windows, another one after it is lost.
+    pub(crate) fn device(&self) -> Result<ID3D11Device> {
+        let mut device = self.device.borrow_mut();
+        let kept = device.take();
+        let kept = kept.filter(|kept| unsafe { kept.GetDeviceRemovedReason() }.is_ok());
+        let kept = kept.map_or_else(|| capture::device(None), Ok)?;
+        Ok(device.insert(kept).clone())
     }
 
     fn line(&self, text: &str, font: Font) -> Result<IDWriteTextLayout> {

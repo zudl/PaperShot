@@ -108,6 +108,7 @@ fn a_failed_write_still_in_the_queue_is_told() {
             ..Document::default()
         },
         copy: None,
+        copied: Default::default(),
         hand_out: false,
         stored: Box::new(|_| {}),
     };

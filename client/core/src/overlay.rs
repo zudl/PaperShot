@@ -11,7 +11,7 @@ use crate::event::{Button, DRAG_THRESHOLD, Event, Key, Modifiers, View};
 use crate::geometry::{PixelRect, PixelSize, Point, Rect, Size};
 use crate::keymap::{Keymap, Platform, Scope};
 use crate::recorder::Edge;
-use crate::surface::{Cursor, Effect, Surface, Window};
+use crate::surface::{Cursor, Effect, Plate, Plates, Surface, Window};
 use crate::toolbar::Dock;
 use crate::tools::ToolSettings;
 use crate::widgets::Theme;
@@ -314,6 +314,13 @@ impl Overlay {
         ))
     }
 
+    /// The pointer, what it selects and the loupe beside it.
+    fn aim(&self) -> Option<(Point, PixelRect, Rect)> {
+        let shown = !matches!(self.mode, Mode::Resting | Mode::Annotating(_));
+        let at = self.pointer.filter(|_| shown)?;
+        Some((at, self.area()?, self.loupe()?))
+    }
+
     fn loupe(&self) -> Option<Rect> {
         let at = self.pointer?;
         let px = |logical| self.theme.px(logical);
@@ -550,27 +557,45 @@ impl Surface for Overlay {
             session.paint(canvas);
             return session.paint_toolbar(canvas);
         }
+        for plate in self.plates().into_iter().flat_map(|plates| plates.flat) {
+            plate.paint(canvas);
+        }
+        self.paint_over(canvas);
+    }
+
+    fn plates(&self) -> Option<Plates> {
+        if matches!(self.mode, Mode::Annotating(_)) {
+            return None;
+        }
         let frame = Rect::from(self.frame.size);
-        canvas.image(&self.frame, frame, Sampling::Nearest);
-        let mut shade = Path::rect(frame);
-        let pointer = self.pointer.filter(|_| !matches!(self.mode, Mode::Resting));
-        let (Some(at), Some(area), Some(loupe)) = (pointer, self.area(), self.loupe()) else {
-            return canvas.fill(&shade, SHADE);
+        let mut flat = vec![Plate::Image(self.frame.clone())];
+        let Some((_, area, loupe)) = self.aim() else {
+            flat.push(Plate::Fill(frame, SHADE));
+            return Some(Plates {
+                flat,
+                painted: None,
+            });
         };
-        shade.0.extend(Path::rect(area.into()).0);
-        canvas.fill(&shade, SHADE);
-        let border = Stroke {
-            width: self.theme.px(1.0),
-            dash: None,
-        };
-        let edge = Rect::from(area).inset(border.width / 2.0);
+        let area = Rect::from(area);
+        let shade = frame.around(area).map(|side| Plate::Fill(side, SHADE));
+        flat.extend(shade);
         let colour = if self.records {
             Edge::COLOUR
         } else {
             self.theme.accent
         };
-        canvas.stroke(&Path::rect(edge), border, colour);
-        self.paint_loupe(canvas, at, area, loupe);
+        flat.push(Plate::Border(area, self.theme.px(1.0), colour));
+        Some(Plates {
+            flat,
+            // Half of its edge is outside.
+            painted: Some(loupe.inset(-self.theme.px(1.0))),
+        })
+    }
+
+    fn paint_over(&mut self, canvas: &mut dyn Canvas) {
+        if let Some((at, area, loupe)) = self.aim() {
+            self.paint_loupe(canvas, at, area, loupe);
+        }
     }
 
     fn event(&mut self, event: &Event, text: &dyn TextMeasure) -> Vec<Effect<Command>> {

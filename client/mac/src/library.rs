@@ -51,8 +51,14 @@ pub fn open(
     host
 }
 
+const DAY: &str = "EEE, MMM d, yyyy";
+
+pub fn day(ms: u64) -> String {
+    dates(DAY)(ms)
+}
+
 pub fn entries(history: &History, list: &List) -> Vec<Entry> {
-    let (day, time) = (dates("EEE, MMM d, yyyy"), dates("HH:mm"));
+    let (day, time) = (dates(DAY), dates("HH:mm"));
     let short = dates("MMM d");
     self::library::entries(history, list, now(), |ms| (day(ms), time(ms)), short)
 }

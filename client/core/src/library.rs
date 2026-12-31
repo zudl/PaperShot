@@ -119,7 +119,21 @@ fn kind_of(extension: Option<&str>) -> Kind {
     }
 }
 
-/// `date`: the day, the time. `short`: a day in few letters.
+/// `Today`, `Yesterday`, else the day, with its year only when it is another one.
+fn day_names(now: u64, date: impl Fn(u64) -> String) -> impl Fn(String) -> String {
+    let today = date(now);
+    // By hours: a day with a change of the clock has not 24 of them.
+    let mut before = (1..=25).map(|hours| date(now.saturating_sub(hours * 60 * 60 * 1000)));
+    let yesterday = before.find(|day| *day != today);
+    move |day| match today.rfind(", ") {
+        _ if day == today => "Today".into(),
+        _ if Some(&day) == yesterday.as_ref() => "Yesterday".into(),
+        Some(year) => day.strip_suffix(&today[year..]).unwrap_or(&day).into(),
+        None => day,
+    }
+}
+
+/// `date`: the day, ending in `, <year>`, and the time. `short`: a day in few letters.
 pub fn entries(
     history: &History,
     list: &List,
@@ -127,6 +141,11 @@ pub fn entries(
     date: impl Fn(u64) -> (String, String),
     short: impl Fn(u64) -> String,
 ) -> Vec<Entry> {
+    let name = day_names(now, |at| date(at).0);
+    let date = |at| {
+        let (day, time) = date(at);
+        (name(day), time)
+    };
     let size = |file: &Path| fs::metadata(file).map_or(0, |file| file.len());
     let mut known = HashSet::new();
     let (rows, online) = (list.by_id(), list.time(now));
@@ -503,7 +522,7 @@ impl<S: Shell> Captures<S> {
             },
         );
         self.library.replace(library);
-        self.refresh_library();
+        self.look_at_folder(true);
         self.show_cloud();
         self.look_at_cloud();
     }
@@ -517,6 +536,7 @@ impl<S: Shell> Captures<S> {
             return;
         }
         let list = self.list();
+        self.day.replace(S::day(now()));
         self.look_up(
             move |history| Ok(S::entries(history, &list)),
             |captures, entries| match (captures.library(), entries) {
@@ -527,6 +547,16 @@ impl<S: Shell> Captures<S> {
                 (None, _) => {}
             },
         );
+    }
+
+    /// What was put back from the Trash. `stale`: what the Library shows is known to be past.
+    fn look_at_folder(&self, stale: bool) {
+        let stale = stale || *self.day.borrow() != S::day(now());
+        self.look_up(History::look_again, move |captures, found| {
+            if stale || matches!(found, Ok(true)) {
+                captures.refresh_library();
+            }
+        });
     }
 
     pub(crate) fn tell_library(&self, done: Done) {
@@ -584,7 +614,10 @@ impl<S: Shell> Captures<S> {
 
     fn library_command(&self, command: Command) {
         match command {
-            Command::Focused => self.look_at_cloud(),
+            Command::Focused { stale } => {
+                self.look_at_folder(stale);
+                self.look_at_cloud();
+            }
             Command::Retry => self.read_cloud(),
             Command::Connect => self.connect_library(),
             Command::Settings => self.shell.show_general(),
@@ -613,13 +646,23 @@ impl<S: Shell> Captures<S> {
             }
             Command::CopyLinks(links) => {
                 let (change, count) = (self.shell.change(), links.len());
+                let ids = links
+                    .iter()
+                    .map(|(revision, _)| Some(revision.as_ref()?.item));
+                let ids: Option<Vec<_>> = ids.collect();
                 self.current_links(links, move |captures, links| {
                     if links.len() < count {
                         let why = "Close its window first.".into();
                         return captures.shell.fail("A capture changed.", why);
                     }
                     match captures.shell.replace(change, urls(&links)) {
-                        Ok(_) => captures.compare_links(),
+                        Ok(change) => {
+                            // A file only on the server is no capture here: that copy stays.
+                            if let Some(ids) = ids {
+                                captures.put(ids, change);
+                            }
+                            captures.compare_links();
+                        }
                         Err(why) => captures.shell.fail("Could not copy the link.", why),
                     }
                 });
@@ -652,7 +695,7 @@ impl<S: Shell> Captures<S> {
                 move |history| history.keep(&ids, keep),
                 |captures, kept| {
                     if let Err(error) = kept {
-                        let what = "Could not update whether captures are kept locally.";
+                        let what = "Could not change the protection from cleanup.";
                         captures.shell.fail(what, error.to_string());
                     }
                     captures.refresh_library();
@@ -740,6 +783,9 @@ impl<S: Shell> Captures<S> {
                 .fail(NOT_COPIED, "Another application uses the clipboard.".into());
         };
         self.compare_links();
+        let ids: Vec<_> = revisions.iter().map(|revision| revision.item).collect();
+        let copied = Change::default();
+        self.put_later(ids.clone(), change, copied.clone());
         self.look_up(
             move |history| snapshots(history, revisions),
             move |captures, items| {
@@ -757,7 +803,7 @@ impl<S: Shell> Captures<S> {
                         let png = fs::read(&items[0].snapshot)?;
                         let (image, scale) = shell.decode(&png)?;
                         shell
-                            .copy(claim, &image, scale, Arc::new(png), Change::default())
+                            .copy(claim, &image, scale, Arc::new(png), copied)
                             .ok_or_else(|| io::ErrorKind::InvalidData.into())
                     };
                     return captures.look_up(copy, |captures, copied: io::Result<()>| {
@@ -767,8 +813,9 @@ impl<S: Shell> Captures<S> {
                     });
                 }
                 let files = items.iter().map(|one| one.snapshot.clone()).collect();
-                if let Err(why) = captures.shell.replace(change, Clip::Files(files)) {
-                    captures.shell.fail(NOT_COPIED, why);
+                match captures.shell.replace(change, Clip::Files(files)) {
+                    Ok(change) => captures.put(ids, change),
+                    Err(why) => captures.shell.fail(NOT_COPIED, why),
                 }
             },
         );
@@ -988,6 +1035,7 @@ impl<S: Shell> Captures<S> {
         if ids.is_empty() {
             return self.order_deletion(rows);
         }
+        self.take_back(&ids);
         let owner = owner.filter(|_| everywhere);
         let rows = if everywhere { rows } else { Vec::new() };
         for &id in &ids {
@@ -1005,11 +1053,17 @@ impl<S: Shell> Captures<S> {
             None => NOT_OURS,
         });
         let own = ids.first().copied().filter(|_| by != By::Library);
+        let asked = ids.clone();
         let done = move |deleted: io::Result<()>, mut links: Vec<Upload>| {
             S::with(|captures| {
+                // What was on its way at the press has landed by now.
+                captures.take_back(&asked);
                 captures.refresh_library();
                 links.extend(rows);
                 captures.order_deletion(links);
+                if deleted.is_err() {
+                    captures.uploads_stay(asked);
+                }
                 if let Some(id) = own {
                     if deleted.is_err() {
                         return captures.not_deleted(id);
@@ -1063,8 +1117,10 @@ pub struct CleanUp {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    /// The window has the keyboard.
-    Focused,
+    /// The window has the keyboard. `stale`: a link in it has ended since.
+    Focused {
+        stale: bool,
+    },
     /// Of the reading of the list.
     Retry,
     Connect,

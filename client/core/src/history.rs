@@ -346,6 +346,22 @@ impl History {
         Ok(history)
     }
 
+    /// Takes in what came back from the Trash. `false`: nothing. Only whole ones, and nothing is
+    /// repaired: a recording under way has a folder here too, without `meta.json`.
+    pub fn look_again(&mut self) -> io::Result<bool> {
+        let known: HashSet<_> = self.items.iter().map(|item| item.meta.created_at).collect();
+        let before = self.items.len();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let id = entry.file_name().to_str().map(str::parse::<u64>);
+            if matches!(id, Some(Ok(id)) if !known.contains(&id)) {
+                self.items.extend(whole(&entry.path()));
+            }
+        }
+        self.items.sort_by_key(|item| item.meta.created_at);
+        Ok(self.items.len() > before)
+    }
+
     pub fn items(&self) -> &[Item] {
         &self.items
     }
@@ -798,6 +814,23 @@ fn discard(item: &Item, trash: Trash) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
+}
+
+/// `None`: the next start has something to do here, or it is still being written.
+fn whole(dir: &Path) -> Option<Item> {
+    let meta = Meta::load(&dir.join(META)).ok()?;
+    let mut files = fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path());
+    let mut output = files.find(|path| {
+        let kind = path.extension().and_then(|kind| kind.to_str());
+        kind.is_some_and(|kind| MEDIA.contains(&kind))
+            && path.file_stem().is_some_and(|stem| stem != "original")
+    })?;
+    if meta.trim.is_some() {
+        output = dir
+            .join(meta.output_rev.to_string())
+            .join(output.file_name()?);
+    }
+    (meta.rev == meta.output_rev && output.is_file()).then_some(Item { output, meta })
 }
 
 /// `None`: nothing to show in this directory.
@@ -1412,6 +1445,35 @@ mod tests {
         drop(hold);
         history.set_retention(30, late);
         assert!(!file.exists() && !original.exists());
+    }
+
+    #[test]
+    fn only_a_whole_capture_that_came_back_is_taken_in_and_nothing_else_is_touched() {
+        let root = Root::new("again");
+        let mut history = root.open(3);
+        for id in [1, 3] {
+            history.add(id, "a.png", SIZE, b"picture").unwrap();
+        }
+        let item = history.items()[0].clone();
+        history.delete(1).unwrap();
+        assert!(!history.look_again().unwrap());
+
+        // A recording under way, and one that is still on its way back.
+        let running = root.0.join("2");
+        fs::create_dir(&running).unwrap();
+        fs::write(running.join("a.mp4"), "playable").unwrap();
+        let coming = root.0.join("4");
+        fs::create_dir(&coming).unwrap();
+        item.meta.save(&coming.join(META)).unwrap();
+        assert!(!history.look_again().unwrap());
+        assert_eq!(fs::read(running.join("a.mp4")).unwrap(), b"playable");
+        assert!(coming.join(META).exists());
+
+        fs::rename(root.trash().join("1"), root.0.join("1")).unwrap();
+        assert!(history.look_again().unwrap());
+        assert_eq!(history.items()[0], item);
+        assert_eq!(history.items().len(), 2);
+        assert!(!history.look_again().unwrap());
     }
 
     #[test]

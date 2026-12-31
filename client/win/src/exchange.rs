@@ -100,7 +100,7 @@ fn image_formats(image: &Image, png: &[u8]) -> Result<Vec<(u32, Global)>> {
     ])
 }
 
-pub(crate) struct Claim(u32);
+pub(crate) struct Claim(pub u32);
 
 impl Claim {
     /// Emptied: until then nothing older can be pasted in its place.

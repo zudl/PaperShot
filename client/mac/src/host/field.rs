@@ -248,6 +248,9 @@ impl Field {
         let text = TextView::alloc(mtm).set_ivars(ivars);
         let text: Retained<TextView> =
             unsafe { msg_send![super(text), initWithFrame: NSRect::ZERO] };
+        // Asked for it, the view draws by TextKit 1: the layers of TextKit 2 paint on the GPU, as
+        // in `make_backing_layer`.
+        let _ = unsafe { text.layoutManager() };
         text.setDelegate(Some(ProtocolObject::from_ref(&*text)));
         text.setRichText(false);
         text.setImportsGraphics(false);

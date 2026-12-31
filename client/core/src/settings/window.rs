@@ -400,7 +400,7 @@ impl Window {
             step: Step::default(),
             update: button(""),
             retention: NumberField::new(settings.retention_days, RETENTION_DAYS),
-            retention_note: "Older ones are cleaned up, except Keep Local.".into(),
+            retention_note: "Older ones are cleaned up, except Protected.".into(),
             account: Account::Disconnected,
             account_note: String::new(),
             account_button: button("Connect"),

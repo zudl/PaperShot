@@ -1512,7 +1512,8 @@ func threeCaptures() throws -> [(item: String, file: String)] {
 
 /// Its layout, from the top left of the content.
 struct LibraryWindow {
-    enum Button: Int { case copy, link, upload, download, show, delete, more }
+    /// Of one capture that is selected, from the right: its links and Upload share a place.
+    enum Button: Double { case delete = 16.5, more = 65.5, upload = 128 }
     let bounds: CGRect
     let top: Double
     init() throws {
@@ -1521,9 +1522,7 @@ struct LibraryWindow {
         guard (20...50).contains(top) else { throw Stop(why: "a Library of \(bounds)", code: 1) }
     }
     func click(_ button: Button) throws {
-        let widths = [54.0, 84, 76, 92, 118, 68, 32]
-        let left = 20 + widths.prefix(button.rawValue).reduce(0) { $0 + $1 + 7 }
-        try clickAt(CGPoint(x: bounds.minX + left + widths[button.rawValue] / 2, y: bounds.minY + top + 26))
+        try clickAt(CGPoint(x: bounds.maxX - 20 - button.rawValue, y: bounds.minY + top + 24))
         pause(0.1)
     }
     /// In the first row, all of one day.
@@ -1531,14 +1530,17 @@ struct LibraryWindow {
         let room = bounds.width - 40
         let columns = ((room + 12) / 176).rounded(.down)
         let left = 20 + ((room - columns * 176 + 12) / 2).rounded(.down)
-        try clickAt(CGPoint(x: bounds.minX + left + Double(index) * 176 + 82, y: bounds.minY + top + 92 + 32 + 47))
+        try clickAt(CGPoint(x: bounds.minX + left + Double(index) * 176 + 82, y: bounds.minY + top + 50 + 32 + 47))
         pause(0.2)
     }
-    /// By its menu: the line above the last, "Delete…".
-    func deleteLink() throws {
+    /// The line above the last, "Delete…".
+    func deleteLink() throws { try pick([kVK_UpArrow, kVK_UpArrow]) }
+    /// After Copy and Save As….
+    func show() throws { try pick([kVK_DownArrow, kVK_DownArrow, kVK_DownArrow]) }
+    func pick(_ arrows: [Int]) throws {
         try click(.more)
         pause(0.4)
-        for key in [kVK_UpArrow, kVK_UpArrow, kVK_Return] {
+        for key in arrows + [kVK_Return] {
             try press(key, to: .papershot)
             pause(0.08)
         }
@@ -1567,7 +1569,7 @@ func library() throws {
 
     func shown(_ name: String, _ wanted: [String]) throws {
         let before = Set(finderWindows().map(\.id))
-        try small.click(.show)
+        try small.show()
         let new = try found("window of the Finder", 5) { finderIsActive() ? finderWindows().first { !before.contains($0.id) } : nil }
         pause(0.8)
         let change = clipboard.changeCount

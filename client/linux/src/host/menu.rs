@@ -11,10 +11,13 @@ const ROW: f64 = 26.0;
 const EDGE: f64 = 5.0;
 const MARK: f64 = 24.0;
 const GAP: f64 = 24.0;
+/// The room of a line between two items.
+const LINE: f64 = 9.0;
 
 pub struct List {
     items: Vec<String>,
     checked: Option<usize>,
+    lines: Vec<usize>,
     chosen: Option<usize>,
     theme: Theme,
     bounds: Rect,
@@ -34,6 +37,7 @@ impl List {
         Self {
             items: menu.items,
             checked: menu.checked,
+            lines: menu.lines,
             chosen: None,
             theme: Theme::new(View::default()),
             bounds: Rect::default(),
@@ -54,16 +58,19 @@ impl List {
         let widest = self.items.iter().map(width).fold(0.0, f64::max);
         Size {
             width: (widest + theme.px(MARK) + theme.px(EDGE) * 4.0).ceil(),
-            height: theme.px(ROW) * self.items.len() as f64 + theme.px(EDGE) * 2.0,
+            height: theme.px(ROW) * self.items.len() as f64
+                + theme.px(LINE) * self.lines.len() as f64
+                + theme.px(EDGE) * 2.0,
         }
     }
 
     fn row(&self, index: usize) -> Rect {
         let edge = self.theme.px(EDGE);
         let height = self.theme.px(ROW);
+        let lines = self.lines.iter().filter(|line| **line <= index).count();
         Rect::new(
             edge,
-            edge + height * index as f64,
+            edge + height * index as f64 + self.theme.px(LINE) * lines as f64,
             self.bounds.width - 2.0 * edge,
             height,
         )
@@ -90,6 +97,11 @@ impl Surface for List {
         for (index, item) in self.items.iter().enumerate() {
             let row = self.row(index);
             let middle = row.y + row.height / 2.0;
+            if self.lines.contains(&index) {
+                let y = row.y - (theme.px(LINE) / 2.0).round();
+                let line = Rect::new(row.x, y, row.width, theme.px(1.0));
+                canvas.fill(&Path::rect(line), theme.edge());
+            }
             let mut ink = theme.text;
             if self.chosen == Some(index) {
                 canvas.fill(&Path::rounded_rect(row, theme.px(5.0)), theme.accent);

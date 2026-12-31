@@ -168,6 +168,7 @@ thread_local! {
     static ITEM: Cell<Option<Item>> = const { Cell::new(None) };
     static REVEALED: RefCell<Vec<PathBuf>> = RefCell::default();
     static ENTRIES: Cell<usize> = const { Cell::new(0) };
+    static TODAY: RefCell<String> = RefCell::default();
     /// The answer to the dialog; without one it is canceled.
     static SAVE_TO: RefCell<Option<PathBuf>> = RefCell::default();
     static DIALOGS: Cell<usize> = const { Cell::new(0) };
@@ -283,6 +284,9 @@ impl Shell for System {
     fn claim(&self) -> Option<isize> {
         put(self.change(), Board::Empty)
     }
+    fn claimed(&self, at: &isize) -> Option<isize> {
+        Some(*at)
+    }
     fn claim_at(&self, at: isize) -> isize {
         at
     }
@@ -366,6 +370,9 @@ impl Shell for System {
         ENTRIES.set(history.items().len());
         let day = |_| (String::new(), String::new());
         library::entries(history, list, now(), day, |_| String::new())
+    }
+    fn day(_: u64) -> String {
+        TODAY.with_borrow(Clone::clone)
     }
 }
 
@@ -825,6 +832,7 @@ fn quitting_waits_for_the_writer_and_stops_after_a_loss() {
         scale: 1.0,
         document: Document::default(),
         copy: None,
+        copied: Default::default(),
         hand_out: false,
         stored: Box::new(|_| {}),
     }));
@@ -938,6 +946,7 @@ fn an_offered_link_is_not_given_out_after_its_capture_was_edited() {
                     ..Document::default()
                 },
                 copy: None,
+                copied: Default::default(),
                 hand_out: false,
                 stored: Box::new(|_| {}),
             }));
@@ -1513,6 +1522,25 @@ fn a_deletion_takes_the_windows_and_the_uploads_after_a_question() {
     assert!(ASKED.take().is_empty() && ENTRIES.get() == 0);
 }
 
+#[test]
+fn focus_reads_the_library_again_only_when_it_is_out_of_date() {
+    let mut test = Test::new();
+    test.keep(whole(FRAME), Output::Copy);
+    TODAY.replace("Thu, Dec 31, 2026".into());
+    test.captures.open_library();
+    test.write();
+    let mut reads = |stale| {
+        ENTRIES.set(0);
+        test.library(LibraryCommand::Focused { stale });
+        ENTRIES.get() > 0
+    };
+    assert!(!reads(false));
+    assert!(reads(true));
+    TODAY.replace("Fri, Jan 1, 2027".into());
+    assert!(reads(false));
+    assert!(!reads(false));
+}
+
 impl Test {
     /// In the history, as after an upload.
     fn linked(&mut self, change: impl Fn(&mut Upload)) -> (u64, Upload) {
@@ -1613,7 +1641,7 @@ fn an_upload_that_ends_under_the_question_keeps_its_link_here_only() {
     test.library(LibraryCommand::Delete(vec![id], vec![]));
     assert!(ASKED.take()[0].contains("will be canceled"));
     assert!(saved.recv().unwrap().unwrap());
-    assert_eq!(paste(), text(URL));
+    assert_eq!(paste(), Board::Empty);
     assert_eq!(ENTRIES.get(), 0);
     assert!(test.deletions().is_empty(), "its link was given out");
 }
@@ -1919,14 +1947,14 @@ fn the_first_window_deletes_the_capture_and_its_links_without_a_question() {
     let mut test = Test::new();
     let id = test.capture();
     assert!(test.delete_in_window(id) && !test.has(id));
-    assert_eq!(paste(), Board::Image(vec![40, 30]));
+    assert_eq!(paste(), Board::Empty);
 
     let (id, link) = test.linked(|_| {});
     assert!(test.delete_in_window(id) && !test.has(id));
     let [(links, done)] = <[_; 1]>::try_from(test.deletions()).ok().unwrap();
     assert_eq!(links, std::slice::from_ref(&link));
     assert!(ASKED.take().is_empty() && TOLD.take().is_empty());
-    assert_eq!(paste(), text(URL));
+    assert_eq!(paste(), Board::Empty);
     // The server cannot be reached.
     done(links, Some(Failure::Network));
     assert!(ASKED.take()[0].starts_with("The link may still work."));
@@ -2047,4 +2075,105 @@ fn a_capture_is_not_deleted_under_its_save_as() {
     let shown = test.shown();
     test.captures.exported(&vec![(shown, PathBuf::new())]);
     assert!(deletes(&test), "written");
+}
+
+#[test]
+fn a_link_that_came_under_a_refused_deletion_is_told() {
+    // Before the refusal is known, and after it.
+    for early in [true, false] {
+        let mut test = Test::new();
+        let target = test.upload();
+        let id = test.shown().item;
+        kept(&target, &link(&target));
+        let editor = test.window().1;
+        test.captures
+            .edited(&editor, id, &blank(FRAME), 1.0, EditorCommand::Delete);
+        // The question of the button, not yet the Trash.
+        test.writer.run(test.orders.try_recv().unwrap());
+        while let Ok(order) = test.orders.try_recv() {
+            if early && matches!(order, Order::Delete(..)) {
+                notice(Notice::LinkReady(target.clone(), link(&target)));
+                assert!(TOLD.take().is_empty());
+            }
+            REFUSES_TRASH.set(true);
+            test.writer.run(order);
+        }
+        if !early {
+            notice(Notice::LinkReady(target.clone(), link(&target)));
+        }
+        assert!(test.has(id));
+        let told = "The upload finished before it could be canceled.";
+        assert_eq!(TOLD.take(), [told]);
+    }
+}
+
+#[test]
+fn a_deleted_capture_leaves_the_clipboard_and_nothing_else_does() {
+    let mut test = Test::new();
+    let id = test.capture();
+    foreign();
+    assert!(test.delete_in_window(id));
+    assert_eq!(paste(), text("foreign"));
+
+    let first = test.capture();
+    let second = test.capture();
+    assert!(test.delete_in_window(first));
+    assert_eq!(paste(), Board::Image(vec![40, 30]), "of another capture");
+
+    // Asked, and canceled first.
+    test.captures.place(second).unwrap().close();
+    test.captures.open_editor(Some(second));
+    test.write();
+    test.edit(4, Some(Output::Copy));
+    ANSWER.set(false);
+    assert!(!test.delete_in_window(second));
+    assert_eq!(paste(), picture(4));
+    ANSWER.set(true);
+    assert!(test.delete_in_window(second));
+    assert_eq!(paste(), Board::Empty);
+
+    let job = test.record();
+    test.finish(job);
+    let id = test.recording().0.borrow().revision().item;
+    assert!(matches!(paste(), Board::File(_)));
+    assert!(test.delete_in_window(id));
+    assert_eq!(paste(), Board::Empty);
+}
+
+#[test]
+fn several_captures_leave_the_clipboard_only_together() {
+    let mut test = Test::new();
+    let ids = [test.capture(), test.capture()];
+    test.captures.open_library();
+    test.write();
+    let revision = |item| Revision { item, output: 0 };
+    test.library(LibraryCommand::Copy(ids.map(revision).into()));
+    let copied = paste();
+    assert!(matches!(copied, Board::File(_)));
+    test.library(LibraryCommand::Delete(vec![ids[0]], Vec::new()));
+    assert!(!test.has(ids[0]));
+    assert_eq!(paste(), copied);
+
+    let ids = [ids[1], test.capture()];
+    test.library(LibraryCommand::Copy(ids.map(revision).into()));
+    test.library(LibraryCommand::Delete(ids.into(), Vec::new()));
+    assert!(!test.has(ids[1]));
+    assert_eq!(paste(), Board::Empty);
+}
+
+#[test]
+fn a_copy_still_being_made_does_not_land_after_the_deletion() {
+    let mut test = Test::new();
+    let id = test.capture();
+    test.order(4, Some(Output::Copy));
+    // The answer to the press comes before the picture is there.
+    let late = test.orders.try_recv().unwrap();
+    assert!(matches!(late, Order::Edit(_)));
+    test.captures.take_back(&[id]);
+    test.writer.run(late);
+    assert_eq!(paste(), Board::Empty);
+
+    test.order(5, Some(Output::Copy));
+    assert!(test.delete_in_window(id));
+    assert_eq!(paste(), Board::Empty);
 }

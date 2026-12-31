@@ -53,7 +53,7 @@ pub fn of(part: Part, style: &ToolStyle) -> Path {
         ]),
         Part::Fill => fill(style.fill),
         Part::Look => look(style.redact),
-        Part::WholeCapture => lines(&[&[(4.0, 4.0), (12.0, 12.0)], &[(12.0, 4.0), (4.0, 12.0)]]),
+        Part::WholeCapture => action("close"),
         Part::ApplyCrop
         | Part::Palette
         | Part::Size
@@ -159,6 +159,19 @@ pub(crate) fn action(id: &str) -> Path {
             &[(6.7, 7.0), (6.8, 11.0)],
             &[(9.3, 7.0), (9.2, 11.0)],
         ])]),
+        "close" => lines(&[&[(4.0, 4.0), (12.0, 12.0)], &[(12.0, 4.0), (4.0, 12.0)]]),
+        "more" => all([3.0, 8.0, 13.0].map(|x| circle(x, 8.0, 0.45))),
+        "keep" => {
+            let mut mark = lines(&[&[
+                (4.5, 2.5),
+                (11.5, 2.5),
+                (11.5, 13.5),
+                (8.0, 10.6),
+                (4.5, 13.5),
+            ]]);
+            mark.0.push(Segment::Close);
+            mark
+        }
         "mark.tick" => lines(&[&[(3.0, 8.5), (6.5, 12.0), (13.0, 4.5)]]),
         "edit.arrow" => lines(&[
             &[(2.5, 13.5), (8.4, 6.4), (9.6, 7.6), (2.5, 13.5)],
@@ -222,8 +235,6 @@ pub(crate) fn action(id: &str) -> Path {
             &[(4.5, 1.5), (4.5, 11.5), (14.5, 11.5)],
             &[(1.5, 4.5), (11.5, 4.5), (11.5, 14.5)],
         ]),
-        "edit.widthDown" => lines(&[&[(4.0, 8.0), (12.0, 8.0)]]),
-        "edit.widthUp" => lines(&[&[(4.0, 8.0), (12.0, 8.0)], &[(8.0, 4.0), (8.0, 12.0)]]),
         "edit.undo" => all([
             lines(&[&[(5.5, 2.5), (2.5, 5.5), (5.5, 8.5)]]),
             curve((2.5, 5.5), (16.0, 4.5), (16.0, 13.5), (6.5, 13.0)),

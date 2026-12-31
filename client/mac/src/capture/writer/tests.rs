@@ -39,7 +39,7 @@ impl Shell for Here {
         System.render(size, paint)
     }
     fn copy(&self, (): (), image: &Image, scale: f64, png: Arc<Vec<u8>>, _: Change) -> Option<()> {
-        self.0.replace(Some((png, tiff(image, scale)?.to_vec())));
+        self.0.replace(Some((png, tiff(image.clone(), scale)?)));
         Some(())
     }
     fn recover(&self, _: &Path) -> io::Result<PixelSize> {
@@ -276,6 +276,7 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
             scale: opened.scale,
             document: document.clone(),
             copy: Some(()),
+            copied: Default::default(),
             hand_out: false,
             stored: Box::new(|_| {}),
         };

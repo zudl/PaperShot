@@ -52,7 +52,7 @@ Builds are unsigned by Apple and Microsoft, so your OS warns on first launch.
 <summary>Tools, retention, and Linux gaps</summary>
 
 - **Tools and capture:** window capture keeps shadow and transparency; every shortcut is rebindable. Markup includes arrows, shapes, pen, text, highlighter, numbered steps, crop, blur, mosaic, and solid redaction, plus the **Drag me** tab. Recording captures system sound and mic. **Library** has filters and cleanup.
-- **Local retention:** local copies stay 180 days by default, then move to Trash (or are erased if safely in **Cloud**) unless marked **Keep Local**.
+- **Local retention:** local copies stay 180 days by default, then move to Trash (or are erased if safely in **Cloud**) unless marked **Protect from Cleanup**.
 - **Not on Linux yet:** single-window capture (clicking takes the screen), highlighted clicks, and self-updates (new `.deb` is downloaded and verified; you install it). Whole-screen recording has no **Stop** button: use the tray icon or `Ctrl+Alt+9`.
 
 </details>

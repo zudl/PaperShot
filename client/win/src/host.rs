@@ -91,7 +91,7 @@ fn give_back(window: HWND) {
 }
 
 thread_local! {
-    /// Windows of one factory share its graphics device. It takes about 100 MB: gone with the last window.
+    /// Windows share its graphics device. It takes tens of megabytes: gone with the last window.
     static DRAWING: RefCell<Weak<Drawing>> = const { RefCell::new(Weak::new()) };
 }
 
@@ -740,7 +740,7 @@ impl<S: Surface + 'static> Open<S> {
         let mut device = self.device.borrow_mut();
         let device = match device.as_ref() {
             Some(device) => device,
-            None => device.insert(capture::device(None)?),
+            None => device.insert(self.drawing.device()?),
         };
         unsafe {
             let chain = if let Some(chain) = chain {
@@ -1494,6 +1494,9 @@ fn popup(window: HWND, menu: Menu, nonactivating: bool) -> Result<Option<usize>>
         let handle = CreatePopupMenu()?;
         let show = || {
             for (index, item) in menu.items.iter().enumerate() {
+                if menu.lines.contains(&index) {
+                    AppendMenuW(handle, MF_SEPARATOR, 0, PCWSTR::null())?;
+                }
                 let flag = if menu.checked == Some(index) {
                     MF_CHECKED
                 } else {

@@ -1,12 +1,12 @@
 //! The chosen area on the live screen, until Record: where it is, and the windows on it.
 
 use super::{CORNERS, Command, MIN_SIDE, beside, bold, outline, pill, red, write_bold};
-use crate::canvas::{Canvas, Color, Path, Stroke, TextMeasure};
+use crate::canvas::{Canvas, Color, Path, TextMeasure};
 use crate::event::{Button as PointerButton, Event, Key, View};
 use crate::geometry::{PixelRect, PixelSize, Point, Rect, Size};
 use crate::keymap::Platform;
 use crate::settings::{FRAME_RATES, Format, Recording};
-use crate::surface::{Cursor, Effect, Surface};
+use crate::surface::{Cursor, Effect, Plate, Plates, Surface};
 use crate::widgets::{Button, Dropdown, Face, Theme, Toggle};
 
 /// Logical. How far inside the area its border can still be grabbed, and along it a corner.
@@ -323,22 +323,27 @@ impl Surface for Frame {
     type Command = Command;
 
     fn paint(&mut self, canvas: &mut dyn Canvas) {
+        for plate in self.plates().into_iter().flat_map(|plates| plates.flat) {
+            plate.paint(canvas);
+        }
+    }
+
+    fn plates(&self) -> Option<Plates> {
         let origin = self.setup.places().frame;
         let own = |place: PixelRect| {
             let (x, y) = (place.x - origin.x, place.y - origin.y);
-            Path::rect(PixelRect { x, y, ..place }.into())
+            Rect::from(PixelRect { x, y, ..place })
         };
-        canvas.fill(&own(self.setup.area), Self::SHADE);
-        for side in self.setup.border() {
-            canvas.fill(&own(side), Self::BORDER);
-        }
+        let mut flat = vec![Plate::Fill(own(self.setup.area), Self::SHADE)];
+        let sides = self.setup.border();
+        flat.extend(sides.map(|side| Plate::Fill(own(side), Self::BORDER)));
         // On a white page.
-        let line = Stroke {
-            width: 1.0,
-            dash: None,
-        };
-        let edge = Rect::from(origin.size()).inset(0.5);
-        canvas.stroke(&Path::rect(edge), line, Color::BLACK.with_alpha(90));
+        let edge = Color::BLACK.with_alpha(90);
+        flat.push(Plate::Border(origin.size().into(), 1.0, edge));
+        Some(Plates {
+            flat,
+            painted: None,
+        })
     }
 
     fn event(&mut self, event: &Event, _: &dyn TextMeasure) -> Vec<Effect<Command>> {
