@@ -21,7 +21,15 @@ limit="${SECONDS_MAX:-120}"
 [ $# -gt 0 ] || { sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 desk="$1"; shift
 
-image() { docker build --quiet --target "$1" --build-arg "UBUNTU=$ubuntu" --tag "papershot-l2:$1-$ubuntu" "$here"; }
+image() { # <target>: its id; what the build said only when it fails
+    local id said failed=
+    id="$(mktemp)"
+    said="$(docker build --progress plain --iidfile "$id" --target "$1" --build-arg "UBUNTU=$ubuntu" \
+        --tag "papershot-l2:$1-$ubuntu" "$here" 2>&1)" || failed=1
+    if [ -z "$failed" ]; then cat "$id"; else printf '%s\n' "$said" >&2; fi
+    rm "$id"
+    [ -z "$failed" ]
+}
 
 cargo_in() { # <shell script>
     [ -z "${BRANDING:-}" ] || { echo "BRANDING is outside the image: use client/branding.env, with its files in client/" >&2; exit 2; }
@@ -39,10 +47,11 @@ cargo_in() { # <shell script>
 }
 
 in_container() {
-    local device=()
+    local device=() built
+    built="$(image desk)"
     [ ! -e /dev/dri ] || device=(--device /dev/dri)
     docker run --rm --init --cap-add SYS_NICE --security-opt seccomp=unconfined --shm-size 512m --cpus 4 --memory 3g \
-        ${device[@]+"${device[@]}"} -v "$root:/src:ro" -v "$out:/out" "$(image desk)" \
+        ${device[@]+"${device[@]}"} -v "$root:/src:ro" -v "$out:/out" "$built" \
         timeout -k 5 "$limit" /bed/desk.sh "$desk" "$@"
 }
 

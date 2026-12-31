@@ -17,7 +17,8 @@ RUN set -e; \
         echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports $VERSION_CODENAME$part main universe"; \
     done > /etc/apt/sources.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl pkg-config clang dpkg-dev gcc gcc-$gcc-linux-gnu \
+    # python3 by name: else apt on x86_64 takes the arm64 one, whose installation runs it: only Docker Desktop can.
+    apt-get install -y --no-install-recommends ca-certificates curl python3 pkg-config clang dpkg-dev gcc gcc-$gcc-linux-gnu \
         $(for arch in amd64 arm64; do \
             for lib in ssl xkbcommon pipewire-0.3 cairo2 pango1.0 gstreamer1.0; do echo lib$lib-dev:$arch; done; \
             echo libgstreamer-plugins-base1.0-0:$arch liborc-0.4-dev:$arch; \
