@@ -98,7 +98,7 @@ impl System {
         match self {
             Self::MacOs => "macOS 15 or later",
             Self::Windows => "Windows 10 (2004) or later",
-            Self::Linux => "Ubuntu and Kubuntu 26.04 and newer",
+            Self::Linux => "Ubuntu or Kubuntu 26.04 or later",
         }
     }
 

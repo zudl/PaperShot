@@ -34,7 +34,7 @@ use crate::upload::flow::{self, Flow};
 use crate::upload::server::{Choice, Server};
 use crate::upload::ways::Ways;
 
-const UPLOAD_CANCELLED: Status = Status::Failed("Upload cancelled: capture changed");
+const UPLOAD_CANCELLED: Status = Status::Failed("Upload canceled: capture changed");
 
 pub const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -159,21 +159,21 @@ impl Busy {
             Self::Choosing => "Finish Capture to Update",
             Self::Typing => "Finish Settings to Update",
             Self::Connecting => "Connect to Update",
-            Self::Uploading => "Uploading before Update",
-            Self::Saving => "Saving before Update",
+            Self::Uploading => "Uploading Before Update",
+            Self::Saving => "Saving Before Update",
         }
     }
 
     pub fn sentence(self) -> &'static str {
         match self {
-            Self::Recording => "A recording is running. Stop it first.",
-            Self::Choosing => "An area is being chosen. Finish or cancel that first.",
-            Self::Typing => "Something typed in Settings is not in use yet. Finish that first.",
+            Self::Recording => "A recording is in progress. Stop it first.",
+            Self::Choosing => "A capture area is being selected. Finish or cancel it first.",
+            Self::Typing => "Finish your unconfirmed changes in Settings first.",
             Self::Connecting => {
-                "An upload waits for the sign-in. Connect, or close Settings to drop it."
+                "An upload is waiting for sign-in. Connect to continue, or close Settings to cancel the upload."
             }
-            Self::Uploading => "An upload is under way. Wait until it is done.",
-            Self::Saving => "A recording or a trim is being saved. Wait until it is done.",
+            Self::Uploading => "An upload is in progress. Wait for it to finish.",
+            Self::Saving => "A capture is being saved. Wait for it to finish.",
         }
     }
 }
@@ -475,10 +475,12 @@ impl<S: Shell> Captures<S> {
     /// The answer to Save.
     pub(crate) fn saved(&self, revision: Revision, result: Result<PathBuf, &'static str>) {
         let why = result.as_ref().err().copied();
-        if !self.say_saved(revision, result)
-            && let Some(why) = why
-        {
-            self.ask_for_folder(why);
+        if self.say_saved(revision, result) {
+            return;
+        }
+        match why {
+            Some(why) => self.ask_for_folder(why),
+            None => self.tell_library("Saved"),
         }
     }
 
@@ -512,8 +514,8 @@ impl<S: Shell> Captures<S> {
         self.shell.present(move |captures| {
             let question = Question {
                 title: format!("{why}."),
-                details: "The capture is in the Library.".into(),
-                act: "Settings",
+                details: "The capture is saved in the Library.".into(),
+                act: "Open Settings",
                 more: None,
                 leave: "Close",
                 careful: false,
@@ -844,7 +846,7 @@ impl<S: Shell> Captures<S> {
             self.refresh_library();
         } else {
             self.shell.fail(
-                "Could not update history retention.",
+                "Could not update the retention setting.",
                 concat!("Restart ", env!("APP_NAME"), " to apply the setting.").into(),
             );
         }

@@ -715,14 +715,13 @@ async fn a_person_signs_out_everywhere_and_nobody_else() {
     assert_eq!(other.status, 404);
 }
 
-const SECTION: [(&str, &str); 11] = [
+const SECTION: [(&str, &str); 10] = [
     ("GET", "/admin"),
     ("GET", "/admin/system"),
     ("GET", "/admin/people"),
     ("POST", "/admin/find"),
     ("POST", "/admin/files/1/delete"),
     ("GET", "/admin/people/2"),
-    ("POST", "/admin/space"),
     ("POST", "/admin/people/2/space"),
     ("POST", "/admin/people/2/sign-out"),
     ("POST", "/admin/people/2/delete-files"),
@@ -926,7 +925,7 @@ async fn the_version_of_an_app_is_known_from_its_calls() {
         line.split(" · Connected").next().unwrap().to_owned()
     };
     for (app, expected) in [
-        ("macos 0.9.0", "macOS · 0.9.0, there is a newer one"),
+        ("macos 0.9.0", "macOS · 0.9.0, newer download available"),
         ("macos 0.10.0", "macOS · 0.10.0"),
         ("macos <b>", "Version unknown"),
         ("", "Version unknown"),
@@ -1271,7 +1270,7 @@ impl Fixture {
 const GB: u64 = 1_000_000_000;
 
 /// Of bytes: the free space of this computer has to hold what an upload announces.
-const SMALL: &str = "UPDATE setting SET space_limit_bytes = 1000";
+const SMALL: &str = "UPDATE account SET space_limit_bytes = 1000";
 
 #[tokio::test]
 async fn two_uploads_at_once_cannot_pass_the_limit() {
@@ -1314,12 +1313,19 @@ async fn an_upload_holds_its_place_against_another_computer_until_an_hour_withou
 
 #[tokio::test]
 async fn a_lowered_limit_deletes_nothing_and_the_own_one_goes_before_the_common_one() {
-    let server = Fixture::with(&[("PAPERSHOT_ADMINS", "b@example.test")]);
+    let mut server = Fixture::with(&[("PAPERSHOT_ADMINS", "b@example.test")]);
     let id = server.publish().await;
     server.sql("UPDATE media SET size_bytes = 500000000");
-    let (common, own) = ("/admin/space", "/admin/people/1/space");
+    let own = "/admin/people/1/space";
+    let restart = |server: &mut Fixture, common: &str| {
+        let mut settings = settings(&server.dir);
+        settings.insert("PAPERSHOT_ADMINS".into(), "b@example.test".into());
+        settings.insert("PAPERSHOT_SPACE_LIMIT_GB".into(), common.into());
+        server.app = open(settings, &server.clock);
+    };
+    assert_eq!(server.space().await.1, json!(GB));
 
-    assert_eq!(server.limit(common, "gb=0.2&limit=own").await, 303);
+    restart(&mut server, "0.2");
     assert_eq!(server.rows(&id), 1);
     assert_eq!(server.space().await, (json!(GB / 2), json!(GB / 5)));
     assert_eq!(server.begin("a.mp4", 1).await.status, 507);
@@ -1331,7 +1337,12 @@ async fn a_lowered_limit_deletes_nothing_and_the_own_one_goes_before_the_common_
     assert_eq!(server.limit(own, "gb=&limit=none").await, 303);
     assert_eq!(server.space().await.1, Value::Null);
     assert_eq!(server.begin("b.mp4", 1).await.status, 200);
+    assert_eq!(server.limit(own, "gb=7&limit=own").await, 303);
+    restart(&mut server, "0");
+    assert_eq!(server.space().await.1, json!(7 * GB));
     assert_eq!(server.limit(own, "gb=&limit=common").await, 303);
+    assert_eq!(server.space().await.1, Value::Null);
+    restart(&mut server, "0.2");
     assert_eq!(server.space().await.1, json!(GB / 5));
 
     for bad in ["", "0", "-1", "NaN", "inf", "x"] {
@@ -1345,4 +1356,29 @@ async fn a_lowered_limit_deletes_nothing_and_the_own_one_goes_before_the_common_
         404
     );
     assert_eq!(server.space().await.1, json!(GB / 5));
+}
+
+#[tokio::test]
+async fn a_database_of_before_keeps_the_limits_of_persons_and_takes_the_common_one_from_the_settings()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("data/papershot.db")).unwrap();
+    db.execute_batch(include_str!("../migrations/1.sql"))
+        .unwrap();
+    db.execute_batch(
+        "UPDATE setting SET space_limit_bytes = 9000;
+         INSERT INTO account (id, space_limit_bytes, created_at) VALUES (1, 5000, 0), (2, 0, 0), (3, NULL, 0);
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(db);
+    let app = open(settings(&dir), &Arc::new(AtomicI64::new(START)));
+    let limits = [1, 2, 3].map(|account| {
+        let common = app.config.space_limit;
+        crate::space::Space::of(&app.conn(), account, common, START)
+            .unwrap()
+            .limit
+    });
+    assert_eq!(limits, [Some(5000), None, Some(GB)]);
 }

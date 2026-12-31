@@ -188,7 +188,7 @@ impl LoginStatus {
         let note = match self {
             Self::Off => concat!("Open ", env!("APP_NAME"), " when you sign in."),
             Self::On => concat!(env!("APP_NAME"), " opens when you sign in."),
-            Self::Approval => "macOS has to allow it first.",
+            Self::Approval => "Needs approval in macOS Login Items.",
             Self::Unavailable => "Available in the app bundle.",
         };
         (matches!(self, Self::On | Self::Approval), note)

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::*;
-use crate::canvas::recording::RecordingCanvas;
+use crate::canvas::recording::{Op, RecordingCanvas};
 use crate::event::{Button, Event, Key as Pressed, Modifiers, View};
 use crate::geometry::{Point, Size};
 use crate::keymap::Keymap;
@@ -286,6 +286,44 @@ fn escape_lets_go_and_never_closes_the_library() {
     click(&mut grid, 0, COMMAND);
     escape(&mut grid);
     assert!(key(&mut grid, Pressed::KeyC, COMMAND).is_empty());
-    grid.downloaded();
+    grid.done("Downloaded");
     escape(&mut grid);
+}
+
+#[test]
+fn a_look_says_what_it_could_not_load_and_offers_only_what_can_be_done() {
+    let mut grid = window(vec![entry(Key::Cloud("current1".into()), true)]);
+    let texts = |grid: &mut Library| {
+        let mut canvas = RecordingCanvas::default();
+        grid.paint(&mut canvas);
+        let texts = canvas.0.iter().filter_map(|op| match op {
+            Op::Text(..) => Some(format!("{op:?}")),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>()
+    };
+    let has = |texts: &[String], what: &str| texts.iter().any(|text| text.contains(what));
+    // The lowest one: the bar above has its own.
+    let button = |grid: &mut Library| {
+        let mut canvas = RecordingCanvas::default();
+        grid.paint(&mut canvas);
+        let buttons = canvas.0.into_iter().filter_map(|op| match op {
+            Op::Text(text, _, at, color, _) if text == "Download" => Some((at.y, color)),
+            _ => None,
+        });
+        buttons.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
+    };
+    grid.tell(Cloud::Ready, Space::default(), HashMap::new());
+    key(&mut grid, Pressed::ArrowRight, PLAIN);
+    key(&mut grid, Pressed::Enter, PLAIN);
+    let online = button(&mut grid);
+    assert!(has(&texts(&mut grid), "Loading…"));
+    grid.looked("current1", None, Seen::Failed);
+    assert!(has(&texts(&mut grid), "Could not load"));
+
+    grid.tell(Cloud::Away(None), Space::default(), HashMap::new());
+    assert!(has(&texts(&mut grid), "Offline"));
+    let offline = button(&mut grid);
+    assert_eq!(offline.0, online.0);
+    assert_ne!(offline.1, online.1, "grey");
 }

@@ -67,7 +67,7 @@ Recommends: xwayland, gstreamer1.0-pipewire, gstreamer1.0-plugins-good, gstreame
 Section: graphics
 Priority: optional
 Description: Screenshots and recordings
- Takes pictures and videos of the screen, marks them and shares them by a link.
+ Captures screenshots and screen recordings, annotates them, and shares them by link.
 END
 brand_private "$root"
 package="$dist/$(brand_title)-linux-$arch.deb"

@@ -103,7 +103,7 @@ impl update::System for System {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        Err(io::Error::other("The system does not open it."))
+        Err(io::Error::other("Could not open the folder."))
     }
 }
 

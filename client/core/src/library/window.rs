@@ -89,7 +89,7 @@ const ONLY: [(Only, &str); 6] = [
     (Only::LastWeek, "Last 7 days"),
     (Only::Soon, "Ending soon"),
     (Only::Failed, "Failed"),
-    (Only::Kept, "Kept here"),
+    (Only::Kept, "Kept local"),
     (Only::Older, "Older links"),
 ];
 
@@ -121,9 +121,8 @@ fn ending(entry: &Entry, now: u64) -> Option<(&'static str, u64)> {
         entry.due.as_ref().and_then(|(at, _)| within(*at)),
     );
     let (what, left) = match (entry.place(), link, due) {
-        (Place::Cloud, Some(left), _) | (Place::Local, _, Some(left)) => ("Gone in", left),
-        (Place::Both, Some(left), _) => ("Link ends in", left),
-        (Place::Both, None, Some(left)) => ("Removed here in", left),
+        (Place::Cloud | Place::Both, Some(left), _) => ("Link ends in", left),
+        (Place::Local, _, Some(left)) | (Place::Both, None, Some(left)) => ("Local ends in", left),
         _ => return None,
     };
     Some((what, days(left)))
@@ -158,12 +157,21 @@ struct Press {
     moved: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// The small picture, until the file is here.
+    Loading,
+    /// Nothing better comes.
+    Whole,
+    /// The small picture at most.
+    Failed,
+}
+
 /// A file on the server, larger.
 struct Look {
     id: String,
     image: Option<Image>,
-    /// Nothing better comes.
-    whole: bool,
+    seen: Seen,
     area: Rect,
     buttons: [(Button, Act); 4],
 }
@@ -213,8 +221,8 @@ pub struct Library {
     /// Of the menu that is open.
     menu: Vec<Act>,
     said: Option<String>,
-    /// Downloads that line tells of.
-    brought: usize,
+    /// What that line counts, and how many.
+    done: Option<(&'static str, usize)>,
     look: Option<Look>,
     storage: Option<Storage>,
     manage: Button,
@@ -241,7 +249,7 @@ impl Library {
     pub fn new(platform: Platform, keys: Rc<Keymap>) -> Self {
         let plain = |text: &str| Button::new(Face::Plain(text.into()));
         let quiet = |text: &str| Button::new(Face::Quiet(text.into()));
-        let kinds = ["All kinds", "Screenshots", "Videos", "GIFs"];
+        let kinds = ["All types", "Screenshots", "Videos", "GIFs"];
         let mut library = Self {
             platform,
             keys,
@@ -279,7 +287,7 @@ impl Library {
             failed: quiet(""),
             menu: Vec::new(),
             said: None,
-            brought: 0,
+            done: None,
             look: None,
             storage: None,
             manage: plain("Storage & Clean Up…"),
@@ -358,20 +366,21 @@ impl Library {
     /// What a clean-up did.
     pub fn cleaned(&mut self, said: String) -> Vec<Effect<Command>> {
         self.storage = None;
-        (self.said, self.brought) = (Some(said), 0);
+        (self.said, self.done) = (Some(said), None);
         self.update_controls();
         vec![Effect::Redraw(self.bounds)]
     }
 
-    /// One more came; the count begins again once the line is gone.
-    pub fn downloaded(&mut self) -> Vec<Effect<Command>> {
-        self.brought = match &self.said {
-            Some(_) => self.brought + 1,
-            None => 1,
+    /// One more is downloaded or saved; the count begins again once the line is gone.
+    pub fn done(&mut self, what: &'static str) -> Vec<Effect<Command>> {
+        let count = match self.done.filter(|_| self.said.is_some()) {
+            Some((last, count)) if last == what => count + 1,
+            _ => 1,
         };
-        self.said = Some(match self.brought {
-            1 => "Downloaded".into(),
-            count => format!("{count} downloaded"),
+        self.done = Some((what, count));
+        self.said = Some(match count {
+            1 => what.into(),
+            count => format!("{count} {}", what.to_lowercase()),
         });
         self.update_controls();
         vec![Effect::Redraw(self.bounds)]
@@ -393,10 +402,10 @@ impl Library {
             (_, true) => Some(format!("{done} uploaded · Links copied")),
             (_, false) => Some(format!("{done} uploaded")),
         };
-        let failed = (failed > 0).then(|| format!("{failed} not uploaded"));
+        let failed = (failed > 0).then(|| format!("{failed} failed to upload"));
         let changed = (changed > 0).then(|| format!("{changed} changed, link not copied"));
         let said: Vec<_> = links.into_iter().chain(changed).chain(failed).collect();
-        (self.said, self.brought) = (Some(said.join(" · ")), 0);
+        (self.said, self.done) = (Some(said.join(" · ")), None);
         self.update_controls();
         vec![Effect::Redraw(self.bounds)]
     }
@@ -425,12 +434,12 @@ impl Library {
         vec![Effect::Redraw(rect.unwrap_or(self.bounds))]
     }
 
-    pub fn looked(&mut self, id: &str, image: Option<Image>, whole: bool) -> Vec<Effect<Command>> {
+    pub fn looked(&mut self, id: &str, image: Option<Image>, seen: Seen) -> Vec<Effect<Command>> {
         let Some(look) = self.look.as_mut().filter(|look| look.id == id) else {
             return Vec::new();
         };
         look.image = image.or(look.image.take());
-        look.whole = whole;
+        look.seen = seen;
         vec![Effect::Redraw(look.area)]
     }
 
@@ -693,8 +702,8 @@ impl Library {
             Act::Delete => "Delete…".into(),
             Act::More => "•••".into(),
             Act::Save => "Save to Folder".into(),
-            Act::Keep => "Keep Here".into(),
-            Act::Release => "Stop Keeping Here".into(),
+            Act::Keep => "Keep Local".into(),
+            Act::Release => "Stop Keeping".into(),
             Act::Browse => "Open in Browser".into(),
             Act::Cancel => "Cancel Transfer".into(),
             Act::DeleteOlder if count > 1 => "Delete Older Links…".into(),
@@ -714,6 +723,15 @@ impl Library {
                 Act::More => !self.selected.is_empty(),
                 _ => count > 0,
             };
+        }
+        if let Some(mut look) = self.look.take() {
+            let key = Key::Cloud(look.id.clone());
+            if let Some(entry) = self.all.iter().find(|entry| entry.key == key) {
+                for (button, act) in &mut look.buttons[..CLOSE] {
+                    button.control.enabled = self.command_for(*act, &[entry]).is_some();
+                }
+            }
+            self.look = Some(look);
         }
         let (now, only) = (now(), self.only());
         let mut counts = [0; PLACES.len()];
@@ -1067,6 +1085,7 @@ impl Library {
         look.place(&self.theme, self.bounds);
         let area = look.picture(&self.theme);
         self.look = Some(look);
+        self.update_controls();
         let size = PixelSize {
             width: area.width as u32,
             height: area.height as u32,
@@ -1131,7 +1150,7 @@ impl Library {
             return (format!("{what} {days}d"), theme.warning());
         }
         let text = match entry.place() {
-            _ if entry.kept => "Kept here",
+            _ if entry.kept => "Kept local",
             Place::Local if entry.ended => "Link expired",
             place => place_name(place),
         };
@@ -1150,9 +1169,9 @@ impl Library {
                 said.push_str(&format!(" · Link ends {day}"));
             }
             if entry.kept {
-                said.push_str(" · Kept here");
+                said.push_str(" · Kept local");
             } else if let Some((_, day)) = &entry.due {
-                said.push_str(&format!(" · Here until {day}"));
+                said.push_str(&format!(" · Local until {day}"));
             }
         }
         said
@@ -1191,11 +1210,11 @@ impl Library {
             theme.text(canvas, text, left, middle, theme.secondary);
             left += theme.measure(canvas, text).width + px(14.0);
         };
-        total(canvas, "mark.local", &format!("{} here", size_text(here)));
-        let stored = format!("{} in cloud", space_text(self.space));
+        total(canvas, "mark.local", &format!("{} local", size_text(here)));
+        let stored = format!("{} in Cloud", space_text(self.space));
         match &self.cloud {
             Cloud::Off => {}
-            Cloud::Reading => total(canvas, "mark.cloud", "Reading…"),
+            Cloud::Reading => total(canvas, "mark.cloud", "Syncing…"),
             Cloud::Ready => {
                 total(canvas, "mark.cloud", &stored);
                 if let Some(part) = nearly_full(self.space) {
@@ -1205,7 +1224,7 @@ impl Library {
             }
             Cloud::Away(since) => {
                 let text = match since {
-                    Some(since) => format!("{stored} · Offline, as of {since}"),
+                    Some(since) => format!("{stored} · Offline ({since})"),
                     None => "Cannot reach the server".into(),
                 };
                 total(canvas, "mark.cloud", &text);
@@ -1343,12 +1362,13 @@ impl Library {
         if let Some((_, day)) = &entry.link {
             said.push_str(&format!(" · Link ends {day}"));
         }
-        match (self.tracks.get(&key), look.whole) {
+        match (self.tracks.get(&key), look.seen) {
             (Some(Track::Failed(why)), _) => said.push_str(&format!(" · {why}")),
             (Some(_), _) => said.push_str(" · Downloading…"),
-            (None, false) if self.is_online() => said.push_str(" · Loading…"),
-            (None, false) => said.push_str(" · Offline: small picture"),
-            (None, true) => {}
+            (None, Seen::Whole) => {}
+            (None, _) if !self.is_online() => said.push_str(" · Offline (preview only)"),
+            (None, Seen::Loading) => said.push_str(" · Loading…"),
+            (None, Seen::Failed) => said.push_str(" · Could not load (preview only)"),
         }
         let y = room.bottom() + px(18.0);
         theme.text(canvas, &said, left, y, theme.secondary);
@@ -1416,10 +1436,10 @@ impl Look {
         Self {
             id,
             image,
-            whole: false,
+            seen: Seen::Loading,
             area: Rect::default(),
             buttons: [
-                (button(Face::Primary, "Download Here"), Act::Download),
+                (button(Face::Primary, "Download"), Act::Download),
                 (button(Face::Plain, "Copy Link"), Act::CopyLink),
                 (button(Face::Plain, browse), Act::Browse),
                 (button(Face::Quiet, "✕"), Act::More),
@@ -1489,7 +1509,7 @@ impl Surface for Library {
             }
         } else {
             let middle = px(55.0) + px(13.0);
-            theme.text(canvas, "On this computer", px(24.0), middle, theme.text);
+            theme.text(canvas, "Local only", px(24.0), middle, theme.text);
             self.connect.paint(canvas, &theme);
         }
         self.kinds.paint(canvas, &theme);
@@ -1499,9 +1519,9 @@ impl Surface for Library {
                 (true, _) => ["Loading captures…", ""],
                 (false, true) => [
                     "No captures yet.",
-                    "Take a screenshot or make a recording: it appears here.",
+                    "Take a screenshot or record a video — it will appear here.",
                 ],
-                (false, false) => ["Nothing fits these filters.", ""],
+                (false, false) => ["Nothing matches these filters.", ""],
             };
             for (line, y) in lines.iter().zip([0.0, 22.0]) {
                 let x = (self.bounds.width - theme.measure(canvas, line).width) / 2.0;

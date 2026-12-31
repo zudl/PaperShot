@@ -7,6 +7,7 @@ use openidconnect::url::Url;
 
 use crate::admin::size;
 use crate::auth;
+use crate::space::{self, Limit};
 
 const GB: u64 = 1_000_000_000;
 
@@ -24,6 +25,8 @@ pub struct Config {
     pub default_expiry_days: i64,
     pub max_expiry_days: i64,
     pub reserve_bytes: u64,
+    /// Of the files of each person without a limit of their own.
+    pub space_limit: Limit,
     pub auth: auth::Config,
 }
 
@@ -51,6 +54,7 @@ impl Config {
             ) as i64,
             max_expiry_days,
             reserve_bytes: env.number("PAPERSHOT_RESERVE_GB", 1, 0..=1_000_000) * GB,
+            space_limit: space_limit(&mut env),
             auth: auth::Config::read(&mut env),
         };
         if env.problems.is_empty() {
@@ -97,34 +101,39 @@ impl Config {
         let mut settings = self.auth.settings().to_vec();
         settings.extend([
             (
-                "Kept after an upload",
+                "Default link expiry",
                 "PAPERSHOT_DEFAULT_EXPIRY_DAYS, PAPERSHOT_MAX_EXPIRY_DAYS",
                 format!(
-                    "{}, at most {}",
+                    "{}, max {}",
                     days(self.default_expiry_days),
                     days(self.max_expiry_days)
                 ),
             ),
             (
-                "Largest file",
+                "Max file size",
                 "PAPERSHOT_MAX_FILE_MB",
                 size(self.max_file_bytes),
             ),
             (
-                "Free disk reserve",
+                "Storage per person",
+                "PAPERSHOT_SPACE_LIMIT_GB",
+                self.space_limit.map_or("No limit".into(), space::short),
+            ),
+            (
+                "Disk reserve",
                 "PAPERSHOT_RESERVE_GB",
                 size(self.reserve_bytes),
             ),
             ("Address", "PAPERSHOT_BASE_URL", self.base_url().into()),
             (
-                "Reserve addresses",
+                "Backup addresses",
                 "PAPERSHOT_RESERVE_URLS",
                 self.addresses[1..].join(", "),
             ),
             (
-                "Address of links",
+                "Link URL",
                 "PAPERSHOT_LINK_URL",
-                links.unwrap_or_else(|| "The one they are asked at".into()),
+                links.unwrap_or_else(|| "Same as request address".into()),
             ),
         ]);
         settings
@@ -202,6 +211,23 @@ impl Env {
                 ));
                 default
             }
+        }
+    }
+}
+
+fn space_limit(env: &mut Env) -> Limit {
+    const NAME: &str = "PAPERSHOT_SPACE_LIMIT_GB";
+    match env.var(NAME).as_deref() {
+        None => Some(GB),
+        Some("0") => None,
+        Some(value) => {
+            let limit = space::from_gigabytes(value);
+            if limit.is_none() {
+                env.problem(format!(
+                    "{NAME} must be a number of GB from 0.01 to 1000000, or 0 for no limit"
+                ));
+            }
+            limit
         }
     }
 }

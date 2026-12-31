@@ -336,7 +336,7 @@ pub fn identify(address: &str, wait: Duration) -> Result<Info, &'static str> {
     let nonce = nonce();
     let info = server::ask(address, &nonce, None, wait)?;
     if !is_signed(&info.key, &nonce, address, None, &info.proof) {
-        return Err("The server has another address. Enter the one in its settings.");
+        return Err("This server uses a different address. Enter its configured address.");
     }
     Ok(info)
 }

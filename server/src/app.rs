@@ -14,7 +14,10 @@ use crate::{auth, devices, store};
 
 pub const DAY: i64 = 24 * 60 * 60 * 1000;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/1.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/1.sql"),
+    include_str!("../migrations/2.sql"),
+];
 
 fn open_database(path: &Path) -> Result<Connection> {
     let mut db = Connection::open(path)?;

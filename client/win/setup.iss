@@ -39,18 +39,18 @@ Name: ru; MessagesFile: compiler:Languages\Russian.isl
 
 [Messages]
 en.FinishedHeadingLabel=[name] is running
-en.FinishedLabel=Its icon is next to the clock, maybe behind the ^ arrow.%n%nCtrl+Alt+5 takes a picture of an area.
+en.FinishedLabel=Its icon is in the notification area next to the clock (you may need to click ^).%n%nPress Ctrl+Alt+5 to capture an area.
 en.ClickFinish=
-en.ConfirmUninstall=Remove %1?%n%nYour captures, settings and sign-in stay on this computer.
+en.ConfirmUninstall=Uninstall %1?%n%nLocal captures, settings, and sign-in are kept.
 ru.FinishedHeadingLabel=[name] работает
 ru.FinishedLabel=Значок рядом с часами, возможно, за стрелкой ^.%n%nCtrl+Alt+5 — снимок области экрана.
 ru.ClickFinish=
 ru.ConfirmUninstall=Удалить %1?%n%nСнимки, настройки и вход в учётную запись останутся на этом компьютере.
 
 [CustomMessages]
-en.Busy=%1 is still open or has not finished: a recording, an upload or a question of its own.%n%nFinish there or quit it from its icon next to the clock, then press Retry.
+en.Busy=%1 is busy (recording, uploading, or showing a dialog).%n%nFinish that work or quit %1 from its tray icon, then click Retry.
 ru.Busy=%1 ещё открыт или не закончил работу: запись, отправку или свой вопрос.%n%nЗавершите её или закройте программу через значок рядом с часами, затем нажмите «Повторить».
-en.Unchanged=Nothing was changed. Start this installer again when %1 has finished.
+en.Unchanged=Nothing was changed. Run this installer again once %1 has finished.
 ru.Unchanged=Ничего не изменено. Запустите установку ещё раз, когда %1 закончит работу.
 
 [Files]

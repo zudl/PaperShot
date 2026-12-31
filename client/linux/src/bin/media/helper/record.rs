@@ -267,9 +267,7 @@ pub fn run(
             Ok((_, Order::Hold(on))) => held.set(on, Duration::ZERO),
             Err(RecvTimeoutError::Timeout) if opened.elapsed() < PATIENCE => {}
             Err(RecvTimeoutError::Timeout) => {
-                return Err(io::Error::other(
-                    "The system sends no pictures of the screen.",
-                ));
+                return Err(io::Error::other("The system is not sending screen frames."));
             }
             _ => return Ok(Answer::Discarded),
         }
@@ -317,7 +315,10 @@ pub fn run(
         if let Some(limit) = limit.filter(|limit| now >= *limit) {
             break (
                 limit,
-                Some(format!("A GIF can be {} s long.", limit.as_secs())),
+                Some(format!(
+                    "GIF recordings are limited to {} seconds.",
+                    limit.as_secs()
+                )),
             );
         }
         let since = held.since(now);

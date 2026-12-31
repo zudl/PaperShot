@@ -677,7 +677,9 @@ impl<S: Shell> State<S> {
         if let Some(action) = action.filter(|action| action.scope == Scope::Global) {
             if self.shell.given(action).is_some() {
                 self.shell.configure();
-                return Err("The system keeps this shortcut: change it in its settings.".into());
+                return Err(
+                    "This shortcut is managed by the system. Change it in system settings.".into(),
+                );
             }
             let previous = next.keys.bindings(action);
             for &binding in map
@@ -734,7 +736,7 @@ impl<S: Shell> State<S> {
                 }
             };
             let label = if bindings.is_empty() {
-                "Unassigned".into()
+                "Not set".into()
             } else {
                 bindings
                     .iter()

@@ -916,7 +916,7 @@ fn an_edit_ends_the_upload_of_the_older_revision() {
     published(target);
     assert_eq!(paste(), before);
     assert!(ASKED.take().is_empty());
-    let told = "The upload finished before it could be cancelled.";
+    let told = "The upload finished before it could be canceled.";
     assert_eq!(TOLD.take(), [told]);
 
     test.edit(2, None);
@@ -949,7 +949,7 @@ fn without_room_the_question_names_the_numbers_and_what_helps() {
     let mut test = Test::new();
     for (needed, told) in [
         (300, "Delete links you no longer need"),
-        (2000, "An administrator"),
+        (2000, "Ask your server administrator"),
     ] {
         let target = test.upload();
         notice(Notice::Failed(
@@ -960,7 +960,7 @@ fn without_room_the_question_names_the_numbers_and_what_helps() {
                 needed,
             },
         ));
-        assert!(test.says("Not enough cloud space"));
+        assert!(test.says("Not enough Cloud storage"));
         let asked = ASKED.take();
         assert!(asked[0].contains(told), "{asked:?}");
     }
@@ -1428,8 +1428,8 @@ fn a_deletion_takes_the_windows_and_the_uploads_after_a_question() {
     assert_eq!(
         ASKED.take(),
         [
-            "Delete this capture? The local files go to the Trash. Files you saved elsewhere stay. \
-             Uploads that are still in progress will be cancelled."
+            "Delete this capture? The local copy moves to the Trash. Files you saved elsewhere stay. \
+             Uploads in progress will be canceled."
         ]
     );
     assert!(editor.is_open() && ENTRIES.get() == 1);
@@ -1504,9 +1504,9 @@ fn the_copy_on_the_server_goes_only_when_chosen_and_is_not_called_deleted_before
     done(Vec::new(), None);
     test.library(LibraryCommand::Delete(vec![gone, foreign], vec![]));
     let asked = ASKED.take();
-    assert!(asked[0].contains("All of them have a link"));
-    assert!(asked[0].contains("links of shown@example.test on example.test stop working"));
-    assert!(asked[0].contains("Links of another account or server stay."));
+    assert!(asked[0].contains("All of them have links"));
+    assert!(asked[0].contains("links for shown@example.test on example.test stop working"));
+    assert!(asked[0].contains("Links from another account or server stay."));
     assert_eq!(ENTRIES.get(), 0, "before the server answers");
     let [(links, done)] = <[_; 1]>::try_from(test.deletions()).ok().unwrap();
     assert_eq!(links, std::slice::from_ref(&link));
@@ -1524,7 +1524,7 @@ fn the_copy_on_the_server_goes_only_when_chosen_and_is_not_called_deleted_before
 
     let (foreign, _) = test.linked(|link| link.server = "https://other.example.test".into());
     test.library(LibraryCommand::Delete(vec![foreign], vec![]));
-    assert!(ASKED.take()[0].contains("not connected here"));
+    assert!(ASKED.take()[0].contains("not signed in"));
     assert!(test.deletions().is_empty());
 }
 
@@ -1543,7 +1543,7 @@ fn an_upload_that_ends_under_the_question_keeps_its_link_here_only() {
     })));
     MEANWHILE.set(Some(|| PENDING.take().unwrap()()));
     test.library(LibraryCommand::Delete(vec![id], vec![]));
-    assert!(ASKED.take()[0].contains("will be cancelled"));
+    assert!(ASKED.take()[0].contains("will be canceled"));
     assert!(saved.recv().unwrap().unwrap());
     assert_eq!(paste(), text(URL));
     assert_eq!(ENTRIES.get(), 0);

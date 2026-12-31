@@ -171,7 +171,7 @@ impl App {
             let id = draw();
             let db = self.conn();
             // Under the lock of the insert: two at once must not both fit.
-            let space = Space::of(&db, account_id, now)?;
+            let space = Space::of(&db, account_id, config.space_limit, now)?;
             if !space.takes(new.size_bytes) {
                 return Err(Error::Full(space));
             }

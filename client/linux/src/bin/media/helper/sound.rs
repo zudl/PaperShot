@@ -168,7 +168,7 @@ impl Mix {
             let input = Input::open(id, true);
             inputs.push(input.map_err(|_| {
                 io::Error::other(
-                    "The microphone could not be started. Choose another one or turn it off.",
+                    "The microphone could not be started. Choose another or turn it off.",
                 )
             })?);
         }

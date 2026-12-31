@@ -243,10 +243,10 @@ pub fn run() {
         }
         Ok(None) => Some((
             concat!(env!("APP_NAME"), " is already running."),
-            "Another copy of it uses the same captures and settings. Quit that one first.".into(),
+            "Another instance is using the same captures and settings. Quit it first.".into(),
         )),
         Err(error) => Some((
-            concat!(env!("APP_NAME"), " cannot use its folder."),
+            concat!(env!("APP_NAME"), " cannot access its data folder."),
             format!("{}\n{error}", data.display()),
         )),
     };
@@ -606,7 +606,7 @@ impl App {
                         fail(
                             "Could not capture the screen.",
                             format!(
-                                "{error}\nIf you have just allowed it, quit and reopen {NAME}."
+                                "{error}\nIf you just granted permission, quit and reopen {NAME}."
                             ),
                         );
                     }
@@ -928,7 +928,8 @@ impl App {
                     &Question {
                         title: "The microphone is off.".into(),
                         details: format!(
-                            "To record it, allow {NAME} to use it, then turn it on again."
+                            "To record audio, allow {NAME} to use your microphone, then turn it \
+                             on again."
                         ),
                         act: "Open System Settings",
                         more: None,

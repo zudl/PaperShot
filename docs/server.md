@@ -80,7 +80,7 @@ Every error: `{status, errorCode, errorMessage}`. Apps act on the code; another 
 
 ## Space
 
-- Per person, set only in Admin: `setting.space_limit_bytes` (1 GB at first), that of `account` wins; 0 = none. Lowered: nothing is deleted.
+- Per person: `PAPERSHOT_SPACE_LIMIT_GB` (default 1); `account.space_limit_bytes`, set in Admin, wins. 0 = none. Lowered: nothing is deleted.
 - Counted: all unexpired and unfinished, under the lock of the insert. `space: {usedBytes, limitBytes}`; `limitBytes` null = none.
 - An unfinished upload holds its place until deleted or an hour without a byte.
 

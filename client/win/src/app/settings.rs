@@ -99,7 +99,7 @@ impl settings::Shell for Shell {
 
     fn login(&self) -> (bool, &'static str) {
         let Ok(command) = login_command() else {
-            return (false, "Could not read the path of the application.");
+            return (false, "Could not determine the application path.");
         };
         let mut saved = vec![0u16; command.len()];
         let mut size = (saved.len() * 2) as u32;
@@ -118,7 +118,7 @@ impl settings::Shell for Shell {
             ERROR_SUCCESS if saved == command => (true, ""),
             ERROR_SUCCESS | ERROR_MORE_DATA => (false, "Turn on to update the saved path."),
             ERROR_FILE_NOT_FOUND => (false, ""),
-            _ => (false, "Could not read start at login."),
+            _ => (false, "Could not read the Start at login setting."),
         }
     }
 
@@ -145,7 +145,7 @@ impl settings::Shell for Shell {
         };
         status
             .ok()
-            .map_err(|error| format!("Could not change start at login. {error}"))
+            .map_err(|error| format!("Could not change Start at login. {error}"))
     }
 
     fn is_installed(&self) -> bool {

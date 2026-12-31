@@ -71,8 +71,7 @@ impl Mix {
                 let device = endpoints.GetDevice(&HSTRING::from(id));
                 let input = device.and_then(|device| Input::open(device, false));
                 inputs.push(input.map_err(|error| {
-                    let why =
-                        "The microphone could not be started. Choose another one or turn it off.";
+                    let why = "The microphone could not be started. Choose another or turn it off.";
                     Error::new(error.code(), why)
                 })?);
             }

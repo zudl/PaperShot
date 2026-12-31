@@ -413,7 +413,7 @@ impl IMFMediaEngineNotify_Impl for Listener_Impl {
             }
             MF_MEDIA_ENGINE_EVENT_ERROR => self.system.fail(
                 "Could not preview the recording.",
-                "The cut still works.".into(),
+                "Trimming still works.".into(),
             ),
             _ => {}
         }

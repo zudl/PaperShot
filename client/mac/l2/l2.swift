@@ -1636,14 +1636,14 @@ func deletion() throws {
     check("Delete Link: the capture stays", forgotten && items().contains(captures[1].item) && files("Pictures")[captures[1].file] != nil)
     pause(0.3)
 
-    let three = ["Delete Here Only", "Delete Here and in Cloud", "Cancel"]
+    let three = ["Delete Local Copy", "Delete Local and Cloud", "Cancel"]
     try library.choose(0)
-    try question("Delete", { try library.click(.delete) }, three, "Delete Here Only", link: links[0])
-    check("Delete Here Only: the capture is gone, the link opens", gone(captures[0]) && status(links[0]) == 200)
+    try question("Delete", { try library.click(.delete) }, three, "Delete Local Copy", link: links[0])
+    check("Delete Local Copy: the capture is gone, the link opens", gone(captures[0]) && status(links[0]) == 200)
     pause(0.5)
     try library.choose(1)
-    try question("Delete", { try library.click(.delete) }, three, "Delete Here and in Cloud", link: links[2])
-    check("Delete Here and in Cloud: both are gone", gone(captures[2]) && (try? until("404", 5) { status(links[2]) == 404 }) != nil)
+    try question("Delete", { try library.click(.delete) }, three, "Delete Local and Cloud", link: links[2])
+    check("Delete Local and Cloud: both are gone", gone(captures[2]) && (try? until("404", 5) { status(links[2]) == 404 }) != nil)
     check("the other capture and the other link stay", items().contains(captures[1].item) && status(links[0]) == 200)
     pause(0.3)
     try closeWindow()

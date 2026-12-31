@@ -1166,7 +1166,7 @@ fn the_main_address_gets_no_token_before_it_has_proved_itself() {
         // One with a key of its own is a server that knows nobody.
         let anew = matches!(why, Failure::SignInRequired);
         assert_eq!(anew, proof == Proof::OtherKey, "{why:?}");
-        assert!(anew || why.message().contains("another address"));
+        assert!(anew || why.message().contains("different address"));
         alone.refresh(&public(&signer(1)), OWNER);
         assert!(alone.is_due());
 

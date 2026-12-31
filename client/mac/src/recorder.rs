@@ -44,7 +44,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Until the first picture nothing says that it records. Not 0: the stream has to find the windows
 /// in the list of the system.
 const UNSEEN: f64 = 0.002;
-const LATE: &str = "The system did not answer.";
+const LATE: &str = "The system did not respond.";
 /// Of the windows of the chosen area, and of a menu.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const FRAME: Duration = Duration::from_millis(16);
@@ -506,7 +506,7 @@ impl Input {
             && !is_connected(id)
         {
             return Err(
-                "The microphone chosen in Settings is not connected. Choose another one or turn it off."
+                "The selected microphone is not connected. Choose another in Settings or turn it off."
                     .into(),
             );
         }

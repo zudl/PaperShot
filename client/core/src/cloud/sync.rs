@@ -12,8 +12,6 @@ use super::{List, Row, fetch};
 use crate::captures::{Captures, Shell};
 use crate::geometry::PixelSize;
 use crate::history::{Revision, now, png_size};
-use crate::library::Library;
-use crate::surface::Window;
 use crate::upload::service::{Client, Code};
 use crate::upload::{Failure, Track};
 
@@ -389,8 +387,8 @@ impl<S: Shell> Captures<S> {
                         let track = failed.then_some(Track::Failed("Download failed"));
                         captures.track(&id, track);
                         captures.refresh_library();
-                        if let Some(library) = captures.library().filter(|_| !failed) {
-                            library.update(Library::downloaded);
+                        if !failed {
+                            captures.tell_library("Downloaded");
                         }
                     },
                 );
@@ -402,7 +400,7 @@ impl<S: Shell> Captures<S> {
             Err(Failure::Cancelled | Failure::SessionChanged) => self.track(&id, None),
             Err(why) => {
                 let said = match &why {
-                    Failure::Network | Failure::Foreign(_) => "Cannot reach server",
+                    Failure::Network | Failure::Foreign(_) => "Cannot reach the server",
                     Failure::Refused(Code::NotFound) => "Link removed",
                     Failure::Local(error) if error.kind() == io::ErrorKind::StorageFull => {
                         "Disk full"
@@ -412,7 +410,10 @@ impl<S: Shell> Captures<S> {
                 self.track(&id, Some(Track::Failed(said)));
                 if matches!(why, Failure::SignInRequired) {
                     self.refused(&list.account);
-                } else if matches!(why, Failure::Refused(Code::NotFound)) {
+                } else if matches!(
+                    why,
+                    Failure::Refused(Code::NotFound) | Failure::Network | Failure::Foreign(_)
+                ) {
                     self.read_cloud();
                 }
             }

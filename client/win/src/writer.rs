@@ -135,7 +135,7 @@ pub(crate) fn start(system: System, root: PathBuf, retention_days: u16) -> Sende
         let _thread = match host::UiThread::new() {
             Ok(thread) => thread,
             Err(error) => {
-                return system.fail("Could not start the history.", error.message());
+                return system.fail("Could not load the Library.", error.message());
             }
         };
         let mut writer = Writer::open(system, root, retention_days);

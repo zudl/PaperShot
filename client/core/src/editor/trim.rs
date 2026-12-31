@@ -512,7 +512,7 @@ impl Trim {
             }
             ear::Command::Released => {
                 if std::mem::take(&mut self.pulled) {
-                    self.say("Still saving: drag again", &mut out);
+                    self.say("Still saving — drag again", &mut out);
                 }
             }
             ear::Command::Ended { dropped: true } => out.extend(self.close(text)),
@@ -534,7 +534,7 @@ impl Trim {
                 Effect::Command(Command::Hide(true)),
                 Effect::Command(Command::Drag(file)),
             ]),
-            Err(_) => self.say("Could not make the file: drag again", out),
+            Err(_) => self.say("Could not prepare file — drag again", out),
         }
     }
 

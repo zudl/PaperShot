@@ -35,14 +35,14 @@ const FILE_LIMIT: u64 = 200 * 1024 * 1024;
 const NOT_UPDATED: &str = "--not-updated";
 pub const REPLACE: &str = "--replace";
 
-const UNREACHABLE: &str = "Could not reach the server of the updates.";
-const REFUSED: &str = "The update did not pass the check of its signature.";
+const UNREACHABLE: &str = "Could not reach the update server.";
+const REFUSED: &str = "The update failed signature verification.";
 
 pub trait System: Send + 'static {
     const NAME: &str;
     const ARCH: &str;
     /// What the user does when it cannot.
-    const BY_HAND: &str = "put the new copy in place of the old one";
+    const BY_HAND: &str = "replace the old app with the new copy";
     /// Whether this user can replace it, in one step, with something from `data`.
     fn replaceable(installed: &Path, data: &Path) -> bool;
     /// The program of the new copy, made of `file` in the empty folder `stage`.
@@ -257,14 +257,14 @@ impl Updates {
                     Some(Act::Show),
                     match platform {
                         Platform::Linux => format!("Quit {name}, then install the package."),
-                        _ => format!("Quit {name}, then put the new copy in place of the old one."),
+                        _ => format!("Quit {name}, then replace the old app with the new copy."),
                     },
                 ),
                 (_, Some(busy)) => ("Restart to Update", None, busy.sentence().into()),
                 (_, None) => (
                     "Restart to Update",
                     Some(Act::Restart),
-                    "Captures, settings and sign-in stay.".into(),
+                    "Captures, settings, and sign-in are kept.".into(),
                 ),
             };
             return Step {
@@ -288,9 +288,9 @@ impl Updates {
                 });
                 ("Check for Updates", Some(Act::Check), line)
             }
-            Stage::Looking => ("Check for Updates", None, Some("Looking…".into())),
+            Stage::Looking => ("Check for Updates", None, Some("Checking…".into())),
             Stage::Loading(part) => {
-                let line = format!("Downloading the new version: {part} %");
+                let line = format!("Downloading update: {part}%");
                 ("Check for Updates", None, Some(line))
             }
             Stage::Failed(why) => ("Try Again", Some(Act::Check), Some((*why).into())),
@@ -407,8 +407,7 @@ pub fn replace<S: System>() -> io::Result<()> {
 fn offer_by_hand(shell: &impl Shell, ask: &Sender<()>) {
     let wanted = shell.ask(&Question {
         title: format!("{} was not updated.", brand::NAME),
-        details: "This is still the version from before. Download the new one, then put it in its \
-                  place by hand."
+        details: "Still running the previous version. Download the update and install it manually."
             .into(),
         act: "Download",
         more: None,

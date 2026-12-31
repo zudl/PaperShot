@@ -7,10 +7,10 @@
   {% include "tabs.html" %}
   <section>
     <h2>Who can sign in</h2>
-    <p>{{ who }}. They start here, the download of the app is there too:</p>
+    <p>{{ who }}. They can sign in and download the app at:</p>
     <div class="line"><code>{{ address }}</code><button type="button" data-copy="{{ address }}">Copy</button></div>
     {% if refusals.is_empty() %}
-    <p>Somebody cannot sign in? No recent refusals on record. Ask them to try again now, then look here.</p>
+    <p>Someone unable to sign in? No recent refusals recorded. Ask them to try again, then refresh this page.</p>
     {% endif %}
   </section>
 
@@ -22,25 +22,20 @@
       <li>
         <div>
           <b>{{ refusal.who() }}</b>
-          <small>{{ self::moment(refusal.at, "minute")|safe }} · {{ self::reason(refusal) }}{% if refusal.reason == Reason::Unmanaged %}: the account of the company’s Google Workspace gets in{% else if refusal.reason == Reason::Unconfirmed %}: no setting here helps{% endif %}.</small>
+          <small>{{ self::moment(refusal.at, "minute")|safe }} · {{ self::reason(refusal) }}{% if refusal.reason == Reason::Unmanaged %}: access by domain requires a managed Google Workspace account{% else if refusal.reason == Reason::Unconfirmed %}: cannot be overridden in server settings{% endif %}.</small>
         </div>
-        {% if refusal.reason != Reason::Unconfirmed %}{% if let Some(email) = refusal.email %}<button type="button" data-copy="{{ email }}">Copy address</button>{% endif %}{% endif %}
+        {% if refusal.reason != Reason::Unconfirmed %}{% if let Some(email) = refusal.email %}<button type="button" data-copy="{{ email }}">Copy Address</button>{% endif %}{% endif %}
       </li>
       {% endfor %}
     </ul>
-    <p>To let somebody in, add the address to <code>PAPERSHOT_EMAILS</code> in <code>.env</code>, with a comma between two, then run <code>docker compose up -d</code>. An entry goes with the first good sign-in, after a day, or with a restart.</p>
+    <p>To grant access, add the email address to <code>PAPERSHOT_EMAILS</code> in <code>.env</code> (comma-separated), then run <code>docker compose up -d</code>. The address must also be verified by the identity provider. Entries clear after a successful sign-in, after 24 hours, or on restart.</p>
   </section>
   {% endif %}
 
   <section id="space">
-    <h2>Space for each person</h2>
-    <p>{% if let Some(bytes) = limit %}{{ crate::space::short(**bytes) }} for everybody{% else %}No limit for anybody{% endif %}{% if own > 0 %}, but {{ self::several(own, ("person has their own", "people have their own")) }}{% endif %}. Set another one for somebody on their page.</p>
-    <form class="limit" method="post" action="/admin/space">
-      <label><input type="number" name="gb" value="{{ crate::space::gigabytes(limit) }}" min="0.01" max="1000000" step="any" required aria-label="Limit in GB"> GB</label>
-      <button name="limit" value="own">Set</button>
-      <button name="limit" value="none" formnovalidate{% if limit.is_none() %} aria-current="true"{% endif %}>No limit</button>
-    </form>
-    {% if over > 0 %}<p><b>{{ self::several(over, ("person uses", "people use")) }} more than the limit.</b> Nothing is deleted, only new uploads are refused. <a href="/admin/people?show=near#list">Show</a></p>{% endif %}
+    <h2>Storage per person</h2>
+    <p>{% if let Some(bytes) = limit %}Default limit: {{ crate::space::short(**bytes) }} for everyone without a custom limit{% else %}No default limit: only a custom limit applies{% endif %}{% if own > 0 %} ({{ self::several(own, ("person has", "people have")) }} one){% endif %}. To change it, set <code>PAPERSHOT_SPACE_LIMIT_GB</code> in <code>.env</code>, then run <code>docker compose up -d</code>.</p>
+    {% if over > 0 %}<p><b>{{ self::several(over, ("person is", "people are")) }} over the limit.</b> Existing files are kept, but new uploads are blocked. <a href="/admin/people?show=near#list">Show</a></p>{% endif %}
   </section>
 
   <section id="list">
@@ -52,10 +47,10 @@
       {% endfor %}
     </nav>
     {% if people.is_empty() %}
-    <p>{% if what.is_empty() %}Nobody{% if show == Show::Near %} uses 80% of their space{% endif %}.{% else %}Nobody with “{{ what }}” in the address has signed in here.{% endif %}</p>
+    <p>{% if what.is_empty() %}No one{% if show == Show::Near %} is using 80% or more of their storage{% endif %}.{% else %}No one matching “{{ what }}” has signed in.{% endif %}</p>
     {% else %}
     <table>
-      <thead><tr><th>Address</th><th class="wide">Access</th><th class="wide">App</th><th class="number wide">Files</th><th class="number" aria-sort="descending">Space ↓</th><th class="number">Last seen</th></tr></thead>
+      <thead><tr><th>Email</th><th class="wide">Access</th><th class="wide">App</th><th class="number wide">Files</th><th class="number" aria-sort="descending">Storage ↓</th><th class="number">Last seen</th></tr></thead>
       <tbody>
         {% for person in people %}
         <tr>
@@ -63,7 +58,7 @@
           <td class="wide">{% if person.access.is_none() %}<span class="badge">No access</span>{% else %}{{ person.role() }}{% endif %}</td>
           <td class="wide">{% call versions(person) %}{% endcall %}</td>
           <td class="number wide">{{ self::count(person.files.files) }}</td>
-          <td class="number">{% call space_bar::bar(person.space) %}{% endcall %}<span class="amount">{{ person.space.text() }}</span></td>
+          <td class="number">{% call space_bar::bar(person.space) %}{% endcall %}<span class="amount">{{ person.space.text() }}</span><small>{% if person.own_limit %}{% if person.space.limit.is_none() %}No limit{% else %}Custom limit{% endif %} · {% endif %}<a href="/admin/people/{{ person.id }}#space" aria-label="Change limit for {{ person.email }}">Change limit</a></small></td>
           <td class="number">{{ self::moment(person.seen_at, "day")|safe }}</td>
         </tr>
         {% endfor %}
@@ -74,4 +69,4 @@
   </section>
 </main>
 {% endblock %}
-{% macro versions(person) %}{% for (version, old) in person.versions(offered) %}{% if !loop.first %}, {% endif %}{% if old %}<b title="There is a newer one">{{ version }}</b>{% else %}{{ version }}{% endif %}{% else %}None{% endfor %}{% endmacro %}
+{% macro versions(person) %}{% for (version, old) in person.versions(offered) %}{% if !loop.first %}, {% endif %}{% if old %}<b title="Newer download available">{{ version }}</b>{% else %}{{ version }}{% endif %}{% else %}None{% endfor %}{% endmacro %}

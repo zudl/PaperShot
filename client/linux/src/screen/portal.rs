@@ -321,7 +321,7 @@ fn request(
         Some(0) => Ok(VariantDict::new(Some(&answer.child_value(1)))),
         Some(1) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "The system did not allow it.",
+            "Permission was denied.",
         )),
         _ => Err(io::Error::other(format!("{method} of the portal failed"))),
     }

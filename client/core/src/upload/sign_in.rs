@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use super::account::Device;
 
-pub const UNREADABLE: &str = "Could not read the sign-in. Connect again.";
-pub const UNSAVED: &str = "Could not save the sign-in.";
+pub const UNREADABLE: &str = "Could not read your sign-in. Connect again.";
+pub const UNSAVED: &str = "Could not save your sign-in.";
 
 /// By server, in a file only the user reads.
 pub struct SignIns {

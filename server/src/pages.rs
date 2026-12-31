@@ -227,9 +227,10 @@ async fn media(
     Query(place): Query<Place>,
 ) -> Result<Response> {
     let (now, before) = (app.now(), place.before.clone());
+    let limit = app.config.space_limit;
     let (space, (items, next)) = app
         .db(move |db| {
-            let space = Space::of(db, account.id, now)?;
+            let space = Space::of(db, account.id, limit, now)?;
             Ok((
                 space,
                 library::page(db, account.id, before.as_ref(), PAGE, now)?,
@@ -295,8 +296,8 @@ async fn set_expiry(
         return Ok(message(
             &app,
             StatusCode::BAD_REQUEST,
-            "Time not accepted",
-            "Choose one of the offered times.",
+            "Invalid expiry",
+            "Choose one of the available durations.",
             ("Back", "/library"),
         ));
     };
@@ -434,7 +435,7 @@ fn bad_connect(app: &App) -> Response {
     message(
         app,
         StatusCode::BAD_REQUEST,
-        "This link does not work",
+        "Invalid connection link",
         "Start again from the app: Settings → Account → Connect.",
         ("Open Library", "/library"),
     )

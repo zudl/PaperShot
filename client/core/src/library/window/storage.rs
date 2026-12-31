@@ -14,14 +14,17 @@ const MONTH: u64 = 30 * DAY;
 /// What is offered, with what it is.
 const OFFERS: [(&str, &str); 4] = [
     (
-        "Already in cloud",
-        "The same file stays in the cloud until its link ends.",
+        "Already in Cloud",
+        "The same file stays in Cloud until its link expires.",
     ),
-    ("Largest recordings", "Choose what can go."),
-    ("No live links, over 30 days old", "Choose what can go."),
+    ("Largest recordings", "Choose which local copies to remove."),
+    (
+        "No active links, over 30 days old",
+        "Choose which local copies to remove.",
+    ),
     (
         "Due within 7 days",
-        "They go by themselves then. Keep Here in the Library makes them stay.",
+        "Removed automatically when due. Use Keep Local to keep them.",
     ),
 ];
 const IN_CLOUD: usize = 0;
@@ -166,12 +169,13 @@ impl Library {
         let foot = area.bottom() - px(42.0);
         let back = Rect::new(area.x + px(PAD), foot, px(70.0), px(28.0));
         storage.back.control.rect = there(back, !first);
-        let remove = Rect::new(right - px(130.0), foot, px(130.0), px(28.0));
+        let remove = Rect::new(right - px(180.0), foot, px(180.0), px(28.0));
         storage.remove.control.rect = there(remove, !first);
         storage.remove.control.enabled = going > 0;
         storage.remove.face = Face::Primary(match going {
-            0 => "Remove Here…".into(),
-            count => format!("Remove {count} Here…"),
+            0 => "Remove Local Copies…".into(),
+            1 => "Remove 1 Local Copy…".into(),
+            count => format!("Remove {count} Local Copies…"),
         });
         let content = storage
             .offer
@@ -308,7 +312,7 @@ impl Library {
         let total = here.iter().sum();
         self.paint_use(
             canvas,
-            ("This computer", &size_text(total)),
+            ("Local", &size_text(total)),
             &here,
             total,
             Rect::new(left, top + px(68.0), right - left, px(8.0)),
@@ -332,21 +336,21 @@ impl Library {
             Some(at.saturating_sub(id) / DAY)
         });
         let clean = match days {
-            Some(days) => format!("Automatic clean-up after {days} days"),
-            None => "Automatic clean-up".into(),
+            Some(days) => format!("Automatic cleanup after {days} days"),
+            None => "Automatic cleanup".into(),
         };
         let edge = Rect::new(left, top + px(190.0), right - left, px(1.0));
         canvas.fill(&Path::rect(edge), theme.edge());
         line(canvas, 208.0, &clean, theme.text);
         let bin = self.platform.bin();
-        let note = format!("An only copy goes to the {bin}.");
-        line(canvas, 228.0, &note, theme.secondary);
         line(
             canvas,
-            246.0,
-            "What is in the cloud too is erased. Kept ones and saved files stay.",
+            228.0,
+            "Erased if Cloud confirms the same file for over 7 more days.",
             theme.secondary,
         );
+        let note = format!("Otherwise moved to the {bin}. Kept and saved stay.");
+        line(canvas, 246.0, &note, theme.secondary);
         storage.settings.paint(canvas, theme);
         for (index, ((name, _), button)) in OFFERS.iter().zip(&storage.offers).enumerate() {
             let y = 285.0 + 40.0 * index as f64;
@@ -354,8 +358,8 @@ impl Library {
             let all = self.offered(index);
             let bytes = all.iter().map(|entry| entry.bytes + entry.undo).sum();
             let text = match all.len() {
-                _ if index == IN_CLOUD && !self.is_online() => "Not known offline".into(),
-                0 => "Nothing".into(),
+                _ if index == IN_CLOUD && !self.is_online() => "Unavailable offline".into(),
+                0 => "None".into(),
                 count => format!("{count} · {}", size_text(bytes)),
             };
             let width = theme.measure(canvas, &text).width;
@@ -376,12 +380,7 @@ impl Library {
     ) {
         let theme = &self.theme;
         let px = |n| theme.px(n);
-        const NAMES: [&str; 4] = [
-            "Screenshots",
-            "Recordings",
-            "To undo edits",
-            "Other versions",
-        ];
+        const NAMES: [&str; 4] = ["Screenshots", "Recordings", "Originals", "Other versions"];
         let colors = [
             Color::rgb(74, 144, 232),
             Color::rgb(139, 121, 223),
@@ -454,14 +453,11 @@ impl Library {
             theme.text(canvas, &when, left, middle - px(9.0), theme.text);
             let (words, color) = match &entry.link {
                 Some((_, day)) if entry.safe => {
-                    (format!("In cloud · Link ends {day}"), theme.secondary)
+                    (format!("In Cloud · Link ends {day}"), theme.secondary)
                 }
-                Some((_, day)) if entry.same => (format!("In cloud until {day}"), theme.warning()),
-                Some((_, day)) => (
-                    format!("Not the same in cloud · Link ends {day}"),
-                    theme.warning(),
-                ),
-                None => ("Only copy".into(), theme.warning()),
+                Some((_, day)) if entry.same => (format!("In Cloud until {day}"), theme.warning()),
+                Some(_) => ("Local copy not verified in Cloud".into(), theme.warning()),
+                None => ("Local only".into(), theme.warning()),
             };
             theme.text(canvas, &words, left, middle + px(9.0), color);
             let size = size_text(entry.bytes + entry.undo);
@@ -487,11 +483,11 @@ impl Library {
         let y = list.bottom() + px(18.0);
         let mut said = Vec::new();
         if now > 0 {
-            said.push(format!("{} free at once", size_text(now)));
+            said.push(format!("{} freed now", size_text(now)));
         }
         if later > 0 {
             let bin = self.platform.bin();
-            said.push(format!("{} when the {bin} is emptied", size_text(later)));
+            said.push(format!("{} when {bin} is emptied", size_text(later)));
         }
         let color = if only > 0 {
             theme.warning()

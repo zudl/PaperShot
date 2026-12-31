@@ -13,9 +13,11 @@ const API: u32 = 1;
 const PATH: &str = "/api/server";
 
 pub const NEWER: &str = concat!(
-    "The server is newer than this ",
+    "This server requires a newer version of ",
     env!("APP_NAME"),
-    ". Update it."
+    ". Update ",
+    env!("APP_NAME"),
+    "."
 );
 pub const UNREACHABLE: &str = "Cannot reach the server.";
 
@@ -137,7 +139,7 @@ pub fn address(typed: &str) -> Result<String, &'static str> {
     // The parser takes any digits, and the connection would go to the port of the scheme.
     let port = match authority.as_str()[authority.host().len()..].strip_prefix(':') {
         Some(port) => match (scheme, port.parse::<u16>()) {
-            (_, Ok(0) | Err(_)) => return Err("The port is a number from 1 to 65535."),
+            (_, Ok(0) | Err(_)) => return Err("Port must be a number from 1 to 65535."),
             ("https", Ok(443)) | ("http", Ok(80)) => String::new(),
             (_, Ok(port)) => format!(":{port}"),
         },
@@ -147,7 +149,7 @@ pub fn address(typed: &str) -> Result<String, &'static str> {
     match scheme {
         "https" => {}
         "http" if matches!(host.as_str(), "localhost" | "127.0.0.1") => {}
-        "http" => return Err("Use https: http is only for this computer."),
+        "http" => return Err("Use https:// (http:// is only allowed for localhost)."),
         _ => return Err(NONE),
     }
     Ok(format!("{scheme}://{host}{port}"))
@@ -160,11 +162,7 @@ pub fn ask(
     token: Option<&str>,
     wait: Duration,
 ) -> Result<Info, &'static str> {
-    const OTHER: &str = concat!(
-        "There is no server for ",
-        env!("APP_NAME"),
-        " at this address."
-    );
+    const OTHER: &str = concat!("No ", env!("APP_NAME"), " server found at this address.");
     let agent = service::agent(wait);
     let mut request = agent.get(format!("{address}{PATH}?address={address}&nonce={nonce}"));
     if let Some(token) = token {
@@ -179,7 +177,7 @@ pub fn ask(
             Failure::Network => UNREACHABLE,
             _ => OTHER,
         })?,
-        500..=599 => return Err("The server has a problem. Try again later."),
+        500..=599 => return Err("The server returned an error. Try again later."),
         _ => return Err(OTHER),
     };
     if info.api.min > API {
@@ -187,9 +185,9 @@ pub fn ask(
     }
     if info.api.max < API {
         return Err(concat!(
-            "The server is older than this ",
+            "This server is too old for this version of ",
             env!("APP_NAME"),
-            ". Its administrator has to update it."
+            ". Ask its administrator to update it."
         ));
     }
     if info.max_file_bytes == 0 || info.max_expiry_days == 0 || info.key.is_empty() {

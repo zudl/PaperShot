@@ -289,7 +289,7 @@ impl<S: captures::Shell> Flow<S> {
             .system
             .open_browser(&format!("{}/library", self.ways.known().base()))
         {
-            self.note = "Could not open the web page of the server.";
+            self.note = "Could not open the server web page.";
         }
     }
 
@@ -345,7 +345,7 @@ impl<S: captures::Shell> Flow<S> {
 
     pub fn cancel_connect(&mut self) {
         if self.connecting.take().is_some() {
-            self.note = "Connection cancelled.";
+            self.note = "Connection canceled.";
         }
         self.fail_waiting("Not uploaded");
     }
@@ -419,7 +419,7 @@ impl<S: captures::Shell> Flow<S> {
         self.end();
         self.send(Order::Disconnect);
         // Without the network it stays there.
-        self.note = "Still in Devices on the web? Disconnect it there too.";
+        self.note = "If this device still appears on the web, disconnect it under Devices.";
     }
 
     /// To ask the server something beside the uploads, on another thread.
@@ -497,7 +497,9 @@ impl<S: captures::Shell> Flow<S> {
                 system.present(move |captures| {
                     let question = Question {
                         title: message.into(),
-                        details: "The capture is in the Library: Copy Link tries again.".into(),
+                        details: "The capture is saved in the Library. Open Library and press \
+                                  Upload to try again."
+                            .into(),
                         act: "Open Library",
                         more: None,
                         leave: "Close",
@@ -778,7 +780,7 @@ impl<S: captures::Shell> Captures<S> {
     fn wrong_server(&self) {
         self.shell.present(|captures| {
             let question = Question {
-                title: "Not uploaded: the address of the server is not valid.".into(),
+                title: "Not uploaded: the server address is invalid.".into(),
                 details: String::new(),
                 act: "Enter Address",
                 more: None,
@@ -1039,7 +1041,7 @@ impl<S: captures::Shell> Captures<S> {
                 );
             } else if published {
                 self.shell.fail(
-                    "The upload finished before it could be cancelled.",
+                    "The upload finished before it could be canceled.",
                     "The previous version is online. You can delete it on the web.".into(),
                 );
             }
@@ -1118,18 +1120,18 @@ impl<S: captures::Shell> Captures<S> {
         let never = needed > limit;
         let details = if never {
             format!(
-                "The file takes {file}, all your cloud space is {whole}. An administrator of the \
-                 server can give you more. The capture is in the Library."
+                "This file is {file}, which exceeds your {whole} Cloud storage limit. Ask your \
+                 server administrator for more space. The capture is saved in the Library."
             )
         } else {
             format!(
-                "The file takes {file}, {} of {whole} are free. Delete links you no longer need, \
-                 then upload again. The capture is in the Library.",
+                "This file is {file}, and {} of {whole} is free. Delete links you no longer need, \
+                 then try uploading again. The capture is saved in the Library.",
                 size_text(limit.saturating_sub(used))
             )
         };
         let asked = self.shell.ask(&Question {
-            title: "Not enough cloud space.".into(),
+            title: "Not enough Cloud storage.".into(),
             details,
             act: if never { "Open Library" } else { "Open Web" },
             more: None,
@@ -1251,7 +1253,7 @@ impl<S: captures::Shell> Captures<S> {
                             }
                         }
                         Err(error) => captures.shell.fail(
-                            "The link is deleted, but the Library may still show it.",
+                            "The link was deleted, but the Library may still show it.",
                             error.to_string(),
                         ),
                     }
@@ -1297,7 +1299,7 @@ impl<S: captures::Shell> Captures<S> {
                 format!("{} links may still work.", left.len())
             },
             details: format!(
-                "{reason} You can also delete {} on the web, in your library on the server.",
+                "{reason} You can also delete {} on the web.",
                 if one { "it" } else { "them" }
             ),
             act: if again { "Try Again" } else { "Open Web" },
@@ -1351,8 +1353,8 @@ impl<S: captures::Shell> Captures<S> {
     fn may_reset(&self) -> bool {
         let asked = self.shell.ask(&Question {
             title: "Reset all settings?".into(),
-            details: "Shortcuts, tools, recording options and the server go back to the defaults. \
-                      Your captures, the time they are kept and your sign-in stay."
+            details: "Shortcuts, tools, recording options, and the server return to defaults. \
+                      Your captures, retention setting, and sign-in stay."
                 .into(),
             act: "Reset",
             more: None,

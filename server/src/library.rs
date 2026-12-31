@@ -130,7 +130,9 @@ async fn list(
                 let db = app.conn();
                 let (items, next) = page(&db, account.id, place.before.as_ref(), limit, now)?;
                 let first = place.before.is_none();
-                let space = first.then(|| Space::of(&db, account.id, now)).transpose()?;
+                let space = first
+                    .then(|| Space::of(&db, account.id, app.config.space_limit, now))
+                    .transpose()?;
                 (items, next, space)
             };
             // The app may erase its own copy of what is listed here.

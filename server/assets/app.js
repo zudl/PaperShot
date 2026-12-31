@@ -238,6 +238,11 @@ document.addEventListener('click', (event) => {
   if (event.target.matches('[data-zoom]')) event.target.classList.toggle('full');
 });
 
+// A number typed beside another choice would be lost.
+document.addEventListener('input', ({ target }) => {
+  if (target.matches('.limit [name=gb]')) target.form.querySelector('[value=own]').checked = true;
+});
+
 // The page fills with a video, but not beyond its own pixels.
 for (const video of document.querySelectorAll('.viewer video')) {
   const fit = () => Object.assign(video.style, { maxWidth: `${video.videoWidth}px`, maxHeight: `${video.videoHeight}px` });
@@ -260,7 +265,7 @@ document.addEventListener('submit', async (event) => {
     run = null;
     refresh();
   } catch {
-    alert('It did not work. Reload the page and try again.');
+    alert('Something went wrong. Reload the page and try again.');
     button.disabled = false;
   }
 });

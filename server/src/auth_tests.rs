@@ -786,6 +786,10 @@ fn unsafe_sign_in_settings_refuse_to_start() {
         let problems = with(&[domain, ("PAPERSHOT_RESERVE_URLS", wrong)]);
         assert!(problems[0].contains("PAPERSHOT_RESERVE_URLS"), "{wrong}");
     }
+    for wrong in ["-1", "0.001", "1 GB", "none"] {
+        let problems = with(&[domain, ("PAPERSHOT_SPACE_LIMIT_GB", wrong)]);
+        assert!(problems[0].contains("or 0 for no limit"), "{wrong}");
+    }
     let elsewhere = with(&[domain, ("PAPERSHOT_LINK_URL", "https://two.example.org")]);
     assert!(elsewhere[0].contains("PAPERSHOT_LINK_URL"));
 }

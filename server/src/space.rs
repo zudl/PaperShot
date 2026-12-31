@@ -1,4 +1,5 @@
-//! How much each person may keep here. Set by the administrators, in the database only.
+//! How much each person may keep here: the common limit of the configuration, or their own, which the administrators
+//! set.
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -21,14 +22,11 @@ pub struct Space {
 }
 
 impl Space {
-    pub fn of(db: &Connection, account: i64, now: i64) -> Result<Self> {
+    pub fn of(db: &Connection, account: i64, common: Limit, now: i64) -> Result<Self> {
         let used = "SELECT coalesce(sum(size_bytes), 0) FROM media WHERE account_id = ? AND expires_at > ?";
         let used: i64 = db.query_row(used, [account, now], |row| row.get(0))?;
         let own_limit = "SELECT space_limit_bytes FROM account WHERE id = ?";
-        let limit = match own(db.query_row(own_limit, [account], |row| row.get(0))?) {
-            Some(limit) => limit,
-            None => common(db)?,
-        };
+        let limit = own(db.query_row(own_limit, [account], |row| row.get(0))?).unwrap_or(common);
         Ok(Self {
             used: used as u64,
             limit,
@@ -96,17 +94,6 @@ fn from_column(bytes: i64) -> Limit {
 
 fn to_column(limit: Limit) -> i64 {
     limit.map_or(0, |bytes| bytes as i64)
-}
-
-pub fn common(db: &Connection) -> Result<Limit> {
-    let sql = "SELECT space_limit_bytes FROM setting";
-    Ok(from_column(db.query_row(sql, [], |row| row.get(0))?))
-}
-
-pub fn set_common(db: &Connection, limit: Limit) -> Result<()> {
-    let sql = "UPDATE setting SET space_limit_bytes = ?";
-    db.execute(sql, [to_column(limit)])?;
-    Ok(())
 }
 
 /// Of `account.space_limit_bytes`. None: the common one is for this account.

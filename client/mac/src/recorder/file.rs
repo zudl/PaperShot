@@ -394,7 +394,10 @@ impl<Started: FnOnce()> Take<'_, Started> {
         let over = self.settings.format == Format::Gif && self.output.is_some() && time >= at;
         over.then(|| End {
             at,
-            why: Some(format!("A GIF can be {} s long.", GIF_LIMIT.as_secs())),
+            why: Some(format!(
+                "GIF recordings are limited to {} seconds.",
+                GIF_LIMIT.as_secs()
+            )),
             discard: false,
         })
     }
@@ -684,7 +687,7 @@ impl Movie {
                     continue;
                 }
                 return Ok(Err(
-                    "The microphone delivers nothing. Turn it off or choose another one.".into(),
+                    "The microphone is not sending audio. Turn it off or choose another.".into(),
                 ));
             }
             if lost && track.voice == Voice::Microphone {
@@ -782,8 +785,8 @@ impl Track {
         while left > 0 {
             // A second at a time: a long gap must not become one huge block.
             let length = left.min(rate as usize);
-            let block = silent(format, length, self.until)
-                .ok_or("The silence between sounds could not be made.")?;
+            let block =
+                silent(format, length, self.until).ok_or("Could not generate audio silence.")?;
             self.append(writer, &block)?;
             self.until += length as f64 / rate;
             left -= length;
@@ -982,7 +985,7 @@ pub fn copy(from: &Path, to: &Path, part: Option<CMTimeRange>) -> io::Result<Pix
         let video = asset
             .tracksWithMediaType(media(AVMediaTypeVideo))
             .firstObject()
-            .ok_or_else(|| io::Error::other("The file has no picture."))?;
+            .ok_or_else(|| io::Error::other("The file has no video frames."))?;
         let reader = AVAssetReader::assetReaderWithAsset_error(&asset)
             .map_err(|error| failed(Some(error)))?;
         let writer = AVAssetWriter::assetWriterWithURL_fileType_error(

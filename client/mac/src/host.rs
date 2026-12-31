@@ -1233,7 +1233,7 @@ fn file_item(file: &Path) -> Retained<NSPasteboardItem> {
     item
 }
 
-pub const REFUSED: &str = "The clipboard refused it.";
+pub const REFUSED: &str = "Could not write to the clipboard.";
 
 /// The clipboard, emptied for something still being made: until then nothing older can be pasted
 /// in its place.

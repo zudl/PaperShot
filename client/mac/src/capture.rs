@@ -50,7 +50,9 @@ pub fn allowed_or_ask(mtm: MainThreadMarker) -> bool {
     alert.setInformativeText(ns_string!(concat!(
         "Turn on ",
         env!("APP_NAME"),
-        " in Screen & System Audio Recording. If it is already on, quit and reopen it."
+        " in Screen & System Audio Recording. If it is already on, quit and reopen ",
+        env!("APP_NAME"),
+        "."
     )));
     alert.addButtonWithTitle(ns_string!("Open System Settings"));
     alert.addButtonWithTitle(ns_string!("Cancel"));

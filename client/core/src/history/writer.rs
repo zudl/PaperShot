@@ -236,7 +236,7 @@ impl<S: Shell> Writer<S> {
         match order {
             Order::Capture(capture) => {
                 if let Err(error) = self.store(capture) {
-                    self.lost("Could not save the capture to the history.", error);
+                    self.lost("Could not save the capture to the Library.", error);
                     // Nobody answers, and an upload asked for with it is not to come.
                     changed(&self.shell);
                 }
@@ -265,8 +265,8 @@ impl<S: Shell> Writer<S> {
             Order::Recorded(recorded) => {
                 let settled = recorded.settled;
                 if let Err(error) = self.adopt(recorded) {
-                    let why = format!("{error}\n{NAME} tries again when it starts next.");
-                    self.lost("Could not add the recording to the history.", why.into());
+                    let why = format!("{error}\n{NAME} will try again next time it starts.");
+                    self.lost("Could not add the recording to the Library.", why.into());
                 }
                 self.shell.post(settled);
             }

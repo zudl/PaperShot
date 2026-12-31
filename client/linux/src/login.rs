@@ -22,14 +22,14 @@ fn text() -> io::Result<String> {
 /// Whether it is on, and a note on it.
 pub fn login() -> (bool, &'static str) {
     let Ok(text) = text() else {
-        return (false, "Could not read the path of the application.");
+        return (false, "Could not determine the application path.");
     };
     match fs::read_to_string(file()) {
         Ok(saved) if saved == text => (true, ""),
         // Changed by the tool of the desktop, or of a copy in another place.
         Ok(_) => (false, "Turn on to start this copy."),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (false, ""),
-        Err(_) => (false, "Could not read start at login."),
+        Err(_) => (false, "Could not read the Start at login setting."),
     }
 }
 
@@ -44,5 +44,5 @@ pub fn set_login(on: bool) -> Result<(), String> {
             removed => removed,
         }
     };
-    changed.map_err(|error| format!("Could not change start at login. {error}"))
+    changed.map_err(|error| format!("Could not change Start at login. {error}"))
 }

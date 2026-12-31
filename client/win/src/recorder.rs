@@ -72,10 +72,13 @@ pub(crate) fn record(
         End::Discarded => return Ok(None),
         // To start can take seconds on a busy machine, with the bar already there.
         End::Stopped if duration.is_zero() => {
-            return Err("It was stopped before the first picture. Record again.".into());
+            return Err("Stopped before the first frame was captured. Record again.".into());
         }
         End::Stopped => None,
-        End::GifLimit => Some(format!("A GIF can be {} s long.", GIF_LIMIT.as_secs())),
+        End::GifLimit => Some(format!(
+            "GIF recordings are limited to {} seconds.",
+            GIF_LIMIT.as_secs()
+        )),
         End::Interrupted(error) if duration.is_zero() => return Err(error.to_string()),
         End::Interrupted(error) => Some(error.to_string()),
     };

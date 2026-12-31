@@ -243,7 +243,7 @@ fn encoder(size: PixelSize, encoding: &Encoding) -> io::Result<String> {
         return Ok(settings.fold(name.into(), |all, one| all + &one));
     }
     Err(io::Error::other(
-        "No H.264 encoder of this system takes pictures of this size.",
+        "No H.264 encoder on this system supports this size.",
     ))
 }
 
@@ -326,7 +326,7 @@ impl Source {
                 }
             }
         }
-        let pictures = pictures.ok_or_else(|| io::Error::other("The file has no picture."))?;
+        let pictures = pictures.ok_or_else(|| io::Error::other("The file has no video frames."))?;
         Ok(Self {
             pictures,
             sound,
@@ -448,7 +448,7 @@ pub fn copy(from: &Path, to: &Path, range: Range, bit_rate: Option<u32>) -> io::
             empty => {
                 let caps = sample
                     .caps()
-                    .ok_or_else(|| io::Error::other("Unknown pictures."))?;
+                    .ok_or_else(|| io::Error::other("Unsupported video format."))?;
                 let pictures = match bit_rate {
                     None => Pictures::Encoded(caps),
                     Some(bit_rate) => {
@@ -474,7 +474,8 @@ pub fn copy(from: &Path, to: &Path, range: Range, bit_rate: Option<u32>) -> io::
             }
         }
     }
-    let writer = writer.ok_or_else(|| io::Error::other("The cut has no picture."))?;
+    let writer =
+        writer.ok_or_else(|| io::Error::other("The trimmed range has no video frames."))?;
     if let Some(track) = &source.sound {
         // Else the pictures after the cut would hold the sound up.
         source.pictures.sink.set_drop(true);

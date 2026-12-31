@@ -213,7 +213,7 @@ impl App {
                 with(|app| {
                     let opened = app.show_preferences() || {
                         let opened = app.open_preferences(microphones);
-                        app.told("Could not open the settings.", opened).is_some()
+                        app.told("Could not open Settings.", opened).is_some()
                     };
                     if opened {
                         then(app);

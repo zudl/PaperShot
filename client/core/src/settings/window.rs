@@ -466,10 +466,7 @@ impl Window {
             step: Step::default(),
             update: button(""),
             retention: NumberField::new(settings.retention_days, RETENTION_DAYS),
-            retention_note: format!(
-                "Older ones go to the {}, except those marked Keep.",
-                settings.keys.platform.bin()
-            ),
+            retention_note: "Older ones are cleaned up, except Keep Local.".into(),
             folders: [
                 FolderRow::new("Save pictures to", Media::Picture),
                 FolderRow::new("Save videos to", Media::Video),
@@ -477,7 +474,7 @@ impl Window {
             account: Account::Disconnected,
             account_note: String::new(),
             account_button: button("Connect"),
-            open_web: button("Open web"),
+            open_web: button("Open Web"),
             upload_expiry: NumberField::new(0, 1..=1),
             max_expiry_days: 0,
             server: Default::default(),
@@ -660,14 +657,14 @@ impl Window {
         let (address, about) = match &settings.server {
             _ if forced => (String::new(), "Set by PAPERSHOT_BASE_URL.".into()),
             Choice::BuiltIn if brand::SERVER.is_some() => {
-                (String::new(), format!("The server of {NAME}."))
+                (String::new(), format!("Default {NAME} server."))
             }
             Choice::BuiltIn => (
                 String::new(),
-                "Uploads need a server. Enter its address.".into(),
+                "Enter a server address to enable uploads.".into(),
             ),
             Choice::Own(server) if server.max_file_bytes == 0 => {
-                (String::new(), format!("The server of {}.", server.name))
+                (String::new(), format!("{} server.", server.name))
             }
             Choice::Own(server) => {
                 let limits = format!(
@@ -682,7 +679,7 @@ impl Window {
                 let saved = value.get("address").and_then(|saved| saved.as_str());
                 (
                     saved.unwrap_or_default().into(),
-                    "The saved address is not valid: enter it again.".into(),
+                    "The saved address is invalid. Enter it again.".into(),
                 )
             }
         };
@@ -732,29 +729,32 @@ impl Window {
         self.check.paint(canvas, &theme);
         let typed = self.address.typing || self.address.text != self.server.0;
         let (note, ink) = match &self.server_note {
-            _ if self.checking => ("Asking the server…", theme.secondary),
+            _ if self.checking => ("Checking server…", theme.secondary),
             Some(Err(why)) => (why.as_str(), theme.failure()),
             _ if self.awaited => (
-                "Enter the address of your server. The upload continues after it.",
+                "Enter your server address. Your upload will continue afterward.",
                 theme.text,
             ),
-            _ if typed => ("Not in use until it answers a check.", theme.secondary),
+            _ if typed => (
+                "Click Check to verify and use this server.",
+                theme.secondary,
+            ),
             _ if self.broken => (self.server.1.as_str(), theme.failure()),
             _ => (self.server.1.as_str(), theme.secondary),
         };
         line(canvas, note, 128.0, ink);
         if self.address.text.trim_start().starts_with("http://") {
-            let warning = "Not encrypted: others on the network can read the uploads.";
+            let warning = "Unencrypted connection: uploads can be read on the network.";
             line(canvas, warning, 148.0, theme.failure());
         }
-        let stays = "Files and links stay on the server they are on.";
+        let stays = "Existing files and links stay on their original server.";
         line(canvas, stays, 256.0, theme.secondary);
         self.paint_reserve(canvas, &theme);
         self.default_server.paint(canvas, &theme);
         line(canvas, "Reset all settings", 314.0, theme.text);
         line(
             canvas,
-            "Captures and accounts stay.",
+            "Captures and accounts are kept.",
             333.0,
             theme.secondary,
         );
@@ -765,13 +765,13 @@ impl Window {
         let line = |canvas: &mut dyn Canvas, text: &str, y, color| {
             theme.text(canvas, text, theme.px(42.0), theme.px(y), color)
         };
-        line(canvas, "Reserve addresses", 178.0, theme.text);
+        line(canvas, "Backup addresses", 178.0, theme.text);
         self.reserve.paint(canvas, theme);
         let Known { listed, own, .. } = &self.ways;
         let (note, ink) = match self.reserve_note {
             Some(why) => (why.into(), theme.failure()),
             None if listed.is_empty() => (
-                "Used when the server is blocked. Separate them with commas.".into(),
+                "Used if the main address is unreachable. Separate with commas.".into(),
                 theme.secondary,
             ),
             None => (
@@ -784,10 +784,10 @@ impl Window {
         });
         line(canvas, &note, 208.0, ink);
         if let Some(via) = &self.ways.via {
-            let now = format!("In use now: {}", server::host(via));
+            let now = format!("Currently using: {}", server::host(via));
             line(canvas, &now, 228.0, theme.text);
         } else if !own.is_empty() && self.ways.key.is_empty() {
-            let later = "Not in use until the server has answered once.";
+            let later = "Not active until the server has been verified once.";
             line(canvas, later, 228.0, theme.secondary);
         }
     }
@@ -797,7 +797,7 @@ impl Window {
         let own = typed.filter(|part| !part.is_empty()).map(|part| {
             let address = server::address(part)?;
             let is_safe = address.starts_with("https:");
-            is_safe.then_some(address).ok_or("Use https.")
+            is_safe.then_some(address).ok_or("Use https://.")
         });
         match own.collect::<Result<Vec<_>, _>>() {
             Ok(own) => {
@@ -923,7 +923,7 @@ impl Window {
             shortcut.reset.control.rect = rect(471.0, y + 4.0, 52.0, 28.0);
             let listening = listening.is_some_and(|action| action.id == shortcut.action.id);
             shortcut.chord.face = Face::Plain(if listening {
-                "Press a chord…".into()
+                "Press shortcut…".into()
             } else {
                 shortcut.label.clone()
             });
@@ -1083,7 +1083,7 @@ impl Surface for Window {
                 }
                 line(
                     canvas,
-                    "Only when you press Save. The Library has every capture. GIFs go with videos.",
+                    "Used only by Save. The Library has every capture. GIFs save with videos.",
                     42.0,
                     FOLDERS_TOP + 2.0 * FOLDER_HEIGHT + 24.0,
                     theme.secondary,
@@ -1146,13 +1146,12 @@ impl Surface for Window {
             }
         }
         if self.editing_number() {
-            line(
-                canvas,
-                "Press Return to save.",
-                24.0,
-                508.0,
-                theme.secondary,
-            );
+            let save_hint = if self.platform == Platform::Mac {
+                "Press Return to save."
+            } else {
+                "Press Enter to save."
+            };
+            line(canvas, save_hint, 24.0, 508.0, theme.secondary);
         } else if !self.error.is_empty() {
             let ink = theme.failure();
             canvas.save();
@@ -1166,7 +1165,11 @@ impl Surface for Window {
             canvas.restore();
         } else if self.tab == Tab::Hotkeys {
             let hint = if self.listening.is_some() {
-                "Esc cancels · Backspace clears"
+                if self.platform == Platform::Mac {
+                    "Esc cancels · Delete clears"
+                } else {
+                    "Esc cancels · Backspace clears"
+                }
             } else {
                 "Select a shortcut to change it."
             };
@@ -1470,9 +1473,9 @@ fn visible(rows: &mut [Shortcut], first_row: usize) -> impl Iterator<Item = &mut
 /// Measured with made-up screens of 1920 × 1080 pixels at 30 pictures a second.
 fn size_hint(quality: Quality) -> &'static str {
     match quality {
-        Quality::Low => "A minute of a 1080p area: about 4 MB, of a film about 10 MB.",
-        Quality::Medium => "A minute of a 1080p area: about 6 MB, of a film about 20 MB.",
-        Quality::High => "A minute of a 1080p area: about 8 MB, of a film about 45 MB.",
+        Quality::Low => "1080p recording: ~4 MB/min for a screen, ~10 MB/min for video.",
+        Quality::Medium => "1080p recording: ~6 MB/min for a screen, ~20 MB/min for video.",
+        Quality::High => "1080p recording: ~8 MB/min for a screen, ~45 MB/min for video.",
     }
 }
 

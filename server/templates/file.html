@@ -6,7 +6,7 @@
   {% include "tabs.html" %}
   <section>
     <h2>Find a file by its link</h2>
-    <form class="find" method="post" action="/admin/find"><input name="what" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Link" placeholder="Paste the link" required><button>Find</button></form>
+    <form class="find" method="post" action="/admin/find"><input name="what" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Link" placeholder="Paste a link" required><button>Find</button></form>
     {% match answer %}
     {% when Answer::Found with (file) %}
     <div class="found">
@@ -18,19 +18,19 @@
     </div>
     <form popover id="delete" method="post" action="/admin/files/{{ file.id }}/delete">
       <h2>Delete this file?</h2>
-      <p>A {{ KINDS[file.kind].0 }} of {{ file.owner }}, {{ self::size(file.bytes) }}. The link stops working at once. A preview that a chat has kept can stay there. This cannot be undone.</p>
+      <p>A {{ KINDS[file.kind].0 }} uploaded by {{ file.owner }} ({{ self::size(file.bytes) }}). The link stops working immediately, though cached chat previews may remain. This cannot be undone.</p>
       <div class="row">
         <button type="button" popovertarget="delete" popovertargetaction="hide" autofocus>Cancel</button>
         <button class="danger">Delete</button>
       </div>
     </form>
-    <p>The picture and its name are not shown here.</p>
+    <p>The file preview and name are not shown.</p>
     {% when Answer::Deleted with (file) %}
-    <p class="well" role="status"><b>Deleted.</b> The link opens nothing any more. The file was of <a href="/admin/people/{{ file.account }}">{{ file.owner }}</a>: tell them, the server does not.</p>
+    <p class="well" role="status"><b>Deleted.</b> The link no longer works. This file belonged to <a href="/admin/people/{{ file.account }}">{{ file.owner }}</a> — notify them if needed, as the server does not.</p>
     {% when Answer::Nothing %}
-    <p role="status">No file under this link: expired, deleted already, or never here.</p>
+    <p role="status">No file found for this link. It may have expired, been deleted, or never existed.</p>
     {% when Answer::Foreign %}
-    <p role="status">This is no whole link of a file here. The links start with {{ addresses.join(" or ") }}.</p>
+    <p role="status">Not a valid link for this server. Links start with {{ addresses.join(" or ") }}.</p>
     {% endmatch %}
   </section>
 </main>

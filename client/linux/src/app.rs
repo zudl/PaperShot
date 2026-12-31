@@ -87,7 +87,7 @@ pub fn run() -> io::Result<()> {
         return Ok(());
     }
     let Some(_lock) = instance::own(&data, QUIT_TIMEOUT)? else {
-        return Err(io::Error::other("it is already running"));
+        return Err(io::Error::other("already running"));
     };
     bus::register();
     host::start(|| with(App::monitors_changed))?;
@@ -152,7 +152,7 @@ fn handler(action: &Action) -> Option<CaptureAction> {
     })
 }
 
-const NO_SCREEN: &str = "Could not take a picture of the screen.";
+const NO_SCREEN: &str = "Could not capture the screen.";
 
 impl App {
     fn start(data: PathBuf, new: bool, ends: MainLoop) -> io::Result<Rc<Self>> {
@@ -432,7 +432,7 @@ impl App {
                     Ok(Some(Frame { image, scale, .. })) => {
                         app.keep(display, (image, scale), area, output);
                     }
-                    Ok(None) => app.fail(NO_SCREEN, "The display is not there any more."),
+                    Ok(None) => app.fail(NO_SCREEN, "The display is no longer available."),
                     Err(error) => app.fail(NO_SCREEN, &error.to_string()),
                 }
             });

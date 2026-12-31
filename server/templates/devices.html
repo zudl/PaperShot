@@ -18,7 +18,7 @@
             <span class="processor">{{ processor }}</span>
             {% if let Some(file) = file %}
             <span>{{ crate::admin::dotted(file.version) }} · {{ crate::admin::size(file.bytes) }} · {{ file.kind() }}</span>
-            <button type="button" class="quiet" data-copy="{{ link_base }}/updates/{{ file.file }}">Copy link</button>
+            <button type="button" class="quiet" data-copy="{{ link_base }}/updates/{{ file.file }}">Copy Link</button>
             <a class="button" href="/updates/{{ file.file }}" aria-label="Download for {{ system.title() }}, {{ processor }}">Download</a>
             {% else %}
             <span class="none">Not on this server</span>
@@ -29,30 +29,30 @@
         {% if self.has(system) %}
         <details{% if devices.is_empty() %} open{% endif %}>
           {% if system.name() == "macos" %}
-          <summary>First start: macOS will refuse once</summary>
+          <summary>First start: macOS will block it once</summary>
           <ol>
-            <li>Open the zip, drag the app to Applications, open it.</li>
-            <li>macOS refuses: press <b>Done</b>, not Move to Trash.</li>
-            <li>System Settings → Privacy &amp; Security → <b>Open Anyway</b>.</li>
-            <li>At the first picture allow Screen Recording, then start the app again.</li>
+            <li>Unzip the download, drag the app to Applications, and open it.</li>
+            <li>When macOS blocks it, click <b>Done</b> (not Move to Trash).</li>
+            <li>Open System Settings → Privacy &amp; Security → <b>Open Anyway</b>.</li>
+            <li>On your first screenshot, allow Screen Recording, then reopen the app.</li>
           </ol>
           {% else if system.name() == "windows" %}
-          <summary>First start: Windows may warn</summary>
+          <summary>First start: Windows may show a warning</summary>
           <ol>
-            <li>Open the zip, start Setup in it.</li>
-            <li>If SmartScreen appears: <b>More info → Run anyway</b>.</li>
-            <li>Press Install. The icon is next to the clock.</li>
+            <li>Unzip the download and run Setup.</li>
+            <li>If SmartScreen appears, click <b>More info → Run anyway</b>.</li>
+            <li>Click Install. The tray icon appears next to the clock.</li>
           </ol>
-          <p>With Smart App Control on, Windows 11 blocks the app and has no such button.</p>
+          <p>If Smart App Control is enabled, Windows 11 blocks the app without an option to allow it.</p>
           {% else %}
-          <summary>Install: one command in the terminal</summary>
-          <p>In the folder of the file:</p>
+          <summary>Install with one terminal command</summary>
+          <p>In the folder where you downloaded the file:</p>
           {% for (_, file) in self.files(system) %}
           {% if let Some(file) = file %}
           <div class="command"><code>sudo apt install ./{{ file.file }}</code><button type="button" class="quiet" data-copy="sudo apt install ./{{ file.file }}">Copy</button></div>
           {% endif %}
           {% endfor %}
-          <p>Ubuntu asks for the shortcuts at the start and for the screen at a picture: allow both.</p>
+          <p>Ubuntu asks for shortcut permission on startup and screen permission on your first capture — allow both.</p>
           {% endif %}
         </details>
         {% endif %}
@@ -65,7 +65,7 @@
     <h1>Connected computers</h1>
     {% if devices.is_empty() %}
     <div class="nobody">
-      <p><b>None yet.</b> In the app take a picture, press Upload, then Connect: the computer appears here.</p>
+      <p><b>None yet.</b> Take a screenshot in the app, click Upload, and connect — this computer will appear here.</p>
       <p class="address">If the app asks for a server: <code>{{ address }}</code> <button type="button" class="quiet" data-copy="{{ address }}">Copy</button></p>
     </div>
     {% else %}
@@ -80,7 +80,7 @@
         <button popovertarget="disconnect-{{ device.id }}">Disconnect</button>
         <form popover id="disconnect-{{ device.id }}" method="post" action="/devices/{{ device.id }}/revoke" data-live>
           <h2>Disconnect {{ device.name }}?</h2>
-          <p>{% if device.here %}This is the computer you are at. {% endif %}The app on it can no longer upload. Uploaded files and their links stay, pictures on the computer too.</p>
+          <p>{% if device.here %}This is the computer you are currently using. {% endif %}The app on it will no longer be able to upload. Uploaded files, their links, and local copies stay.</p>
           <div class="row">
             <button type="button" popovertarget="disconnect-{{ device.id }}" popovertargetaction="hide">Cancel</button>
             <button class="danger">Disconnect</button>
@@ -92,13 +92,13 @@
     {% endif %}
     <div class="lost">
       <p>Lost a computer? Its browser may still be signed in.</p>
-      <button popovertarget="sign-out">Sign out everywhere</button>
+      <button popovertarget="sign-out">Sign Out Everywhere</button>
       <form popover id="sign-out" method="post" action="/devices/sign-out">
         <h2>Sign out everywhere?</h2>
-        <p>Ends every browser and every app of yours, this one too. Files and links stay.</p>
+        <p>Signs out all your browsers and connected apps, including this one. Files and links stay.</p>
         <div class="row">
           <button type="button" popovertarget="sign-out" popovertargetaction="hide" autofocus>Cancel</button>
-          <button class="danger">Sign out</button>
+          <button class="danger">Sign Out</button>
         </div>
       </form>
     </div>

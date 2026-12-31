@@ -159,7 +159,7 @@ impl captures::Shell for System {
 
     fn show_general(&self) {
         with(|app| {
-            let open = self.told("Could not open the settings.", app.preferences());
+            let open = self.told("Could not open Settings.", app.preferences());
             if open.is_some() {
                 app.settings.shell.update(Settings::open_general);
             }
@@ -194,7 +194,7 @@ impl captures::Shell for System {
 
     fn show_account(&self) {
         with(|app| {
-            let open = self.told("Could not open the settings.", app.preferences());
+            let open = self.told("Could not open Settings.", app.preferences());
             if open.is_some() {
                 app.settings.shell.update(Settings::open_account);
             }
@@ -203,7 +203,7 @@ impl captures::Shell for System {
 
     fn show_server(&self) {
         with(|app| {
-            let open = self.told("Could not open the settings.", app.preferences());
+            let open = self.told("Could not open Settings.", app.preferences());
             if open.is_some() {
                 app.settings.shell.update(Settings::open_server);
             }
@@ -398,7 +398,7 @@ impl App {
         let what = if gone {
             "Could not show the window."
         } else {
-            "Could not draw the window. The edits are kept."
+            "Could not draw the window. Your edits are kept."
         };
         self.fail(what, why);
     }

@@ -124,9 +124,11 @@ pub(crate) const SAFE_MS: u64 = 7 * DAY_MS;
 /// Of `meta.json`.
 const FORMAT: u32 = 1;
 pub(crate) const NEWER: &str = concat!(
-    "A newer ",
+    "This capture was created by a newer version of ",
     env!("APP_NAME"),
-    " made this capture. Update this one."
+    ". Update ",
+    env!("APP_NAME"),
+    " to edit it."
 );
 const META: &str = "meta.json";
 const ORIGINAL: &str = "original.png";
@@ -608,7 +610,10 @@ impl History {
         let item = items
             .find(|item| item.meta.created_at == created_at)
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "It is no longer in the history.")
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "This capture is no longer in the Library.",
+                )
             })?;
         item.meta.may_change()?;
         let original = item.original();

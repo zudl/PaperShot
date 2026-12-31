@@ -707,7 +707,7 @@ impl Editor {
             }
             ear::Command::Released => {
                 if std::mem::take(&mut self.pulled) {
-                    self.say("Still saving: drag again", &mut out);
+                    self.say("Still saving — drag again", &mut out);
                 }
             }
             ear::Command::Ended { dropped: true } => out.extend(self.close(text)),
@@ -799,7 +799,7 @@ impl Editor {
                 Effect::Command(Command::Drag(file)),
             ]),
             Err(_) => {
-                self.say("Could not make the file: drag again", out);
+                self.say("Could not prepare file — drag again", out);
             }
         }
     }
@@ -1298,9 +1298,9 @@ impl Surface for Editor {
         if let Some(at) = self.session.annotator.pulled_to() {
             let PixelSize { width, height } = self.session.annotator.output_size();
             let [across, down] = [self.scale.0, self.scale.1].map(|scale| (scale * 100.0).round());
-            let mut said = format!("{width} × {height}   {across} %");
+            let mut said = format!("{width} × {height}   {across}%");
             if !self.session.annotator.stretch().is_none() {
-                said = format!("{width} × {height}   {across} × {down} %");
+                said = format!("{width} × {height}   {across} × {down}%");
             }
             // Above the open sizes, which would cover it.
             let bottom = self.session.toolbar.popover_top();
@@ -1314,7 +1314,7 @@ impl Surface for Editor {
             self.theme.hint(canvas, &said, pointer, pointer, room);
         }
         if self.zoom_until.is_some() && self.session.annotator.pulled_to().is_none() {
-            let said = format!("{:.0} %", self.zoom() * 100.0);
+            let said = format!("{:.0}%", self.zoom() * 100.0);
             let bottom = self.session.toolbar.popover_top();
             let bottom = bottom.unwrap_or(self.area.bottom());
             let bar = Rect {

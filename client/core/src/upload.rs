@@ -153,11 +153,11 @@ impl Failure {
             Self::SignInRequired => "Access expired or was revoked. Connect again.",
             Self::StaleOutput => flow::CHANGED,
             Self::SessionChanged | Self::OtherAccount => "Account changed",
-            Self::Full { .. } => "Not enough cloud space",
+            Self::Full { .. } => "Not enough Cloud storage",
             Self::Local(_) => "Could not read the capture",
             Self::Refused(Code::TooLarge) => "File is too large for the server",
             Self::MayBeOnline => "Old upload may still be online",
-            Self::Cancelled => "Upload cancelled",
+            Self::Cancelled => "Upload canceled",
             _ => "Upload failed",
         }
     }

@@ -12,16 +12,16 @@
       <rect class="reserve" x="{{ 1000 - disk.part(disk.reserve) }}" width="{{ disk.part(disk.reserve) }}" height="1"/>
     </svg>
     <dl class="legend">
-      <div><dt class="used">Files of the server</dt><dd>{{ self::size(disk.files) }}</dd></div>
-      <div><dt class="other">Everything else</dt><dd>{{ self::size(disk.other()) }}</dd></div>
+      <div><dt class="used">Uploaded files</dt><dd>{{ self::size(disk.files) }}</dd></div>
+      <div><dt class="other">Other data</dt><dd>{{ self::size(disk.other()) }}</dd></div>
       <div><dt>Free</dt><dd>{{ self::size(disk.free) }}</dd></div>
-      <div><dt class="reserve">Of it in reserve</dt><dd>{{ self::size(disk.reserve) }}</dd></div>
+      <div><dt class="reserve">Reserved</dt><dd>{{ self::size(disk.reserve) }}</dd></div>
     </dl>
-    <p>{% if disk.refuses() || disk.refuses_large() || disk.is_short(survey) %}What helps: a larger disk, {% if disk.files > disk.other() %}or fewer files: <a href="/admin/people#list">who has the most</a>{% else %}or space from the other things on it, the files of the server are the smaller part{% endif %}. {% endif %}{% if survey.expiring.files > 0 %}{{ self::size(survey.expiring.bytes) }} of the files go by themselves within 7 days.{% else %}None of the files expire within 7 days.{% endif %}</p>
+    <p>{% if disk.refuses() || disk.refuses_large() || disk.is_short(survey) %}To free space, expand the disk{% if disk.files > disk.other() %} or delete old uploads (<a href="/admin/people#list">see top users</a>){% else %} or remove other files on it (uploads use less than half){% endif %}. {% endif %}{% if survey.expiring.files > 0 %}{{ self::size(survey.expiring.bytes) }} of uploads will expire within 7 days.{% else %}No uploads expire within 7 days.{% endif %}</p>
   </section>
 
   <section id="app">
-    <h2>App for your colleagues</h2>
+    <h2>Client downloads &amp; updates</h2>
     <table>
       <thead><tr><th>System</th><th class="number">Download</th><th class="number">Update</th><th></th></tr></thead>
       <tbody>
@@ -30,22 +30,22 @@
           <td>{{ offer.title }}</td>
           <td class="number">{% if let Some((version, _)) = offer.download %}{{ version }}{% else %}None{% endif %}</td>
           <td class="number">{% if let Some(version) = offer.update %}{% if offer.fault.is_some() %}<b>{{ version }}</b>{% else %}{{ version }}{% endif %}{% else %}None{% endif %}</td>
-          <td class="number">{% if let Some((_, address)) = offer.download %}<button type="button" data-copy="{{ address }}">Copy link</button>{% endif %}</td>
+          <td class="number">{% if let Some((_, address)) = offer.download %}<button type="button" data-copy="{{ address }}">Copy Link</button>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
     {% for offer in offers %}
     {% if let Some(fault) = offer.fault %}
-    <p><b>{{ offer.title }} gets no update.</b> {{ fault }} Copy <code>update-{{ offer.name }}.json</code>, <code>update-{{ offer.name }}.json.minisig</code> and the file the first one names into <code>Client</code>, all of one version.</p>
+    <p><b>{{ offer.title }} backup update feed unavailable.</b> {{ fault }} Place <code>update-{{ offer.name }}.json</code>, <code>update-{{ offer.name }}.json.minisig</code>, and the matching package from the same version in <code>Client</code>.</p>
     {% endif %}
     {% endfor %}
-    <p>From the folder <code>Client</code> beside <code>compose.yml</code>. Without an update file people replace the app by hand.</p>
+    <p>Served from <code>Client</code> next to <code>compose.yml</code>.</p>
   </section>
 
   <section id="process">
     <h2>Server {{ env!("CARGO_PKG_VERSION") }}</h2>
-    <p>Running since {{ self::moment(process.started_at, "minute")|safe }}{% if let Some(memory) = process.memory %} · {{ self::size(*memory) }} of memory{% endif %} · Uploads right now: {{ process.uploads }}</p>
+    <p>Running since {{ self::moment(process.started_at, "minute")|safe }}{% if let Some(memory) = process.memory %} · {{ self::size(*memory) }} memory{% endif %} · Active uploads: {{ process.uploads }}</p>
     <table>
       <thead><tr><th>Last</th><th class="number">1 hour</th><th class="number">24 hours</th></tr></thead>
       <tbody>
@@ -56,7 +56,7 @@
     </table>
     {% if !process.failures.is_empty() %}
     <table id="errors">
-      <thead><tr><th>Errors since the start, details in <code>docker compose logs</code></th><th class="number">Times</th><th class="number">Last</th></tr></thead>
+      <thead><tr><th>Errors since startup (see <code>docker compose logs</code> for details)</th><th class="number">Times</th><th class="number">Last</th></tr></thead>
       <tbody>
         {% for failure in process.failures %}
         <tr><td class="text">{{ failure.reason }}</td><td class="number">{{ failure.times }}</td><td class="number">{{ self::moment(failure.last_at, "minute")|safe }}</td></tr>
@@ -68,7 +68,7 @@
 
   <section>
     <h2>Settings</h2>
-    <p>To change one: <code>.env</code>, then <code>docker compose up -d</code></p>
+    <p>To change settings, edit <code>.env</code> and run <code>docker compose up -d</code>.</p>
     <table class="settings">
       <tbody>
         {% for (title, name, value) in settings %}

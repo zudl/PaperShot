@@ -570,7 +570,7 @@ const LABELS: [&str; 6] = [
     "System sound",
     "Microphone",
     "Highlight clicks",
-    "More settings…",
+    "More Settings…",
 ];
 
 /// Nothing shows clicks on Linux.

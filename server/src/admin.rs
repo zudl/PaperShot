@@ -39,7 +39,6 @@ pub fn router(app: &App) -> Router<App> {
         .route("/admin/files/{id}/delete", other.clone().post(delete_file))
         .route("/admin/system", other.clone().get(system))
         .route("/admin/people", other.clone().get(directory))
-        .route("/admin/space", other.clone().post(set_common_limit))
         .route("/admin/people/{id}", other.clone().get(person))
         .route("/admin/people/{id}/space", other.clone().post(set_limit))
         .route("/admin/people/{id}/sign-out", other.clone().post(sign_out))
@@ -87,7 +86,7 @@ impl Sum {
 }
 
 const KINDS: [(&str, &str); 3] = [
-    ("picture", "pictures"),
+    ("screenshot", "screenshots"),
     ("GIF", "GIFs"),
     ("video", "videos"),
 ];
@@ -208,7 +207,7 @@ impl Person {
 /// Sorted by the space they use.
 fn people(app: &App, survey: &Survey, only: Option<i64>) -> Result<Vec<Person>> {
     let db = app.conn();
-    let common = space::common(&db)?;
+    let common = app.config.space_limit;
     let mut apps: HashMap<i64, (Vec<Option<Build>>, i64)> = HashMap::new();
     let mut statement = db.prepare(
         "SELECT w.account_id, d.last_used_at, d.app_system, d.app_version
@@ -295,9 +294,9 @@ fn offers(app: &App, offered: &[Download]) -> Vec<Offer> {
         let update = folder.and_then(|folder| client::update(folder, system));
         let version = update.as_ref().and_then(|update| update.version);
         let fault = match (&update, version, download) {
-            (Some(update), ..) if !update.whole => Some("The update is not complete.".into()),
+            (Some(update), ..) if !update.whole => Some("The update files are incomplete.".into()),
             (_, Some(version), Some(download)) if version < download.version => Some(format!(
-                "The download is {}, the update file still says {}.",
+                "Download is {}, but the update manifest is {}.",
                 dotted(&download.version),
                 dotted(&version)
             )),
@@ -401,31 +400,31 @@ fn notices(
     let space = "/admin/system#disk";
     if disk.refuses() {
         let text = format!(
-            "{} are free, {} stay in reserve. Files of the server take {}, everything else {}.",
+            "{} free ({} reserved). Uploads use {}, other data uses {}.",
             size(disk.free),
             size(disk.reserve),
             size(disk.files),
             size(disk.other())
         );
-        let title = "Uploads are refused: the disk is full.".into();
-        notices.push(fault(title, text, space, "What helps"));
+        let title = "Uploads blocked: disk is full.".into();
+        notices.push(fault(title, text, space, "Details"));
     } else if disk.refuses_large() {
         let text = format!(
-            "Only files up to {} fit above the reserve, {} are allowed.",
+            "Only files up to {} fit above the reserve (limit is {}).",
             size(disk.room()),
             size(disk.largest_allowed)
         );
-        let title = "Large uploads are refused: the disk is almost full.".into();
-        notices.push(fault(title, text, space, "What helps"));
+        let title = "Large uploads blocked: disk is almost full.".into();
+        notices.push(fault(title, text, space, "Details"));
     } else if disk.is_short(survey) {
         let text = format!(
-            "{} are free above the reserve. {} came in within 7 days, {} expire in the next 7.",
+            "{} free above the reserve. {} uploaded in the last 7 days; {} expires in the next 7.",
             size(disk.room()),
             size(survey.week.bytes),
             size(survey.expiring.bytes)
         );
-        let title = "The disk is getting full.".into();
-        notices.push(fault(title, text, space, "What helps"));
+        let title = "Disk space is running low.".into();
+        notices.push(fault(title, text, space, "Details"));
     }
     let errors = process.day.count(Event::Error);
     if errors > 0 {
@@ -440,29 +439,30 @@ fn notices(
                 title,
                 last.map_or(String::new(), |last| {
                     let (first, rest) = last.reason.split_at(1);
-                    format!("The last: {}{rest}", first.to_lowercase())
+                    format!("Latest: {}{rest}", first.to_lowercase())
                 }),
                 "/admin/system#errors",
-                "All errors",
+                "View Errors",
             )
         });
     }
     let failed = process.day.count(Event::SignInFailed);
     if failed > 0 {
         notices.push(fault(
-            format!("Sign-ins failed in the last 24 hours: {}.", count(failed)),
-            "The sign-in service did not confirm who it was. The log says why.".into(),
+            format!("Failed sign-ins in the last 24 hours: {}.", count(failed)),
+            "The identity provider could not verify the user. Check the server logs for details."
+                .into(),
             "/admin/system#process",
-            "Numbers",
+            "Details",
         ));
     }
     for offer in offers {
         if let Some(why) = &offer.fault {
             notices.push(fault(
-                format!("{} gets no update.", offer.title),
+                format!("{} backup update feed unavailable.", offer.title),
                 why.clone(),
                 "/admin/system#app",
-                "What helps",
+                "Details",
             ));
         }
     }
@@ -473,7 +473,7 @@ fn notices(
             at: Some(refusal.at),
             text: reason(refusal).into(),
             link: "/admin/people#refused",
-            action: "What to do",
+            action: "View",
         });
     }
     if let Some(more @ 1..) = refusals.len().checked_sub(REFUSED_ON_OVERVIEW) {
@@ -483,7 +483,7 @@ fn notices(
             at: None,
             text: String::new(),
             link: "/admin/people#refused",
-            action: "All of them",
+            action: "View All",
         });
     }
     notices
@@ -491,9 +491,9 @@ fn notices(
 
 fn reason(refusal: &Refusal) -> &'static str {
     match refusal.reason {
-        Reason::Unconfirmed => "The sign-in service has not confirmed the address",
-        Reason::Unlisted => "The address is on no list",
-        Reason::Unmanaged => "A private Google account under a company address",
+        Reason::Unconfirmed => "Email address not verified by the sign-in provider",
+        Reason::Unlisted => "Email address is not on the allowlist",
+        Reason::Unmanaged => "Personal Google account using a company domain",
     }
 }
 
@@ -530,10 +530,10 @@ impl OverviewPage<'_> {
         let apps: Vec<_> = who.flat_map(|person| &person.apps).collect();
         let all = apps.len();
         if self.offered.is_empty() {
-            return (all.to_string(), "Nothing in Client".into());
+            return (all.to_string(), "No builds in Client".into());
         }
         if all == 0 {
-            return ("0".into(), "Nobody has connected one".into());
+            return ("0".into(), "No apps connected yet".into());
         }
         let old = |build: &&Option<Build>| build.as_ref()?.is_old(&self.offered);
         let new = apps.iter().filter(|build| old(build) == Some(false));
@@ -544,7 +544,7 @@ impl OverviewPage<'_> {
         let mut text = if same {
             format!("on {} or newer", dotted(first))
         } else {
-            "as new as the download".into()
+            "up to date".into()
         };
         if unknown > 0 {
             text += &format!(", {unknown} unknown");
@@ -575,9 +575,9 @@ impl OverviewPage<'_> {
 /// The numbers of the process go back to its start only.
 fn since(process: &Snapshot, now: i64) -> &'static str {
     if process.started_at > now - DAY {
-        "since the start of the server"
+        "since server startup"
     } else {
-        "in 24 hours"
+        "in the last 24 hours"
     }
 }
 
@@ -819,11 +819,10 @@ async fn list(app: &App, account: Account, show: Show, what: String) -> Result<R
                 "Seen in 30 days",
                 "/admin/people?show=recent#list",
             ),
-            filter(Show::Near, "Near the limit", "/admin/people?show=near#list"),
+            filter(Show::Near, "Near limit", "/admin/people?show=near#list"),
             filter(Show::Left, "No access", "/admin/people?show=left#list"),
         ];
         let everybody = people.len();
-        let limit = space::common(&app.conn())?;
         let own = people.iter().filter(|person| person.own_limit).count() as u64;
         let over = people.iter().filter(|person| person.space.is_over());
         let over = over.count() as u64;
@@ -847,7 +846,7 @@ async fn list(app: &App, account: Account, show: Show, what: String) -> Result<R
                 show,
                 what,
                 everybody,
-                limit,
+                limit: app.config.space_limit,
                 own,
                 over,
                 people,
@@ -881,8 +880,8 @@ impl SystemPage<'_> {
         vec![
             events("Requests", Event::Request),
             events("Errors", Event::Error),
-            events("Sign-ins failed", Event::SignInFailed),
-            row("Processor, of one core", &|period| {
+            events("Failed sign-ins", Event::SignInFailed),
+            row("CPU (of one core)", &|period| {
                 format!("{:.2}%", period.cpu_percent)
             }),
         ]
@@ -956,17 +955,10 @@ async fn person(
             let browsers: i64 = app
                 .conn()
                 .query_row(browsers, [id, app.now()], |row| row.get(0))?;
-            let common = space::common(&app.conn())?;
-            Ok(Some((
-                person,
-                common,
-                survey,
-                browsers as u64,
-                offered(app),
-            )))
+            Ok(Some((person, survey, browsers as u64, offered(app))))
         })
         .await?;
-    let Some((person, common, survey, browsers, offered)) = found else {
+    let Some((person, survey, browsers, offered)) = found else {
         return Ok(missing(State(app)).await);
     };
     Ok(html(
@@ -979,7 +971,7 @@ async fn person(
             admin: true,
             devices: devices::list(&app, id, None).await?,
             person,
-            common,
+            common: app.config.space_limit,
             survey,
             browsers,
             offered,
@@ -1020,28 +1012,10 @@ fn bad_limit(app: &App, back: &str) -> Response {
     message(
         app,
         StatusCode::BAD_REQUEST,
-        "Limit not accepted",
-        "Give a number of GB, 0.01 at least.",
+        "Invalid limit",
+        "Enter a number in GB from 0.01 to 1,000,000.",
         ("Back", back),
     )
-}
-
-async fn set_common_limit(
-    State(app): State<App>,
-    Extension(admin): Extension<Account>,
-    Form(form): Form<LimitForm>,
-) -> Result<Response> {
-    let back = "/admin/people#space";
-    let Some(Some(limit)) = form.read() else {
-        return Ok(bad_limit(&app, back));
-    };
-    app.db(move |db| space::set_common(db, limit)).await?;
-    println!(
-        "INFO administrator {} set the common space limit: {}",
-        admin.id,
-        limit_words(Some(limit))
-    );
-    Ok(Redirect::to(back).into_response())
 }
 
 async fn set_limit(
@@ -1128,14 +1102,15 @@ async fn delete_files(
         return Ok(back(person));
     }
     let text = format!(
-        "{} could not be deleted, the log of the server says why. Their links have ended, and the server tries again every minute.",
+        "{} could not be deleted (see server logs for details). Their links have stopped working, \
+         and the server will retry every minute.",
         count(left)
     );
     let page = format!("/admin/people/{person}");
     Ok(message(
         &app,
         StatusCode::INTERNAL_SERVER_ERROR,
-        "Not all files are deleted",
+        "Some files could not be deleted",
         &text,
         ("Back", &page),
     ))
@@ -1198,7 +1173,7 @@ mod tests {
                 .find(|notice| notice.link.ends_with("#disk"));
             disk.map(|notice| notice.title + &notice.text)
         };
-        assert!(said(1_000).unwrap().starts_with("Uploads are refused"));
+        assert!(said(1_000).unwrap().starts_with("Uploads blocked"));
         assert!(said(1_499).unwrap().contains("up to 499 B"));
         assert_eq!(said(1_500), None);
     }

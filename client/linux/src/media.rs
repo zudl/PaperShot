@@ -57,7 +57,7 @@ impl Helper {
     fn answer(&mut self) -> io::Result<Answer> {
         let mut line = String::new();
         if self.answers.read_line(&mut line)? == 0 {
-            return Err(io::Error::other("papershot-media ended by itself."));
+            return Err(io::Error::other("papershot-media exited unexpectedly."));
         }
         match serde_json::from_str(&line)? {
             Answer::Failed { nothing: true, why } => {
@@ -88,7 +88,7 @@ fn ask(request: &Request) -> io::Result<Answer> {
 }
 
 fn unexpected() -> io::Error {
-    io::Error::other("papershot-media is of another version.")
+    io::Error::other("papershot-media version does not match.")
 }
 
 /// Fails only when the helper has ended.

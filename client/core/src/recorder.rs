@@ -267,7 +267,7 @@ impl<S: Shell> Flow<S> {
     fn ended(&mut self, kept: bool) {
         self.retire(kept);
         if kept {
-            self.shell.status("saving…");
+            self.shell.status("Saving…");
         }
     }
 
@@ -353,11 +353,11 @@ pub struct Job<S: Shell> {
     _done: Sender<()>,
 }
 
-const KEPT: &str = "What was recorded is kept.";
+const KEPT: &str = "What was recorded has been saved.";
 const LATER: &str = concat!(
-    "The unfinished file is kept, and ",
+    "The unfinished file was kept, and ",
     env!("APP_NAME"),
-    " tries again when it starts next."
+    " will try again next time it starts."
 );
 
 impl<S: Shell> Job<S> {
@@ -438,7 +438,7 @@ impl<S: Shell> Job<S> {
                 settled,
             };
             let sent = self.orders.send(Order::Recorded(recorded));
-            sent.map_err(|_| "The history is closed.".into())
+            sent.map_err(|_| "The Library is unavailable.".into())
         });
         let (what, note) = match finished {
             Ok(()) => ("The recording stopped.", taken.why.map(|why| (why, KEPT))),
@@ -803,7 +803,7 @@ mod tests {
             "claim",
             "end true",
             "file",
-            "status saving…",
+            "status Saving…",
             "status ",
         ];
         assert_eq!(seen, expected);

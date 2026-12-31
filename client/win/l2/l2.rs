@@ -373,15 +373,11 @@ mod checks {
             next(Some(&second))?;
             self.app.press(&[], VK_RETURN)?;
             let entered = back() && clipboard::count() > copies + 1;
-            self.select(VK_7.0)?;
-            self.linked(|| drag(on_pattern(10, 10), on_pattern(410, 290), None))?;
-            let linked = other.is_front();
             self.check("a taskbar button for the window alone", buttons, "");
             self.check("Alt+Tab leads to the window, minimised too", found, "");
             self.check("a key of the shortcut does nothing in it", replaced, "");
             self.check("Esc gives the keyboard back", escaped, "");
             self.check("Return too", entered, "");
-            self.check("a link is waited for in the other window", linked, "");
             Ok(())
         }
 

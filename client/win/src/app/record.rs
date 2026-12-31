@@ -448,7 +448,7 @@ impl App {
             }
             Command::OpenSettings => {
                 if let Err(error) = self.preferences() {
-                    self.fail("Could not open the settings.", &error.message());
+                    self.fail("Could not open Settings.", &error.message());
                 }
             }
             Command::Record => {

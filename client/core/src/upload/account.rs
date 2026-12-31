@@ -109,7 +109,7 @@ impl Connect {
         } = self;
         let code = loop {
             if !matches!(cancel.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
-                return Err("Connection cancelled.");
+                return Err("Connection canceled.");
             }
             if Instant::now() >= deadline {
                 return Err("Connection timed out. Try again.");
@@ -122,7 +122,7 @@ impl Connect {
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if cancel.recv_timeout(WAIT) != Err(RecvTimeoutError::Timeout) {
-                        return Err("Connection cancelled.");
+                        return Err("Connection canceled.");
                     }
                 }
                 Err(_) => return Err("Could not receive the browser connection."),
@@ -134,7 +134,7 @@ impl Connect {
             return Err("Connection timed out. Try again.");
         }
         if !matches!(cancel.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
-            return Err("Connection cancelled.");
+            return Err("Connection canceled.");
         }
         let result = exchange(
             &base,
@@ -179,7 +179,7 @@ fn callback(stream: &mut TcpStream, state: &str, deadline: Instant) -> Option<St
             concat!("Return to ", env!("APP_NAME"), " to finish connecting."),
         )
     } else {
-        ("400 Bad Request", "This is not a valid connection request.")
+        ("400 Bad Request", "Invalid connection request.")
     };
     let _ = stream.set_write_timeout(Some(WAIT));
     let _ = write!(

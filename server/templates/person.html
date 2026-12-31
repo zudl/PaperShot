@@ -7,14 +7,14 @@
   {% include "tabs.html" %}
   <div>
     <h1>{{ person.email }}</h1>
-    <p>{% if let Some(why) = person.access %}{% if person.admin %}Administrator. {% endif %}Can sign in: {{ why }}.{% else %}<span class="badge">No access</span> The address is on no list any more.{% endif %}</p>
+    <p>{% if let Some(why) = person.access %}{% if person.admin %}Administrator. {% endif %}Can sign in: {{ why }}.{% else %}<span class="badge">No access</span> This email is no longer on any allowlist.{% endif %}</p>
     <p>First sign-in {{ self::moment(person.created_at, "day")|safe }} · Last seen {{ self::moment(person.seen_at, "day")|safe }}</p>
   </div>
 
   <section>
     <h2>Signed in</h2>
     {% if browsers == 0 && devices.is_empty() %}
-    <p>Nowhere: no browser, no app.</p>
+    <p>Not signed in on any browser or app.</p>
     {% else %}
     <p>{{ self::several(browsers, ("browser", "browsers")) }}, {{ self::several(devices.len() as u64, ("app", "apps")) }}</p>
     {% if !devices.is_empty() %}
@@ -23,12 +23,12 @@
       <li>
         <div>
           <b>{{ device.name }}</b>
-          <small>{% if let Some(system) = device.system() %}{{ system }} · {% endif %}{% if let Some(build) = device.build %}{{ build.version }}{% if build.is_old(offered) == Some(true) %}, there is a newer one{% endif %}{% else %}Version unknown{% endif %} · Connected {{ self::moment(device.created_at, "day")|safe }} · Last used {{ self::moment(device.last_used_at, "day")|safe }}</small>
+          <small>{% if let Some(system) = device.system() %}{{ system }} · {% endif %}{% if let Some(build) = device.build %}{{ build.version }}{% if build.is_old(offered) == Some(true) %}, newer download available{% endif %}{% else %}Version unknown{% endif %} · Connected {{ self::moment(device.created_at, "day")|safe }} · Last used {{ self::moment(device.last_used_at, "day")|safe }}</small>
         </div>
         <button popovertarget="revoke-{{ device.id }}">Disconnect…</button>
         <form popover id="revoke-{{ device.id }}" method="post" action="/admin/people/{{ person.id }}/devices/{{ device.id }}/revoke">
           <h2>Disconnect {{ device.name }}?</h2>
-          <p>It can no longer upload. Files already uploaded stay. The person can connect it again.</p>
+          <p>It will no longer be able to upload. Already uploaded files stay, and the person can reconnect later.</p>
           <div class="row">
             <button type="button" popovertarget="revoke-{{ device.id }}" popovertargetaction="hide" autofocus>Cancel</button>
             <button class="danger">Disconnect</button>
@@ -38,27 +38,30 @@
       {% endfor %}
     </ul>
     {% endif %}
-    <button popovertarget="sign-out">Sign out everywhere…</button>
+    <button popovertarget="sign-out">Sign Out Everywhere…</button>
     <form popover id="sign-out" method="post" action="/admin/people/{{ person.id }}/sign-out">
       <h2>Sign out {{ person.email }} everywhere?</h2>
-      <p>Ends {{ self::several(browsers, ("browser", "browsers")) }} and {{ self::several(devices.len() as u64, ("app", "apps")) }} at once. Files and their links stay.</p>
-      {% if let Some(why) = person.access %}<p>They can sign in again: {{ why }}. If the person left, first close their account at the sign-in service or change the lists in <code>.env</code>.</p>{% endif %}
+      <p>Signs out {{ self::several(browsers, ("browser", "browsers")) }} and {{ self::several(devices.len() as u64, ("app", "apps")) }} immediately. Files and links stay.</p>
+      {% if let Some(why) = person.access %}<p>They can still sign in again ({{ why }}). If they left, disable their account in your identity provider or update <code>.env</code> first.</p>{% endif %}
       <div class="row">
         <button type="button" popovertarget="sign-out" popovertargetaction="hide" autofocus>Cancel</button>
-        <button class="danger">Sign out</button>
+        <button class="danger">Sign Out</button>
       </div>
     </form>
     {% endif %}
   </section>
 
   <section id="space">
-    <h2>Space</h2>
-    <p>{% call space_bar::bar(person.space) %}{% endcall %}{{ person.space.text() }}{% if person.space.limit.is_none() %} used, no limit{% else if person.own_limit %}, their own limit{% else %}, the common limit{% endif %}.{% if person.space.is_over() %} <b>More than the limit:</b> nothing is deleted, only new uploads are refused.{% endif %}</p>
-    <form class="limit" method="post" action="/admin/people/{{ person.id }}/space">
-      <label><input type="number" name="gb" value="{{ crate::space::gigabytes(person.space.limit) }}" min="0.01" max="1000000" step="any" required aria-label="Limit in GB"> GB</label>
-      <button name="limit" value="own">Set</button>
-      <button name="limit" value="common" formnovalidate{% if !person.own_limit %} aria-current="true"{% endif %}>Common, {% if let Some(bytes) = common %}{{ crate::space::short(**bytes) }}{% else %}no limit{% endif %}</button>
-      <button name="limit" value="none" formnovalidate{% if person.own_limit && person.space.limit.is_none() %} aria-current="true"{% endif %}>No limit</button>
+    <h2>Storage</h2>
+    <p>{% call space_bar::bar(person.space) %}{% endcall %}{{ person.space.text() }}{% if person.space.limit.is_none() %} used, no limit{% else if person.own_limit %}, custom limit{% else %}, default limit{% endif %}.{% if person.space.is_over() %} <b>Over limit:</b> existing files are kept, but new uploads are blocked.{% endif %}</p>
+    <form class="limit" novalidate method="post" action="/admin/people/{{ person.id }}/space">
+      <label><input type="radio" name="limit" value="common"{% if !person.own_limit %} checked{% endif %}> Default limit ({% if let Some(bytes) = common %}{{ crate::space::short(**bytes) }}{% else %}no limit{% endif %})</label>
+      <div>
+        <label><input type="radio" name="limit" value="own"{% if person.own_limit && person.space.limit.is_some() %} checked{% endif %}> Custom limit</label>
+        <label><input type="number" name="gb" value="{% if person.own_limit %}{{ crate::space::gigabytes(person.space.limit) }}{% endif %}" min="0.01" max="1000000" step="any" aria-label="Custom limit in GB"> GB</label>
+      </div>
+      <label><input type="radio" name="limit" value="none"{% if person.own_limit && person.space.limit.is_none() %} checked{% endif %}> No limit</label>
+      <button>Save</button>
     </form>
   </section>
 
@@ -67,14 +70,14 @@
     {% if person.files.files + survey.unfinished == 0 %}
     <p>None</p>
     {% else %}
-    <p>{{ self::several(person.files.files, ("file", "files")) }}, {{ self::size(person.files.bytes) }}{% if person.files.files > 0 %}: {{ self.kinds() }}. Without a change the last link stops on {{ self::moment(survey.last_expiry, "day")|safe }}{% endif %}.{% if survey.unfinished > 0 %} Unfinished uploads: {{ survey.unfinished }}.{% endif %}</p>
-    <button class="danger" popovertarget="delete-files">Delete all files…</button>
+    <p>{{ self::several(person.files.files, ("file", "files")) }}, {{ self::size(person.files.bytes) }}{% if person.files.files > 0 %}: {{ self.kinds() }}. The last link expires on {{ self::moment(survey.last_expiry, "day")|safe }}{% endif %}.{% if survey.unfinished > 0 %} Unfinished uploads: {{ survey.unfinished }}.{% endif %}</p>
+    <button class="danger" popovertarget="delete-files">Delete All Files…</button>
     <form popover id="delete-files" method="post" action="/admin/people/{{ person.id }}/delete-files">
-      <h2>Delete all files of {{ person.email }}?</h2>
-      <p>{{ self::several(person.files.files, ("file", "files")) }}, {{ self::size(person.files.bytes) }}{% if survey.unfinished > 0 %}, and {{ survey.unfinished }} unfinished{% endif %}. Their links stop working at once. This cannot be undone.</p>
+      <h2>Delete all files for {{ person.email }}?</h2>
+      <p>{{ self::several(person.files.files, ("file", "files")) }}, {{ self::size(person.files.bytes) }}{% if survey.unfinished > 0 %}, and {{ survey.unfinished }} unfinished{% endif %}. Their links will stop working immediately. This cannot be undone.</p>
       <div class="row">
         <button type="button" popovertarget="delete-files" popovertargetaction="hide" autofocus>Cancel</button>
-        <button class="danger">Delete all</button>
+        <button class="danger">Delete All</button>
       </div>
     </form>
     {% endif %}

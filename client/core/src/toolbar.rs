@@ -247,8 +247,8 @@ impl State {
         match part {
             Part::Action("edit.copy") => Face::Primary("Copy".to_owned()),
             Part::ApplyCrop => Face::Primary("Crop".to_owned()),
-            Part::Percentage => Face::Quiet(format!("{} %", self.style.opacity)),
-            Part::Percent(percent) => Face::Quiet(format!("{percent} %")),
+            Part::Percentage => Face::Quiet(format!("{}%", self.style.opacity)),
+            Part::Percent(percent) => Face::Quiet(format!("{percent}%")),
             Part::Size => {
                 let text = format!("{} × {}", self.output.width, self.output.height);
                 if self.resized() {
@@ -1107,22 +1107,22 @@ impl Toolbar {
     fn hint(&self, part: Part) -> Option<String> {
         let title = match part {
             Part::Action(id) => return Some(self.keymap.hint(id, self.platform)),
-            Part::Palette => "Colour",
+            Part::Palette => "Color",
             Part::Width => "Width",
             Part::Dashed => "Dashed",
             Part::Fill => "Fill",
-            Part::Look => "How to Redact",
+            Part::Look => "Redaction Style",
             Part::WholeCapture => "Remove Crop",
             Part::Size
                 if self
                     .shown
                     .is_some_and(|(state, _)| state.tool == Tool::Crop) =>
             {
-                "Size of the Crop"
+                "Crop Size"
             }
-            Part::Size => "Resize Picture",
+            Part::Size => "Resize Image",
             Part::Lock if self.shown.is_some_and(|(state, _)| state.free) => "Keep Proportions",
-            Part::Lock => "Change Width and Height Separately",
+            Part::Lock => "Unlock Proportions",
             Part::Percent(_) if self.shown.is_some_and(|(state, _)| !state.enabled(part)) => {
                 LARGEST
             }
@@ -1139,7 +1139,7 @@ impl Toolbar {
 }
 
 /// Of `document::allowed`.
-const LARGEST: &str = "Largest Size: 60 Megapixels, 16384 per Side";
+const LARGEST: &str = "Maximum size: 60 megapixels, 16,384 px per side";
 
 fn faded(color: Color, opacity: u8) -> Color {
     color.with_alpha((u32::from(opacity) * 255 / u32::from(OPAQUE)) as u8)

@@ -450,7 +450,7 @@ impl App {
         self.cancel();
         let mut monitors = host::monitors()?.into_iter();
         let monitor = monitors.find(|monitor| monitor.display == display);
-        let gone = || io::Error::other("The display is not there any more.");
+        let gone = || io::Error::other("The display is no longer available.");
         let (size, monitor) = size.zip(monitor).ok_or_else(gone)?;
         let area = self.captures.recording.borrow().area(area, size);
         if let Some(area) = area {

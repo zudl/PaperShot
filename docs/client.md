@@ -51,7 +51,7 @@
 - `Encoding`, on every system: the rate is only a ceiling, a quantizer floor ends refinement, whole pictures after 10 s.
 - `meta.json` last. On stop, or at the start after a kill, `file::whole`: both sounds mixed into one track (players take only the first), index first. Failed: kept for the next start. Nothing to play: deleted.
 - macOS: source timeline, else the clock; last frame repeated, missing sound silent up to 1 s behind (the encoder ignores gaps). A microphone without samples for 3 s ends recording.
-- `file::Feed` never blocks; full → ends with a message. After the end nothing is admitted, later queued samples dropped (privacy). System sound is converted to one layout: `AVAssetWriter` fails when it changes. One recording until its file is in history; clipboard claimed at Stop, not emptied (`Claim::later`); tray «saving…».
+- `file::Feed` never blocks; full → ends with a message. After the end nothing is admitted, later queued samples dropped (privacy). System sound is converted to one layout: `AVAssetWriter` fails when it changes. One recording until its file is in history; clipboard claimed at Stop, not emptied (`Claim::later`); tray «Saving…».
 - Stream error, full disk, display gone, sleep: file kept, reason shown. Quit finishes first, exports too; the folder within 5 s.
 - No capture before Record. Windows: one opaque window per control (swap chains lack transparency), layered ones for shade and border.
 - Starts once setup windows and menus are gone. Frames are held under a pressed Stop, tray menu, confirmation; Stop counts from there.
@@ -78,8 +78,8 @@
 - `History::sync`: the server decides over links known before the reading: dates changed, missing ones forgotten. A card = item, or row without one.
 - Uploads only by Upload. One press = one batch: links copied at its end, unless the clipboard changed. `current_links`: only of a revision still shown. Links end by the server's clock (`List::time`).
 - Download: `cloud/<id>-new.*`, size and SHA-256 checked, then `History::bring`, with the link if the latest list has it: new id, so retention begins; `uploadedAt` is shown.
-- Erased for good only here (`history::remove`): a list read for this act, of the link's account, has the file's SHA-256 for > 7 more days; chosen revision; no original or cut. Else Trash. Clean-up reads for itself; retention erases only with a reading. Kept, in use: stays.
-- Links go only by Delete Here and in Cloud, Delete Link(s), on their own thread; 404 = deleted. Failure: Try Again. Of another account: stay.
+- Local copy erased permanently (`history::remove`): a list read for this act, of the link's account, has the file's SHA-256 for > 7 more days; chosen revision; no original or cut. Else Trash. Cleanup reads for itself; retention erases only with a reading. Kept local, in use: stays.
+- Links go only by Delete Local and Cloud, Delete Link(s), on their own thread; 404 = deleted. Failure: Try Again. Of another account: stay.
 
 ## Local data
 

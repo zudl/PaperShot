@@ -11,22 +11,22 @@
     {% endfor %}
   </div>
   {% else if !first %}
-  <p class="well"><b>All well.</b> There is space for uploads, no errors {{ self::since(process, *now) }}, no recent refusals on record.</p>
+  <p class="well"><b>All good.</b> Disk space is healthy, no errors {{ self::since(process, *now) }}, and no recent sign-in refusals.</p>
   {% endif %}
 
   {% if first %}
   <section>
-    <h2>To start</h2>
+    <h2>Getting started</h2>
     <ol class="steps">
-      {% if offered.is_empty() %}<li><b>Put the app into <code>Client</code>, beside <code>compose.yml</code></b><p>Nobody is offered a download yet, and no app gets an update.</p></li>{% endif %}
-      <li><b>Send this address to your colleagues</b><p>It lets in: {{ who }}.</p><div class="line"><code>{{ address }}</code><button type="button" data-copy="{{ address }}">Copy</button></div></li>
-      <li><b>Take a picture in the app and press Upload</b><p>With the first file this page changes to the overview.</p></li>
+      {% if offered.is_empty() %}<li><b>Place the app builds in <code>Client</code> next to <code>compose.yml</code></b><p>No downloads or backup update feed yet.</p></li>{% endif %}
+      <li><b>Share this address with your team</b><p>Allowed: {{ who }}.</p><div class="line"><code>{{ address }}</code><button type="button" data-copy="{{ address }}">Copy</button></div></li>
+      <li><b>Take a screenshot in the app and click Upload</b><p>This page switches to the overview after the first upload.</p></li>
     </ol>
   </section>
   {% endif %}
 
   <ul class="figures">
-    <li><a href="/admin/system#disk"><b>{{ self::size(disk.free) }}</b> free<small>of {{ self::size(disk.total()) }}{% if !first %}, files take {{ self::size(disk.files) }}{% endif %}</small></a></li>
+    <li><a href="/admin/system#disk"><b>{{ self::size(disk.free) }}</b> free<small>of {{ self::size(disk.total()) }}{% if !first %}, uploads use {{ self::size(disk.files) }}{% endif %}</small></a></li>
     <li><a href="/admin/people?show=recent#list">{% if people.len() == 1 %}<b>1</b> person<small>Only you so far</small>{% else %}<b>{{ self.seen() }} of {{ people.len() }}</b> people<small>seen in 30 days</small>{% endif %}</a></li>
     {% let (number, text) = self.apps() %}
     <li><a href="{% if offered.is_empty() %}/admin/system#app{% else %}/admin/people#list{% endif %}"><b>{{ number }}</b> apps<small>{{ text }}</small></a></li>
@@ -36,13 +36,13 @@
   {% if !first %}
   <section>
     <h2>Find a file by its link</h2>
-    <form class="find" method="post" action="/admin/find"><input name="what" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Link" placeholder="Paste the link" required><button>Find</button></form>
-    <p>Shows whose it is and can delete it.</p>
+    <form class="find" method="post" action="/admin/find"><input name="what" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Link" placeholder="Paste a link" required><button>Find</button></form>
+    <p>Shows who uploaded it and lets you delete it.</p>
   </section>
 
   <section>
     <h2>Uploads</h2>
-    <p>{{ self::several(survey.week.files, ("file", "files")) }}, {{ self::size(survey.week.bytes) }} in 7 days. Per day (UTC), without what is deleted already:</p>
+    <p>{{ self::several(survey.week.files, ("file", "files")) }}, {{ self::size(survey.week.bytes) }} in the last 7 days. Daily uploads (UTC), excluding deleted files:</p>
     <ol class="days">
       {% for (month, day, sum, height) in self.chart() %}
       <li title="{{ month }} {{ day }}: {{ self::several(sum.files, ("file", "files")) }}, {{ self::size(sum.bytes) }}">

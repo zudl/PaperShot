@@ -49,7 +49,7 @@ fn open(file: &Path, inside: PixelSize, sound: bool, sink: &AppSink) -> io::Resu
 }
 
 fn send(sample: &gst::Sample, playing: Option<u32>) -> io::Result<()> {
-    let unreadable = || io::Error::other("A picture could not be read.");
+    let unreadable = || io::Error::other("Could not read a video frame.");
     let (buffer, caps) = sample.buffer().zip(sample.caps()).ok_or_else(unreadable)?;
     let info = VideoInfo::from_caps(caps).map_err(io::Error::other)?;
     let frame = VideoFrameRef::from_buffer_ref_readable(buffer, &info).map_err(io::Error::other)?;

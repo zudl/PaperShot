@@ -58,7 +58,7 @@ pub struct Refusal {
 impl Refusal {
     pub fn who(&self) -> &str {
         let email = self.email.as_deref();
-        email.unwrap_or("An account without a usable address")
+        email.unwrap_or("Account without a valid email address")
     }
 }
 
@@ -154,40 +154,38 @@ impl Config {
     pub fn settings(&self) -> [(&'static str, &'static str, String); 5] {
         let issuer = self.provider.as_ref().map(|provider| &provider.issuer);
         let links = if self.links_need_sign_in {
-            "People who may sign in"
+            "Signed-in users only"
         } else {
-            "Everybody with the link"
+            "Anyone with the link"
         };
         [
             (
-                "Domains that may sign in",
+                "Allowed domains",
                 "PAPERSHOT_DOMAINS",
                 self.domains.join(", "),
             ),
-            (
-                "Addresses that may sign in",
-                "PAPERSHOT_EMAILS",
-                self.emails.join(", "),
-            ),
+            ("Allowed emails", "PAPERSHOT_EMAILS", self.emails.join(", ")),
             ("Administrators", "PAPERSHOT_ADMINS", self.admins.join(", ")),
             (
-                "Sign-in service",
+                "Sign-in provider",
                 "PAPERSHOT_OIDC_ISSUER",
-                issuer.map_or("None: everybody is let in".into(), |url| url.to_string()),
+                issuer.map_or("None (development sign-in enabled)".into(), |url| {
+                    url.to_string()
+                }),
             ),
-            ("Links open for", "PAPERSHOT_LINKS", links.into()),
+            ("Link access", "PAPERSHOT_LINKS", links.into()),
         ]
     }
 
     pub fn who(&self) -> String {
         if self.provider.is_none() {
-            return "Everybody: PAPERSHOT_DEV_SIGN_IN is on".into();
+            return "Everyone (PAPERSHOT_DEV_SIGN_IN is on)".into();
         }
         let domains = self.domains.join(" and ");
         let emails = self.emails.join(", ");
         match (domains.is_empty(), emails.is_empty()) {
-            (false, false) => format!("Anybody at {domains}, and {emails}"),
-            (false, true) => format!("Anybody at {domains}"),
+            (false, false) => format!("Anyone at {domains}, plus {emails}"),
+            (false, true) => format!("Anyone at {domains}"),
             _ => emails,
         }
     }
@@ -195,11 +193,11 @@ impl Config {
     /// Why the lists let the address in.
     pub fn why(&self, email: &str) -> Option<String> {
         if self.listed(email) {
-            return Some("the address is in PAPERSHOT_EMAILS".into());
+            return Some("listed in PAPERSHOT_EMAILS".into());
         }
         let everybody = || match email.rsplit_once('@') {
-            Some((_, domain)) if self.in_domain(email) => format!("everybody at {domain} can"),
-            _ => "everybody can".into(),
+            Some((_, domain)) if self.in_domain(email) => format!("anyone at {domain} is allowed"),
+            _ => "everyone is allowed".into(),
         };
         self.admits(email).then(everybody)
     }
@@ -459,7 +457,7 @@ async fn finish(app: &App, headers: &HeaderMap, query: Callback) -> Result<Respo
             StatusCode::BAD_REQUEST,
             "Sign-in expired",
             "This sign-in was already used, took too long, or was started in another browser.",
-            ("Sign in", "/library"),
+            ("Sign In", "/library"),
         ));
     };
     let Some(code) = query.code.filter(|_| query.error.is_none()) else {
@@ -474,9 +472,9 @@ async fn finish(app: &App, headers: &HeaderMap, query: Callback) -> Result<Respo
         return Ok(pages::message(
             app,
             StatusCode::FORBIDDEN,
-            "Sign-in cancelled",
+            "Sign-in canceled",
             "You are not signed in.",
-            ("Try again", &login_path(&login.next)),
+            ("Try Again", &login_path(&login.next)),
         ));
     };
 
@@ -536,7 +534,7 @@ async fn finish(app: &App, headers: &HeaderMap, query: Callback) -> Result<Respo
             StatusCode::FORBIDDEN,
             "No access",
             &format!("{who} is not allowed to use {}.", app.config.name),
-            ("Use another account", &login_path(&login.next)),
+            ("Use Another Account", &login_path(&login.next)),
         ));
     }
     refusals(app).retain(|refusal| refusal.email.as_ref() != Some(&email));
@@ -558,8 +556,8 @@ fn unavailable(app: &App, reason: &str, next: &str) -> Response {
         app,
         StatusCode::BAD_GATEWAY,
         "Sign-in failed",
-        "The sign-in service did not confirm who you are.",
-        ("Try again", &login_path(next)),
+        "The sign-in provider could not verify your identity.",
+        ("Try Again", &login_path(next)),
     )
 }
 
@@ -627,15 +625,17 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> 
 
 async fn signed_out(State(app): State<App>, RawQuery(query): RawQuery) -> Response {
     let text = match query.as_deref() {
-        Some("everywhere") => "Every browser and every computer. Files and links stay.",
-        _ => "Connected computers can still upload until you disconnect them in Devices.",
+        Some("everywhere") => {
+            "Signed out of all browsers and connected apps. Files and links stay."
+        }
+        _ => "Connected apps can still upload until you disconnect them in Devices.",
     };
     pages::message(
         &app,
         StatusCode::OK,
         "Signed out",
         text,
-        ("Sign in", "/library"),
+        ("Sign In", "/library"),
     )
 }
 
@@ -717,7 +717,7 @@ pub async fn same_origin(State(app): State<App>, request: Request, next: Next) -
             StatusCode::FORBIDDEN,
             "Request refused",
             &format!("This page works only at {address}."),
-            ("Open", "/library"),
+            ("Open Library", "/library"),
         );
     }
     next.run(request).await

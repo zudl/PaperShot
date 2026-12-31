@@ -156,9 +156,7 @@ pub(crate) fn trash(path: &Path) -> io::Result<()> {
         operation.GetAnyOperationsAborted()?.as_bool()
     };
     if aborted || path.try_exists()? {
-        return Err(io::Error::other(
-            "Windows did not move it to the Recycle Bin.",
-        ));
+        return Err(io::Error::other("Could not move it to the Recycle Bin."));
     }
     Ok(())
 }
