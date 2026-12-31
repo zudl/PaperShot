@@ -113,6 +113,34 @@ fn the_server_in_the_settings_is_asked_only_when_the_common_feed_does_not_answer
     assert_eq!(ask(&[common, &all[1], feed]), (Err(UNREACHABLE), 3));
 }
 
+#[test]
+fn a_look_without_an_answer_does_not_count_for_the_day() {
+    let (looked, looks) = channel();
+    let (_ask, asked) = channel();
+    thread::spawn(move || {
+        let first = Cell::new(true);
+        let look = || {
+            looked.send(()).unwrap();
+            match first.take() {
+                true => Err(UNREACHABLE),
+                false => Ok(None),
+            }
+        };
+        let (waits, on) = ([Duration::from_millis(1); 2], AtomicBool::new(true));
+        watch(
+            &asked,
+            waits,
+            &on,
+            Path::new("no such folder"),
+            look,
+            |_| {},
+        );
+    });
+    let next = |wait| looks.recv_timeout(Duration::from_millis(wait)).is_ok();
+    assert!(next(5000) && next(5000));
+    assert!(!next(100));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_brand_with_half_a_feed_is_refused_and_never_gets_that_of_the_neutral_build() {

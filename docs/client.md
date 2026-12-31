@@ -52,7 +52,7 @@
 - `meta.json` last. On stop, or at the start after a kill, `file::whole`: both sounds mixed into one track (players take only the first), index first. Failed: kept for the next start. Nothing to play: deleted.
 - macOS: source timeline, else the clock; last frame repeated, missing sound silent up to 1 s behind (the encoder ignores gaps). A microphone without samples for 3 s ends recording.
 - `file::Feed` never blocks; full → ends with a message. After the end nothing is admitted, later queued samples dropped (privacy). System sound is converted to one layout: `AVAssetWriter` fails when it changes. One recording until its file is in history; clipboard claimed at Stop, not emptied (`Claim::later`); tray «Saving…».
-- Stream error, full disk, display gone, sleep: file kept, reason shown. Quit finishes first, exports too; the folder within 5 s.
+- Stream error, full disk, display gone, sleep: file kept, reason shown. Quit finishes it, exports too.
 - No capture before Record. Windows: one opaque window per control (swap chains lack transparency), layered ones for shade and border.
 - Starts once setup windows and menus are gone. Frames are held under a pressed Stop, tray menu, confirmation; Stop counts from there.
 - Windows `recorder::record`: one monitor, physical desktop pixels, new file. WGC → D3D11 crop/scale/NV12 →
@@ -73,8 +73,8 @@
 
 - Copy claims at the gesture; one screenshot as image, else files.
 - Show in Finder / Explorer: saved files of the present version, else one snapshot: never the only file, they may move it.
-- Delete, retention: the item goes to the Trash (Recycle Bin asks before what it does not take), saved files stay; refused: retention tries again. Delete asks for several items, links, unsaved edits, uploads, trims. `Meta::keep`: no retention.
-- `core/cloud::List` = all live files of the account, read whole or not at all: when the window opens, gets the keyboard (at most each 30 s), after uploads, deletions. No answer: the last one, with its age. Another account or none → list and small pictures deleted, late answers dropped.
+- Delete, retention: the item goes to the Trash (Recycle Bin asks before what it does not take), saved files stay; refused: links stay, retention tries again. Delete asks for several items, links, unsaved edits, uploads, trims. In Editor, Trim: links, late uploads too; asks unless the window came with the capture. `Meta::keep`: no retention.
+- `core/cloud::List` = all live files of the account, read whole or not at all: on opening, focus (at most each 30 s), after uploads, deletions. No answer: the last one, its age. Another account → list, small pictures deleted.
 - `History::sync`: the server decides over links known before the reading: dates changed, missing ones forgotten. A card = item, or row without one.
 - Uploads only by Upload. One press = one batch: links copied at its end, unless the clipboard changed. `current_links`: only of a revision still shown. Links end by the server's clock (`List::time`).
 - Download: `cloud/<id>-new.*`, size and SHA-256 checked, then `History::bring`, with the link if the latest list has it: new id, so retention begins; `uploadedAt` is shown.
@@ -92,13 +92,13 @@ history/<id>/<time>.png|mp4|gif            screenshot output or original recordi
 history/<id>/<rev>/<time>.png|mp4|gif      snapshot hard link (`Item::snapshot`; of a trim in `<rev>-shared`) or immutable trim export
 history/<id>/original.png                  pre-edit screenshot, local only
 history/<id>/meta.json                     `history::Meta` (fixture in `client/core/testdata/meta.json`)
-history/<id>/export.json                   `saved::Export`, of the last Save
+history/<id>/export.json                   `saved::Export`, of the last Save As…
 cloud/list.json, cloud/<id>.jpg            `cloud::List`, small pictures
 ```
 
 - `<id>`: epoch ms, only the folder's name. First capture: clipboard, media file, then `meta.json`; a download: `meta.json` first.
 - Atomic renames in order: `meta.json` with new `rev` → output → `outputRev`. At start `rev != outputRev` is rendered first. Annotated first save: `original.png` before metadata. An original alone is deleted.
-- `core/saved`: only Save writes to the person's folder, the snapshot of its own revision, off the main thread, one at a time; Quit is refused meanwhile. Its last file still ours (size, SHA-256) → replaced; else a new number.
+- Save As… (`Captures::save`, `core/saved`): the system's dialog, one at a time, after a selection; several: one folder. Written off the main thread: snapshot of the revision at press, temporary file, rename. Replaced only what was there at the answer: the dialog asked. Else the name is claimed (`create_new`); taken: told, several: numbered. Quit: refused only while writing. Under it hotkeys only end a recording.
 - Trim: exported and synced off the writer with a `Hold`; the writer clears an unpublished next revision, moves the file in, selects it in `meta.json` with one rename. Reset selects the original under a new revision.
 - Only `core/history/writer` changes the rest, upload metadata too. Windows PNGs carry no scale.
 - `format` in `meta.json`, `settings.json`: raised when an older app would lose something. Higher: capture shown, copied, never opened, written, expired; settings read only, told once. Other files: caches, unreadable = empty.
@@ -107,7 +107,7 @@ cloud/list.json, cloud/<id>.jpg            `cloud::List`, small pictures
 ## Settings
 
 - `core/settings::State` owns the file, atomically. Bad fields spoil no other; `tools` is one. retentionDays: absent 180, invalid or settings unreadable 365.
-- Folders (`saveTo`): default `<name>` in the system's Pictures, Videos (GIF too), made when needed; chosen ones never.
+- Last folder of Save As…: remembered by macOS and Windows; first Pictures, or Movies / Videos (GIF too).
 - Start at login: once for new installations (no data folder) in Applications, Programs or `/usr`; elsewhere `loginDue` waits.
 - Windows questions: `TaskDialogIndirect`, so every manifest has common controls 6. Hotkeys, tray rest under one. Session end saves; uploads block it.
 - Account: token, `accountId`, email (only shown) by server key in `sign-in.json` (0600, macOS: no backups), Windows a generic credential (`<folder>:<key>`); Disconnect deletes it.
@@ -129,7 +129,7 @@ cloud/list.json, cloud/<id>.jpg            `cloud::List`, small pictures
 Feed and key are compiled in; without, or in a debug build: no check.
 
 - `update-{macos,windows,linux,linux-arm64}.json` + `.minisig`, zip (universal), `.exe`, `.deb`. Checked: signature, edition (id), system, architecture, higher version, size, SHA-256.
-- First check after 60 s, then daily. No answer: `/updates` of the server in use, every address. The first clears `<data>/update`, with the previous copy; replacements wait in its `new`.
+- First check after 60 s, then daily, hourly until one is answered. No answer: `/updates` of the server in use, every address. The first clears `<data>/update`, with the previous copy; replacements wait in its `new`.
 - Settings: one button, the next act (`Updates::step`).
 - `Captures::busy` greys the line; windows close as at Quit. The new copy (`--replace <old> <seals>`) waits for the end of its standard input (held by the old process), compares the seals (code directory hash, SHA-256) of itself and, last, the installed one, exchanges once, starts.
 - `System::replaceable` (another volume than the data, not only this user's, Windows: outside their profile) or `accepts` refuses, or an exchange failed (`--not-updated`): shown, not replaced.

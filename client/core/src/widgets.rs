@@ -292,6 +292,8 @@ impl Theme {
             ink = self.on_accent;
         } else if lit {
             ink = self.lit();
+        } else if matches!(face, Some(Face::Danger(_))) {
+            ink = self.failure();
         } else if selected {
             ink = if self.dark {
                 Color::rgb(244, 249, 255)
@@ -325,7 +327,9 @@ impl Theme {
             );
         } else if !matches!(
             face,
-            Some(Face::Icon(_) | Face::Quiet(_) | Face::Lit(_) | Face::Marked(..))
+            Some(
+                Face::Icon(_) | Face::Danger(_) | Face::Quiet(_) | Face::Lit(_) | Face::Marked(..)
+            )
         ) {
             let face = if primary {
                 self.accent
@@ -491,6 +495,8 @@ pub enum Face {
     Lit(String),
     /// Lines in a 16 × 16 box.
     Icon(Path),
+    /// As `Icon`, for what takes something away.
+    Danger(Path),
     /// Quiet, after such lines.
     Marked(Path, String),
 }
@@ -516,7 +522,7 @@ impl Button {
             Face::Primary(text) | Face::Plain(text) | Face::Quiet(text) | Face::Lit(text) => {
                 (theme.measure(measure, text).width + 2.0 * theme.px(Theme::PADDING)).ceil()
             }
-            Face::Icon(_) => theme.px(Theme::CONTROL_HEIGHT),
+            Face::Icon(_) | Face::Danger(_) => theme.px(Theme::CONTROL_HEIGHT),
             Face::Marked(_, text) => {
                 let own = theme.measure(measure, text).width + theme.px(Theme::PADDING);
                 (own + theme.px(Theme::MARK)).ceil()
@@ -572,7 +578,7 @@ impl Button {
                 let left = rect.x + (rect.width - size.width) / 2.0;
                 small.line(canvas, text, size, left, rect.y + rect.height / 2.0, ink);
             }
-            Face::Icon(lines) => {
+            Face::Icon(lines) | Face::Danger(lines) => {
                 let side = theme.px(16.0);
                 let x = rect.x + ((rect.width - side) / 2.0).round();
                 let y = rect.y + ((rect.height - side) / 2.0).round();

@@ -11,18 +11,20 @@ use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::thread;
 
 use crate::canvas::Image;
-use crate::captures::{Answer, Captures, Question, Shell};
+use crate::captures::{Answer, Asker, Captures, Question, Shell};
 use crate::cloud::{List, Row, Space, fetch};
 use crate::geometry::PixelSize;
+use crate::history::writer::Mine;
 use crate::history::writer::{Change, Order};
 use crate::history::{Freed, History, Item, Revision, SAFE_MS, UploadItem, now, write_atomic};
 use crate::keymap::Platform;
 use crate::surface::{Clip, Window};
+use crate::upload::flow::Owner;
 use crate::upload::service::Client;
 use crate::upload::{Credentials, Status, Upload};
 
 pub use window::Library;
-use window::Seen;
+use window::{Done, Seen};
 
 /// One card.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -342,8 +344,8 @@ struct Links {
     others: bool,
 }
 
-/// `None`: there is nothing to ask. `count`: of captures here.
-fn deletion(platform: Platform, count: usize, loss: &Loss) -> Option<Question> {
+/// `None`: there is nothing to ask, and `asks` does not want it anyway. `count`: of captures here.
+fn deletion(platform: Platform, count: usize, loss: &Loss, asks: bool) -> Option<Question> {
     let more = loss.elsewhere;
     if count == 0 {
         return Some(Question {
@@ -352,11 +354,8 @@ fn deletion(platform: Platform, count: usize, loss: &Loss) -> Option<Question> {
                 _ => format!("Delete {more} files from Cloud?"),
             },
             details: match more {
-                1 => "It is only in Cloud. Others can no longer open it, and it cannot be \
-                      recovered."
-                    .into(),
-                _ => "They are only in Cloud. Others can no longer open them, and they cannot be \
-                      recovered."
+                1 => "It is only in Cloud. The file and its link are deleted permanently.".into(),
+                _ => "They are only in Cloud. The files and their links are deleted permanently."
                     .into(),
             },
             act: "Delete from Cloud",
@@ -365,39 +364,23 @@ fn deletion(platform: Platform, count: usize, loss: &Loss) -> Option<Question> {
             careful: true,
         });
     }
-    let asks = loss.linked > 0 || loss.edits || loss.upload || loss.trim || more > 0;
+    let asks = asks || loss.linked > 0 || loss.edits || loss.upload || loss.trim || more > 0;
     if count == 1 && !asks {
         return None;
     }
     let bin = platform.bin();
     let mut details = if count == 1 {
-        format!("The local copy moves to the {bin}. Files you saved elsewhere stay.")
+        format!("The local copy moves to the {bin}. Files saved elsewhere stay.")
     } else {
-        format!("Local copies move to the {bin}. Files you saved elsewhere stay.")
+        format!("Local copies move to the {bin}. Files saved elsewhere stay.")
     };
     for (told, sentence) in [
-        (loss.edits, " Unsaved edits will be lost."),
         (loss.upload, " Uploads in progress will be canceled."),
         (loss.trim, " A trim in progress will be discarded."),
     ] {
         if told {
             details.push_str(sentence);
         }
-    }
-    if loss.linked > 0 {
-        let who = match loss.linked {
-            1 if count == 1 => "This capture".into(),
-            all if all == count => "All of them".into(),
-            some => format!("{some} of {count} captures"),
-        };
-        let one = loss.linked == 1;
-        let state = match (loss.live, one) {
-            (true, true) => "has a link that others can open",
-            (true, false) => "have links that others can open",
-            (false, true) => "was shared; the link may still work",
-            (false, false) => "were shared; the links may still work",
-        };
-        details.push_str(&format!(" {who} {state}."));
     }
     let ours = loss.links.ours.is_some() || more > 0;
     let act = if ours {
@@ -412,21 +395,15 @@ fn deletion(platform: Platform, count: usize, loss: &Loss) -> Option<Question> {
     if ours {
         let one = loss.linked + more == 1 && !loss.links.others;
         let keep = match (loss.live || loss.linked == 0, one) {
-            (true, true) => "the link stays active until it expires",
-            (true, false) => "the links stay active until they expire",
+            (true, true) => "the link stays active",
+            (true, false) => "the links stay active",
             (false, true) => "the link stays as it is",
             (false, false) => "the links stay as they are",
         };
         let stop = match (&loss.links.ours, loss.links.others, one) {
-            (Some(ours), true, _) => format!(
-                "links for {ours} stop working permanently and cannot be recovered from the {bin}"
-            ),
-            (_, _, true) => {
-                format!("the link stops working permanently and cannot be recovered from the {bin}")
-            }
-            _ => {
-                format!("the links stop working permanently and cannot be recovered from the {bin}")
-            }
+            (Some(ours), true, _) => format!("links for {ours} are deleted permanently"),
+            (_, _, true) => "the link is deleted permanently".into(),
+            _ => "the links are deleted permanently".into(),
         };
         details.push_str(&format!(
             "\n\n{act}: {keep}.\nDelete Local and Cloud: {stop}."
@@ -531,7 +508,7 @@ impl<S: Shell> Captures<S> {
         self.look_at_cloud();
     }
 
-    pub(crate) fn library(&self) -> Option<S::Host<Library>> {
+    pub fn library(&self) -> Option<S::Host<Library>> {
         self.library.borrow().clone()
     }
 
@@ -552,7 +529,7 @@ impl<S: Shell> Captures<S> {
         );
     }
 
-    pub(crate) fn tell_library(&self, done: &'static str) {
+    pub(crate) fn tell_library(&self, done: Done) {
         if let Some(library) = self.library() {
             library.update(|library| library.done(done));
         }
@@ -638,7 +615,7 @@ impl<S: Shell> Captures<S> {
                 let (change, count) = (self.shell.change(), links.len());
                 self.current_links(links, move |captures, links| {
                     if links.len() < count {
-                        let why = "Copy, Save, or close its window first.".into();
+                        let why = "Close its window first.".into();
                         return captures.shell.fail("A capture changed.", why);
                     }
                     match captures.shell.replace(change, urls(&links)) {
@@ -652,13 +629,12 @@ impl<S: Shell> Captures<S> {
                 move |history| snapshots(history, revisions),
                 |captures, items| match items {
                     Ok(items) => {
-                        for item in items {
-                            captures.save(Revision::from(&item.item), item.snapshot);
-                        }
+                        let file = |one: UploadItem| (Revision::from(&one.item), one.snapshot);
+                        captures.save(items.into_iter().map(file).collect(), Asker::Library);
                     }
                     Err(error) => captures
                         .shell
-                        .fail("Could not save the selection.", error.to_string()),
+                        .fail("Could not save copies.", error.to_string()),
                 },
             ),
             Command::Drag(gesture, revisions) => self.look_up(
@@ -748,10 +724,9 @@ impl<S: Shell> Captures<S> {
     ) -> Option<Vec<UploadItem>> {
         match items {
             Ok(items) if items.iter().all(|one| self.shows(&one.item)) => return Some(items),
-            Ok(_) => self.shell.fail(
-                "A capture changed.",
-                "Copy, Save, or close its window first.".into(),
-            ),
+            Ok(_) => self
+                .shell
+                .fail("A capture changed.", "Close its window first.".into()),
             Err(error) => self.shell.fail(what, error.to_string()),
         }
         None
@@ -810,7 +785,10 @@ impl<S: Shell> Captures<S> {
                 captures.shell.present(move |captures| match items {
                     _ if captures.library().is_none() => {}
                     Ok(items) if items.is_empty() && rows.is_empty() => captures.refresh_library(),
-                    Ok(items) => captures.delete(&items, rows),
+                    Ok(items) => {
+                        let owner = captures.uploads.borrow().owner();
+                        captures.delete(&items, rows, By::Library, owner);
+                    }
                     Err(error) => captures
                         .shell
                         .fail("Could not delete the selection.", error.to_string()),
@@ -819,12 +797,11 @@ impl<S: Shell> Captures<S> {
         );
     }
 
-    fn links(&self, items: &[Item]) -> Links {
-        let owner = self.uploads.borrow().owner();
-        let owns = |link: &Upload| owner.as_ref().is_some_and(|owner| owner.owns(link));
+    fn links(items: &[Item], owner: Option<&Owner>) -> Links {
+        let owns = |link: &Upload| owner.is_some_and(|owner| owner.owns(link));
         let all = || items.iter().flat_map(|item| &item.meta.uploads);
         Links {
-            ours: all().any(owns).then(|| owner.as_ref().unwrap().name()),
+            ours: all().any(owns).then(|| owner.unwrap().name()),
             others: all().any(|link| !owns(link)),
         }
     }
@@ -840,34 +817,34 @@ impl<S: Shell> Captures<S> {
         let bin = S::PLATFORM.bin();
         let mut details = Vec::new();
         if !safe.is_empty() {
-            details.push(if safe.len() == 1 {
-                format!(
-                    "1 in Cloud: local copy erased once confirmed ({} freed). Its link stays \
-                     active until it expires.",
-                    size_text(frees[0])
-                )
-            } else {
-                format!(
-                    "{} in Cloud: local copies erased once confirmed ({} freed). Links stay \
-                     active until they expire.",
-                    safe.len(),
-                    size_text(frees[0])
-                )
+            let freed = size_text(frees[0]);
+            details.push(match safe.len() {
+                1 => format!(
+                    "1 is in Cloud: its local copy is erased permanently ({freed} freed) if Cloud \
+                     confirms the same file, else moved to the {bin}. Its link stays active."
+                ),
+                count => format!(
+                    "{count} are in Cloud: their local copies are erased permanently ({freed} \
+                     freed) if Cloud confirms the same files, else moved to the {bin}. Their \
+                     links stay active."
+                ),
             });
         }
         if !only.is_empty() {
+            let are = |count| if count == 1 { "is" } else { "are" };
             let local = only.len() - ending;
-            let ending = (ending > 0).then(|| format!("{ending} in Cloud for 7 days or less"));
-            let local = (local > 0)
-                .then(|| format!("{local} not in Cloud, or with edits that are not in Cloud"));
+            let ending = (ending > 0)
+                .then(|| format!("{ending} {} in Cloud for 7 days or less", are(ending)));
+            let local =
+                (local > 0).then(|| format!("{local} {} not in Cloud or edited since", are(local)));
             let what: Vec<_> = ending.into_iter().chain(local).collect();
             details.push(format!(
-                "{}: moved to the {bin} ({} freed when emptied).",
+                "{}: moved to the {bin} ({} freed when it is emptied).",
                 what.join(", "),
                 size_text(frees[1])
             ));
         }
-        details.push("Files you saved elsewhere stay.".into());
+        details.push("Files saved elsewhere stay.".into());
         let asked = self.shell.ask(&Question {
             title: match count {
                 1 => "Remove this local copy?".into(),
@@ -922,12 +899,12 @@ impl<S: Shell> Captures<S> {
             (false, false) => format!("Delete {} links?", links.len()),
         };
         let mut details = String::from(if one {
-            "Others can no longer open it, and it cannot be recovered."
+            "The link stops working permanently."
         } else {
-            "Others can no longer open them, and they cannot be recovered."
+            "The links stop working permanently."
         });
         details.push_str(if older {
-            " The link for the current version stays."
+            " The current link stays."
         } else {
             " Local copies stay."
         });
@@ -944,7 +921,40 @@ impl<S: Shell> Captures<S> {
         }
     }
 
-    fn delete(&self, items: &[Item], rows: Vec<Upload>) {
+    /// By its own window. `silently`: with its files on the server, and no question.
+    pub(crate) fn delete_here(&self, id: u64, silently: bool) {
+        let at_press = self.uploads.borrow().owner();
+        self.look_up(
+            move |history| {
+                let mut items = history.items().iter();
+                let item = items.find(|item| item.meta.created_at == id);
+                Ok(item.cloned())
+            },
+            move |captures, item: io::Result<Option<Item>>| {
+                captures.shell.present(move |captures| {
+                    let Ok(Some(item)) = item else {
+                        return captures.not_deleted(id);
+                    };
+                    let (by, owner) = if silently {
+                        (By::First, at_press)
+                    } else {
+                        (By::Window, captures.uploads.borrow().owner())
+                    };
+                    captures.delete(&[item], Vec::new(), by, owner);
+                });
+            },
+        );
+    }
+
+    fn not_deleted(&self, id: u64) {
+        if let Some(place) = self.place(id) {
+            place.bring_back();
+            place.keep(Some("Could not delete"));
+        }
+    }
+
+    /// `owner`: whose links go, also when another one connects under the question.
+    fn delete(&self, items: &[Item], rows: Vec<Upload>, by: By, owner: Option<Owner>) {
         let ids: Vec<_> = items.iter().map(|item| item.meta.created_at).collect();
         let now = self.list().time(now());
         let live = |link: &Upload| link.expires_at > now;
@@ -954,34 +964,64 @@ impl<S: Shell> Captures<S> {
             live: linked
                 .clone()
                 .all(|item| item.meta.uploads.iter().any(live)),
-            links: self.links(items),
+            links: Self::links(items, owner.as_ref()),
             edits: items.iter().any(|item| !self.shows(item)),
             upload: ids.iter().any(|id| self.uploads.borrow().uploading(*id)),
             trim: ids.iter().any(|id| self.trimming(*id)),
             elsewhere: rows.len(),
         };
-        let question = deletion(S::PLATFORM, ids.len(), &loss);
-        let answer = question.map_or(Answer::Act, |question| self.shell.choose(&question));
+        let answer = if by == By::First {
+            Answer::More
+        } else {
+            let question = deletion(S::PLATFORM, ids.len(), &loss, by == By::Window);
+            question.map_or(Answer::Act, |question| self.shell.choose(&question))
+        };
         if answer == Answer::Leave {
+            for place in ids.iter().filter_map(|&id| self.place(id)) {
+                place.keep(None);
+            }
             return;
         }
-        if answer == Answer::More {
-            self.delete_links(ids.clone(), rows);
-        } else if ids.is_empty() {
+        // Its window means the capture everywhere: a link can have come under the question.
+        let everywhere = by != By::Library && loss.links.ours.is_none();
+        let everywhere = everywhere || answer == Answer::More;
+        if ids.is_empty() {
             return self.order_deletion(rows);
         }
+        let owner = owner.filter(|_| everywhere);
+        let rows = if everywhere { rows } else { Vec::new() };
         for &id in &ids {
-            self.uploads.borrow_mut().edited(id);
-            if let Some(editor) = self.editors.get(id) {
-                editor.close();
-            }
-            if let Some(trim) = self.trimmers.get(id) {
-                trim.close();
+            self.uploads.borrow_mut().discard(id, everywhere);
+            match self.place(id) {
+                Some(place) if by == By::Library => place.close(),
+                // It comes back when the Trash refuses.
+                Some(place) => place.leave(),
+                None => {}
             }
         }
-        let done = |deleted: io::Result<()>| {
+        // The question has told it.
+        let told = (by == By::First && loss.links.others).then_some(match loss.links.ours {
+            Some(_) => OTHERS_STAY,
+            None => NOT_OURS,
+        });
+        let own = ids.first().copied().filter(|_| by != By::Library);
+        let done = move |deleted: io::Result<()>, mut links: Vec<Upload>| {
             S::with(|captures| {
                 captures.refresh_library();
+                links.extend(rows);
+                captures.order_deletion(links);
+                if let Some(id) = own {
+                    if deleted.is_err() {
+                        return captures.not_deleted(id);
+                    }
+                    if let Some(place) = captures.place(id) {
+                        place.close();
+                    }
+                    if let Some(told) = told {
+                        captures.shell.fail("A link still works.", told.into());
+                    }
+                    return;
+                }
                 if let Err(error) = deleted {
                     captures
                         .shell
@@ -989,8 +1029,19 @@ impl<S: Shell> Captures<S> {
                 }
             });
         };
-        self.send(Order::Delete(ids, Box::new(done)));
+        let mine = owner.map(|owner| Box::new(move |link: &Upload| owner.owns(link)) as Mine);
+        self.send(Order::Delete(ids, mine, Box::new(done)));
     }
+}
+
+/// Where a deletion was asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Library,
+    /// The window of the capture.
+    Window,
+    /// The one that opened by itself, when the capture was made.
+    First,
 }
 
 /// Captures to go from this computer.

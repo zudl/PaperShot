@@ -751,7 +751,7 @@ fn a_published_upload_that_is_not_kept_is_deleted_once_or_reported() {
             panic!("a link to a dropped upload");
         };
         let expected = if refuse_delete {
-            matches!(failure, Failure::MayBeOnline)
+            matches!(failure, Failure::MayBeOnline(_))
         } else {
             matches!(failure, Failure::Network)
         };
@@ -926,7 +926,7 @@ fn sign_out_during_the_save_keeps_the_upload_and_says_it_may_be_online() {
     resume.send(()).unwrap();
     assert!(matches!(
         queue.outcome(),
-        Notice::Failed(_, Failure::MayBeOnline)
+        Notice::Failed(_, Failure::MayBeOnline(_))
     ));
     queue.close();
     assert!(fake.state.lock().unwrap().complete);

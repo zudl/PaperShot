@@ -286,7 +286,7 @@ fn escape_lets_go_and_never_closes_the_library() {
     click(&mut grid, 0, COMMAND);
     escape(&mut grid);
     assert!(key(&mut grid, Pressed::KeyC, COMMAND).is_empty());
-    grid.done("Downloaded");
+    grid.done(window::Done::Downloaded);
     escape(&mut grid);
 }
 

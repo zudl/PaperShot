@@ -10,7 +10,8 @@ docs/hotkeys.md:420
 docs/client.md:2400
 docs/linux.md:450
 docs/server.md:1400
-docs/branding.md:850"
+docs/branding.md:850
+docs/releases.md:230"
 
 errors=0
 fail() { echo "docs: $1"; errors=1; }

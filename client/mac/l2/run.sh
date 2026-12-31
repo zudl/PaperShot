@@ -56,10 +56,10 @@ trap '[ -z "$child" ] || { kill "$child"; wait "$child"; }; exit 3' INT TERM HUP
 
 data="$home/Library/Application Support/$BRAND_FOLDER"
 mkdir -p "$data"
-# macOS takes the real ~/Pictures and ~/Movies whatever HOME says.
+# The driver answers Save As… with these.
 mkdir -p "$home/Saved/Pictures" "$home/Saved/Videos"
 cat >"$data/settings.json" <<JSON
-{"checkUpdates": false, "saveTo": {"pictures": "$home/Saved/Pictures", "videos": "$home/Saved/Videos"}, "keys": {
+{"checkUpdates": false, "keys": {
   "capture.area.copy": ["Control+Alt+Meta+Digit5"], "editor.openLatest": ["Control+Alt+Meta+Digit3"],
   "capture.area.annotate": ["Control+Alt+Meta+Digit6"], "capture.screen.copy": ["Control+Alt+Meta+Digit7"],
   "record.toggle": ["Control+Alt+Meta+Digit4"],

@@ -210,7 +210,7 @@ impl Updates {
                 let kept = keep::<S>(&folder, manifest, &bytes, failed).map(Some);
                 kept.map_err(|_| "Could not save the update: the disk may be full.")
             };
-            watch(&asked, &on, &folder, look, tell);
+            watch(&asked, [FIRST, LOOK], &on, &folder, look, tell);
         });
     }
 
@@ -284,7 +284,7 @@ impl Updates {
                     } else {
                         &day
                     };
-                    format!("{name} {VERSION} is the latest version. Checked {day}, {time}")
+                    format!("Up to date ({VERSION}) · Checked {day}, {time}")
                 });
                 ("Check for Updates", Some(Act::Check), line)
             }
@@ -421,30 +421,34 @@ fn offer_by_hand(shell: &impl Shell, ask: &Sender<()>) {
 
 fn watch(
     asked: &Receiver<()>,
+    [first, again]: [Duration; 2],
     on: &AtomicBool,
     folder: &Path,
     look: impl Fn() -> Found,
     tell: impl Fn(News),
 ) {
     let mut last: Option<SystemTime> = None;
-    let mut wait = FIRST;
+    let mut wait = first;
+    let mut fresh = true;
     loop {
         let asked = match asked.recv_timeout(wait) {
             Ok(()) => true,
             Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if wait == FIRST {
+        if std::mem::take(&mut fresh) {
             let _ = clean(folder);
         }
-        wait = LOOK;
+        wait = again;
         let due = last.is_none_or(|last| last.elapsed().map_or(true, |past| past >= EVERY));
         if !asked && !(due && on.load(Ordering::Relaxed)) {
             continue;
         }
-        last = Some(SystemTime::now());
         tell(News::Looking);
         let found = look();
+        if found.is_ok() {
+            last = Some(SystemTime::now());
+        }
         let ready = matches!(found, Ok(Some(_)));
         tell(match found {
             Err(_) if !asked => News::Nothing,

@@ -415,9 +415,13 @@ impl<S: Surface + 'static> Window<S> for Host<S> {
     fn bring_back(&self) {
         if let Some(window) = self.window() {
             self.show_tab(SW_SHOWNOACTIVATE);
-            self.set_aside(false);
+            let hidden = self.set_aside(false);
             if !unsafe { IsWindowVisible(window) }.as_bool() {
                 let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+                if !hidden {
+                    // After `leave` another window took its place, and would cover why it is back.
+                    let _ = in_front(window);
+                }
             }
         }
     }

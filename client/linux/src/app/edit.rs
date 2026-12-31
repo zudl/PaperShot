@@ -4,8 +4,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 
+use glib::MainLoop;
 use papershot_core::canvas::TextMeasure;
-use papershot_core::captures::{Answer, Captures, Question, Shell};
+use papershot_core::captures::{Answer, Captures, Place, Question, Shell};
 use papershot_core::cloud::List;
 use papershot_core::editor::trim::{Command as TrimCommand, Store, Trim};
 use papershot_core::editor::{Command as EditorCommand, Editor};
@@ -13,7 +14,7 @@ use papershot_core::history::History;
 use papershot_core::history::writer::Opened;
 use papershot_core::history::writer::Shell as _;
 use papershot_core::library::{Command as LibraryCommand, Entry, Library};
-use papershot_core::saved::{Folder, Media};
+use papershot_core::saved::Wanted;
 use papershot_core::settings::Shell as _;
 use papershot_core::settings::window::{Account, Command, Window as Settings};
 use papershot_core::surface::{Clip, Effect, Surface};
@@ -24,7 +25,7 @@ use super::{App, with};
 use crate::exchange::{self, Claim};
 use crate::host::{self, Display, Host, Monitor};
 use crate::writer::System;
-use crate::{bus, dialog, editor, library, media, trim};
+use crate::{bus, dialog, editor, library, media, save_dialog, trim};
 
 impl Shell for System {
     type Host<T: Surface + 'static> = Host<T>;
@@ -123,10 +124,29 @@ impl Shell for System {
         });
     }
 
-    fn folder(&self, kind: Media) -> Option<Folder> {
-        let mut folder = None;
-        with(|app| folder = app.settings.folder(kind));
-        folder
+    fn ask_where(&self, over: Option<&Place<Self>>, wanted: &Wanted) -> Option<PathBuf> {
+        let mut chosen = None;
+        with(|app| {
+            let over = match over {
+                Some(Place::Editor(editor)) => editor.window(),
+                Some(Place::Trim(trim)) => trim.window(),
+                None => app.captures.library().and_then(|library| library.window()),
+            };
+            if app.asking.replace(true) {
+                return;
+            }
+            let waits = MainLoop::new(None, false);
+            app.dialog.replace(Some(waits.clone()));
+            let answer = save_dialog::ask(over, wanted, &waits);
+            app.dialog.take();
+            app.asking.set(false);
+            if app.quits.take() {
+                System.post(|| with(App::quit));
+            }
+            app.present_waiting();
+            chosen = app.told("Could not open Save As.", answer).flatten();
+        });
+        chosen
     }
 
     fn show_general(&self) {
@@ -200,10 +220,6 @@ impl Shell for System {
 
     fn entries(history: &History, list: &List) -> Vec<Entry> {
         library::entries(history, list)
-    }
-
-    fn publish(temp: &Path, to: &Path) -> io::Result<()> {
-        library::publish(temp, to)
     }
 }
 

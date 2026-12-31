@@ -941,7 +941,7 @@ func startRecording() throws {
     captured = now()
 }
 func alive() -> Bool { kill(pid, 0) == 0 }
-func button(_ title: String) -> AXUIElement? {
+func button(_ title: String, _ depth: Int = 4) -> AXUIElement? {
     func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
         return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
@@ -955,7 +955,7 @@ func button(_ title: String) -> AXUIElement? {
         return nil
     }
     let windows = attribute(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []
-    for window in windows { if let found = find(window, 4) { return found } }
+    for window in windows { if let found = find(window, depth) { return found } }
     return nil
 }
 func dialogTexts() -> [String] {
@@ -1325,7 +1325,44 @@ func files(_ kind: String) -> [String: Date] {
     })
 }
 
-/// Only Save writes to the folder, and again over its own file, with the redaction.
+func type(_ text: String) throws {
+    for letter in text {
+        guard isActive() else { throw Stop(why: "the text would go elsewhere") }
+        try proceed()
+        let units = Array(String(letter).utf16)
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)!
+            event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            post(event, [])
+        }
+        pause(0.005)
+    }
+}
+
+/// Answers the dialog of Save As… with the folder and the name it proposes. When the answer was given.
+@discardableResult
+func saveAs(_ kind: String, replaces: Bool = false) throws -> Double {
+    // The panel of the system lies deep in its window.
+    let save = { button("Save", 12) }
+    try press(kVK_ANSI_S, .maskCommand, to: .papershot)
+    _ = try found("the dialog of Save As…", 5, save)
+    pause(0.5)
+    try press(kVK_ANSI_G, [.maskCommand, .maskShift], to: .papershot)
+    pause(0.7)
+    try type("\(home)/Saved/\(kind)")
+    pause(0.7)
+    try press(kVK_Return, to: .papershot)
+    pause(0.7)
+    let answered = now()
+    AXUIElementPerformAction(try found("Save", 3, save), kAXPressAction as CFString)
+    if replaces {
+        AXUIElementPerformAction(try found("Replace", 3) { button("Replace", 12) }, kAXPressAction as CFString)
+    }
+    try until("the end of the dialog", 5) { save() == nil }
+    return answered
+}
+
+/// Only Save As… writes to the folder, and over a file only when told to, with the redaction.
 func folders() throws {
     /// The only new file, and when it came.
     func new(_ kind: String, since before: [String: Date]) -> (path: String, time: Double)? {
@@ -1345,6 +1382,11 @@ func folders() throws {
     check("a capture alone writes nothing to the folder", new("Pictures", since: pictures) == nil)
     let editor = try waitForEditor()
     try press(kVK_ANSI_S, .maskCommand, to: .papershot)
+    _ = try found("the dialog of Save As…", 5) { button("Save", 12) }
+    try press(kVK_Escape, to: .papershot)
+    try until("the end of the dialog", 5) { button("Save", 12) == nil }
+    check("Esc in the dialog saves nothing and leaves the Editor", new("Pictures", since: pictures) == nil && opened() != nil && isActive())
+    try saveAs("Pictures")
     let picture = new("Pictures", since: pictures)
     let offset = 10 * Int(patterns[0].backingScaleFactor)
     /// `nil`: not there, or half written.
@@ -1352,17 +1394,16 @@ func folders() throws {
         picture.flatMap { FileManager.default.contents(atPath: $0.path) }.flatMap(NSBitmapImageRep.init(data:))
     }
     let same = image().map { $0.pixelsWide == plain.pixelsWide && match($0, offset, offset) > 0.99 } == true
-    check("Save puts it there within a second", same, picture.map { "after \(Int($0.time)) ms" } ?? "\(files("Pictures").keys)")
+    check("Save As… puts it there within a second", same, picture.map { "after \(Int($0.time)) ms" } ?? "\(files("Pictures").keys)")
 
     pause(0.5)
     try redactMiddle(editor)
-    try press(kVK_ANSI_S, .maskCommand, to: .papershot)
+    let start = try saveAs("Pictures", replaces: true)
     let middle = { (image: NSBitmapImageRep) in
         match(image, offset, offset, in: CGRect(x: Double(image.pixelsWide) / 2 - 40, y: Double(image.pixelsHigh) / 2 - 20, width: 80, height: 40))
     }
-    let start = now()
     let replaced = (try? until("redaction in the folder", 3) { image().map { middle($0) < 0.1 } == true }) != nil
-    print("OBSERVED redaction in the folder", replaced ? "\(Int(now() - start)) ms after Save" : "not within 3 s")
+    print("OBSERVED redaction in the folder", replaced ? "\(Int(now() - start)) ms after the answer" : "not within 3 s")
     checkRedacted("the file in the folder has the redaction", image(), like: plain)
     pause(0.5)
     try closeWindow()
@@ -1391,11 +1432,11 @@ func folders() throws {
     pause(1.5)
     let film = try copiedFile { try press(kVK_ANSI_4, chord) }
     _ = try waitForRecording()
-    try press(kVK_ANSI_S, .maskCommand, to: .papershot)
+    try saveAs("Videos")
     let video = new("Videos", since: videos)
     let sizes = [film.path, video?.path ?? ""].map { (try? FileManager.default.attributesOfItem(atPath: $0))?[.size] as? Int }
-    check("Save puts a recording there within a second", video != nil && sizes[0] != nil && sizes[0] == sizes[1],
-        video.map { "\(Int($0.time)) ms after the copy, sizes \(sizes)" } ?? "\(files("Videos").keys)")
+    check("Save As… puts a recording there within a second", video != nil && sizes[0] != nil && sizes[0] == sizes[1],
+        video.map { "\(Int($0.time)) ms after the dialog, sizes \(sizes)" } ?? "\(files("Videos").keys)")
     check("a recording leaves the pictures alone", files("Pictures").count == before.count)
 }
 
@@ -1459,7 +1500,7 @@ func threeCaptures() throws -> [(item: String, file: String)] {
         _ = try captureForEditor()
         let item = try found("item") { items().subtracting(old).first }
         _ = try waitForEditor()
-        try press(kVK_ANSI_S, .maskCommand, to: .papershot)
+        try saveAs("Pictures")
         let file = try found("file") { Set(files("Pictures").keys).subtracting(there).first }
         all.insert((item, file), at: 0)
         pause(0.4)
@@ -1493,12 +1534,14 @@ struct LibraryWindow {
         try clickAt(CGPoint(x: bounds.minX + left + Double(index) * 176 + 82, y: bounds.minY + top + 92 + 32 + 47))
         pause(0.2)
     }
-    /// By its menu: the first line that begins with "Delete".
+    /// By its menu: the line above the last, "Delete…".
     func deleteLink() throws {
         try click(.more)
         pause(0.4)
-        for key in [kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_L] { try press(key) }
-        try press(kVK_Return)
+        for key in [kVK_UpArrow, kVK_UpArrow, kVK_Return] {
+            try press(key, to: .papershot)
+            pause(0.08)
+        }
         pause(0.2)
     }
 }
@@ -1641,7 +1684,8 @@ func deletion() throws {
     try question("Delete", { try library.click(.delete) }, three, "Delete Local Copy", link: links[0])
     check("Delete Local Copy: the capture is gone, the link opens", gone(captures[0]) && status(links[0]) == 200)
     pause(0.5)
-    try library.choose(1)
+    // The deleted one is a card of the cloud now, before the others: it has the time of its upload.
+    try library.choose(2)
     try question("Delete", { try library.click(.delete) }, three, "Delete Local and Cloud", link: links[2])
     check("Delete Local and Cloud: both are gone", gone(captures[2]) && (try? until("404", 5) { status(links[2]) == 404 }) != nil)
     check("the other capture and the other link stay", items().contains(captures[1].item) && status(links[0]) == 200)

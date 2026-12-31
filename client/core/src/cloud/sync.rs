@@ -12,6 +12,7 @@ use super::{List, Row, fetch};
 use crate::captures::{Captures, Shell};
 use crate::geometry::PixelSize;
 use crate::history::{Revision, now, png_size};
+use crate::library::window::Done;
 use crate::upload::service::{Client, Code};
 use crate::upload::{Failure, Track};
 
@@ -388,7 +389,7 @@ impl<S: Shell> Captures<S> {
                         captures.track(&id, track);
                         captures.refresh_library();
                         if !failed {
-                            captures.tell_library("Downloaded");
+                            captures.tell_library(Done::Downloaded);
                         }
                     },
                 );

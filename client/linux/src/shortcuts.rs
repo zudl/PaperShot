@@ -86,7 +86,7 @@ pub fn register(action: &'static Action, binding: Binding) -> Option<Hotkey> {
 /// again: the system remembers that.
 fn ask() {
     let session = bus::token();
-    bus::request(
+    let _ = bus::request(
         (SHORTCUTS, "CreateSession"),
         |token| {
             let options = VariantDict::new(None);
@@ -134,7 +134,7 @@ fn bind(session: String) {
             (action.id, about)
         })
         .collect();
-    bus::request(
+    let _ = bus::request(
         (SHORTCUTS, "BindShortcuts"),
         |token| {
             let options = VariantDict::new(None);

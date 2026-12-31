@@ -72,16 +72,25 @@ pub fn token() -> String {
     format!("shot{}_{count}", std::process::id())
 }
 
+/// Takes its dialog away; `request` is what `request` gave.
+pub fn close(request: &str) {
+    let method = ("org.freedesktop.portal.Request", "Close");
+    let _ = call(PORTAL, request, method, &().to_variant());
+}
+
 /// Calls a portal; `body` gets the token for its option `handle_token`. `done` once, with the
-/// results; an error also when the user has refused.
+/// results; `PermissionDenied`: the user has refused.
 pub fn request(
     (interface, method): (&str, &str),
     body: impl FnOnce(&str) -> Variant,
     done: impl FnOnce(io::Result<VariantDict>) + 'static,
-) {
+) -> Option<String> {
     let session = match session() {
         Ok(session) => session,
-        Err(error) => return done(Err(error)),
+        Err(error) => {
+            done(Err(error));
+            return None;
+        }
     };
     let token = token();
     let own = session.unique_name().unwrap_or_default();
@@ -103,10 +112,11 @@ pub fn request(
             let Some(done) = finish.take() else {
                 return;
             };
-            let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
-            let answer = signal.parameters.get::<(u32, VariantDict)>();
-            let results = answer.and_then(|(status, results)| (status == 0).then_some(results));
-            done(results.ok_or_else(refused));
+            done(match signal.parameters.get::<(u32, VariantDict)>() {
+                Some((0, results)) => Ok(results),
+                Some((1, _)) => Err(io::ErrorKind::PermissionDenied.into()),
+                _ => Err(io::Error::other("The desktop ended it without an answer.")),
+            });
         },
     );
     answered.replace(Some(subscription));
@@ -129,6 +139,7 @@ pub fn request(
             }
         },
     );
+    Some(path)
 }
 
 /// In the file manager, the first one of each folder chosen: that of GNOME opens a window for every

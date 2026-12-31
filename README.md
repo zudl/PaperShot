@@ -1,8 +1,8 @@
 <div align="center">
-  <img src="client/assets/app.svg" alt="PaperShot" width="80" height="80">
+  <img src="client/assets/app.svg" alt="PaperShot" width="72" height="72">
   <h1>PaperShot</h1>
   <p><strong>Capture, mark up, hit Enter, paste.</strong></p>
-  <p>Native screenshots, MP4 and GIF recording and markup for macOS and Windows, early for Ubuntu. Links from a server of your own, if you want them.</p>
+  <p>Native screenshots, recording, and markup for macOS, Windows, and early Ubuntu, with optional self-hosted links.</p>
   <p>
     <a href="#install">Install</a> ·
     <a href="#features">Features</a> ·
@@ -14,63 +14,78 @@
 
 ![The editor after a capture](docs/images/editor-dark.png)
 
-> **Early project.** Builds are not signed by Apple or Microsoft, so the system warns at the first start. Windows with monitors of different scale is lightly tested. Linux is new and tried on virtual desktops only.
+- **Plain Rust, no Electron.** Under 6 MB — you forget it is running until you press the shortcut.
+- **Shot to chat, no detours.** Drag, point at what matters or hide a secret, hit Enter, paste.
+- **Offline by default.** No account; nothing leaves your computer unless you upload.
+- **A server that costs nothing to keep.** One container, 7 MB of memory, SQLite and plain files — fits beside anything you already run.
 
 ## Install
 
-| System | |
-|---|---|
-| macOS 15 or later | `PaperShot-…-macos-universal.zip` from [Releases](https://github.com/zudl/PaperShot/releases) |
-| Windows 10 (19041) or later, x64 | `PaperShot-…-windows-x64-setup.zip` from there |
-| Ubuntu, Kubuntu 26.04 or later | `PaperShot-…-linux-amd64.deb` (ARM: `arm64`) from there, then `sudo apt install ./PaperShot-….deb` |
+From [Releases](https://github.com/zudl/PaperShot/releases):
 
-- **macOS:** unzip, move the app to Applications, open it. When macOS blocks it, click **Done** (not **Move to Trash**), then **System Settings → Privacy & Security → Open Anyway**. Allow Screen Recording on your first capture.
-- **Windows:** unzip, run Setup, choose **More info → Run anyway**. If Smart App Control is enabled, Windows 11 blocks the app without an option to allow it. No administrator rights needed; uninstalling keeps captures, settings, and sign-in.
+- **macOS 15+** — `PaperShot-…-macos-universal.zip` (unzip, drop in Applications).
+- **Windows 10+, x64** — `PaperShot-…-windows-x64-setup.zip` (unzip, run Setup; no admin rights).
+- **Ubuntu, Kubuntu 26.04+** — `PaperShot-…-linux-amd64.deb` (`arm64` for ARM), `sudo apt install ./PaperShot-….deb`.
 
-No window opens: the icon is in the menu bar or the tray. The app starts at login; **Settings → General** turns that off.
+Builds are unsigned by Apple and Microsoft, so your OS warns on first launch.
 
-**First capture:** press `⌥⌘5` (`Ctrl+Alt+5` on Windows and Linux) and drag over an area. The picture is on the clipboard and open in the editor. Mark it, press `Enter`, paste.
+<details>
+<summary>First-launch steps, permissions, and caveats</summary>
+
+- **macOS:** open the app; when blocked, click **Done** (not **Move to Trash**), then **System Settings → Privacy & Security → Open Anyway**. Grant Screen Recording on first capture.
+- **Windows:** build 19041 or later. Choose **More info → Run anyway** in Setup. Windows 11 Smart App Control blocks unsigned apps with no override. Uninstalling keeps captures, settings, and sign-in. Mixed-scale monitors are lightly tested.
+- **Linux:** early, tested on virtual desktops only.
+- **After launch:** no window opens; look in your menu bar or tray. Starts at login (**Settings → General** turns that off). Press `⌥⌘5` (`Ctrl+Alt+5` on Windows/Linux) and drag for your first shot.
+
+</details>
 
 ## Features
 
-- **Capture** an area, a window with its shadow and transparency, or the screen. Every shortcut can be changed.
-- **Mark up** with arrows, shapes, pen, text, highlighter, numbered steps, blur, mosaic, solid redaction and crop. Marks stay editable. The **Drag me** tab pulls the file into any app.
-- **Record** an area as MP4 or GIF, with system sound and microphone if you switch them on, and trim it without touching the original.
-- **Library:** one list of Local and Cloud captures, with filters and cleanup. Local copies stay for 180 days by default, then move to the Trash (or are erased if safely in Cloud) unless marked **Keep Local**. **Save** writes a file to `Pictures/PaperShot` or `Movies/PaperShot` (`Videos` on Windows and Linux).
+- **Capture** an area, a window with its shadow, or the screen.
+- **Mark up** with arrows, shapes, text, steps, crop, and redaction — editable, drags into any app, with **Trash** in the Editor.
+- **Record** an area as MP4 or GIF with optional sound, then trim without touching the original.
+- **Library** holds **Local** and **Cloud** captures; shots and marks stay saved on their own, and **Save As…** exports anywhere you choose.
 
 ![Recording player and trim slider](docs/images/recording.png)
 
-**Not on Linux yet:** capturing a single window (a click takes the screen), highlighted clicks, updating itself: a new version is downloaded and checked, you install the package. While a whole screen is recorded there is no **Stop** button: use the tray icon or `Ctrl+Alt+9`.
+<details>
+<summary>Tools, retention, and Linux gaps</summary>
+
+- **Tools and capture:** window capture keeps shadow and transparency; every shortcut is rebindable. Markup includes arrows, shapes, pen, text, highlighter, numbered steps, crop, blur, mosaic, and solid redaction, plus the **Drag me** tab. Recording captures system sound and mic. **Library** has filters and cleanup.
+- **Local retention:** local copies stay 180 days by default, then move to Trash (or are erased if safely in **Cloud**) unless marked **Keep Local**.
+- **Not on Linux yet:** single-window capture (clicking takes the screen), highlighted clicks, and self-updates (new `.deb` is downloaded and verified; you install it). Whole-screen recording has no **Stop** button: use the tray icon or `Ctrl+Alt+9`.
+
+</details>
 
 ## Privacy
 
-- **Redacting:** the clipboard gets the picture at once, before you mark it. After redacting press `Enter` to copy it again; `Esc` leaves the old copy on the clipboard. To mark first, use **Annotate on Screen** (`⌥⌘8`, `Ctrl+Alt+8`). Redacted files carry nothing of what was underneath, but the Library keeps the original on your computer, so that you can edit it.
-- **Uploading** happens only when you press it. Later edits do not change what is online.
-- **A link opens for anyone who has it**, for 30 days by default. The server can [require a sign-in](server/.env.example).
-- **Network:** capturing and editing work offline, without an account. Releases look for a signed update on GitHub a minute after the start and daily, or on your server when GitHub does not answer, and download it; **Settings → General** turns that off. A connected server is asked for your list when you open the Library, daily for its addresses and told your system and app version, until you disconnect.
+- The clipboard gets the shot before you redact; press Enter after redacting to replace it.
+- Redacted exports strip everything underneath, while the **Library** keeps the original on your computer.
+- Uploads happen only on demand; anyone with a link can open it unless your server [requires sign-in](server/.env.example).
+
+<details>
+<summary>Redaction, expiry, and network traffic</summary>
+
+- **Before copying:** `Esc` leaves the original on the clipboard. To mark up before copying, use **Annotate on Screen** (`⌥⌘8`, `Ctrl+Alt+8`).
+- **Uploads and links:** later edits never change what is online. Links expire after 30 days by default.
+- **Network:** capture and markup work offline, no account needed. Releases check GitHub for a signed update after a minute and daily (falling back to your server) and download it; **Settings → General** turns that off. Connected to a server, the app fetches your list when opening **Library**, checks daily for reserve addresses, and sends OS and app version until you disconnect.
+
+</details>
 
 ## Self-hosting
 
-One small container: SQLite and plain files in one folder, resumable uploads, expiring links, a web library, a space limit for each person. People sign in with Google or another OpenID Connect provider; you list the domains or addresses that may.
+One `docker compose up -d` gives you resumable uploads, expiring links, a web library, space limits, a **Devices** page for downloads, and Google or OpenID Connect sign-in for your domains or addresses. One folder of SQLite and plain files — no database server, no Redis, no queue — fits beside whatever you already run, for free.
 
-[Try it on your computer in five minutes, then put it online](docs/server.md#deploy). In the app, enter its address in **Settings → Advanced**. Its page **Devices** can offer the app for every system.
+[Try it locally in five minutes, then put it online](docs/server.md#deploy). Enter the address in **Settings → Advanced**.
 
 ## Build
 
-With [rustup](https://rustup.rs/):
-
-```bash
-cd client
-cargo run -p papershot-mac    # macOS
-cargo run -p papershot-win    # Windows
-```
-
-Requirements, packages, server and tests: [BUILDING.md](BUILDING.md). Your own name, icon and server built in: [branded builds](docs/branding.md).
+With [rustup](https://rustup.rs/): `cargo run -p papershot-mac` or `cargo run -p papershot-win` in `client/`. Setup, Linux, server, and tests: [BUILDING.md](BUILDING.md). Own name, icon, and server: [branded builds](docs/branding.md).
 
 ## Contributing
 
-[Issues](https://github.com/zudl/PaperShot/issues) and pull requests are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). Security problems go [here](SECURITY.md).
+[Issues](https://github.com/zudl/PaperShot/issues) and pull requests welcome: [CONTRIBUTING.md](CONTRIBUTING.md). Security: [SECURITY.md](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE). Every package carries the notices of the libraries in it.
+[MIT](LICENSE). Packages carry notices for included libraries.

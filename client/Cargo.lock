@@ -1481,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "papershot-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "papershot-linux"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "cairo-rs",
  "gio",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "papershot-mac"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "block2",
  "dispatch2",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "papershot-win"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64",
  "ed25519-dalek",

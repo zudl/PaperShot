@@ -19,7 +19,6 @@ use crate::history::{Meta, now};
 use crate::keymap::Platform;
 use crate::library::{self, Place as Where, Thumbnail};
 use crate::recorder::Shell as _;
-use crate::saved::IN_USE;
 use crate::settings::{Format, Recording, window};
 use crate::surface::Effect;
 use crate::upload::account::Device;
@@ -100,6 +99,9 @@ impl writer::Shell for System {
         "a".into()
     }
     fn trash(path: &Path) -> io::Result<()> {
+        if REFUSES_TRASH.get() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         TRASHED.set(TRASHED.get() + 1);
         fs::remove_dir_all(path)
     }
@@ -156,6 +158,7 @@ thread_local! {
     static TRASHED: Cell<u8> = const { Cell::new(0) };
     static ID: Cell<u64> = const { Cell::new(0) };
     /// While a question is open.
+    static REFUSES_TRASH: Cell<bool> = const { Cell::new(false) };
     static MEANWHILE: Cell<Option<fn()>> = const { Cell::new(None) };
     static PENDING: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::default();
     static LIBRARY: RefCell<Option<OnLibrary>> = RefCell::default();
@@ -165,8 +168,9 @@ thread_local! {
     static ITEM: Cell<Option<Item>> = const { Cell::new(None) };
     static REVEALED: RefCell<Vec<PathBuf>> = RefCell::default();
     static ENTRIES: Cell<usize> = const { Cell::new(0) };
+    /// The answer to the dialog; without one it is canceled.
     static SAVE_TO: RefCell<Option<PathBuf>> = RefCell::default();
-    static FOLDERS: Cell<usize> = const { Cell::new(0) };
+    static DIALOGS: Cell<usize> = const { Cell::new(0) };
     static REFUSES: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -302,14 +306,16 @@ impl Shell for System {
     fn reveal(&self, files: Vec<PathBuf>) {
         REVEALED.replace(files);
     }
-    fn show_general(&self) {
-        FOLDERS.set(FOLDERS.get() + 1);
-    }
-    fn folder(&self, _: Media) -> Option<Folder> {
-        let path = SAVE_TO.with_borrow(Clone::clone)?;
-        Some(Folder {
-            path,
-            default: false,
+    fn show_general(&self) {}
+    fn ask_where(&self, _: Option<&Place<Self>>, wanted: &Wanted) -> Option<PathBuf> {
+        DIALOGS.set(DIALOGS.get() + 1);
+        if let Some(act) = MEANWHILE.take() {
+            act();
+        }
+        let answer = SAVE_TO.with_borrow(Clone::clone)?;
+        Some(match wanted {
+            Wanted::File(file) if answer.is_dir() => answer.join(file.file_name().unwrap()),
+            _ => answer,
         })
     }
     fn cancel(&self) {}
@@ -360,12 +366,6 @@ impl Shell for System {
         ENTRIES.set(history.items().len());
         let day = |_| (String::new(), String::new());
         library::entries(history, list, now(), day, |_| String::new())
-    }
-    fn publish(temp: &Path, to: &Path) -> io::Result<()> {
-        if to.exists() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        fs::rename(temp, to)
     }
 }
 
@@ -635,17 +635,42 @@ fn only_a_copy_puts_edits_on_the_clipboard() {
 }
 
 #[test]
-fn a_failed_save_is_told_in_its_window_or_asked_about_without_one() {
+fn the_window_of_a_recording_that_ends_under_save_as_opens_after_it() {
+    let mut test = Test::new();
+    test.capture();
+    let job = test.record();
+    test.finish(job);
+    let id = test.recording().0.borrow().revision().item;
+    test.captures.trimmers.get(id).unwrap().close();
+    let mut items = test.writer.history().unwrap().items().iter();
+    let film = items
+        .find(|item| item.meta.created_at == id)
+        .unwrap()
+        .clone();
+    let open = |captures: &Captures<System>| captures.trimmers.items().len();
+    PENDING.replace(Some(Box::new(move || {
+        System::with(|captures| {
+            captures.recorded(film.clone(), None, Some((film.clone(), None)));
+            assert_eq!(open(captures), 0);
+        });
+    })));
+    MEANWHILE.set(Some(|| PENDING.take().unwrap()()));
+    test.edit(6, Some(Output::Save));
+    assert_eq!((DIALOGS.take(), open(&test.captures)), (1, 1));
+}
+
+#[test]
+fn a_failed_save_is_told_in_its_window_or_by_the_app_without_one() {
     let mut test = Test::new();
     test.capture();
     let (revision, window) = test.window();
-    test.captures.saved(revision, Err("Not saved"));
-    assert!(test.says("Not saved"));
-    assert_eq!(FOLDERS.get(), 0);
+    test.captures.saved(revision, Err("Copy not saved"));
+    assert!(test.says("Copy not saved"));
+    assert!(TOLD.take().is_empty());
 
     window.close();
-    test.captures.saved(revision, Err("Not saved"));
-    assert_eq!((ASKED.take().len(), FOLDERS.get()), (1, 1));
+    test.captures.saved(revision, Err("Copy not saved"));
+    assert_eq!(TOLD.take(), ["Copy not saved"]);
 }
 
 fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -660,42 +685,87 @@ fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
-fn only_save_writes_to_the_folder_and_only_over_its_own_file() {
+fn save_as_writes_the_revision_of_the_press_where_the_person_says_and_nothing_when_canceled() {
     let folder = tempfile::tempdir().unwrap();
-    SAVE_TO.replace(Some(folder.path().into()));
-    let contents = || files(folder.path()).into_values().collect::<Vec<_>>();
+    let contents = || files(folder.path());
     let mut test = Test::new();
     let id = test.capture();
-    let item = test.root.path().join(id.to_string());
-    // Of the person.
-    fs::write(folder.path().join("a.png"), [40, 30]).unwrap();
-    test.edit(2, None);
-    assert_eq!(contents(), [[40, 30]]);
-
+    // Canceled.
     test.edit(3, Some(Output::Save));
-    test.edit(4, Some(Output::Save));
-    let ours = folder.path().join("a 2.png");
-    assert_eq!(fs::read(&ours).unwrap(), [4, 1]);
-    test.edit(5, None);
-    assert_eq!(contents(), [[4, 1], [40, 30]]);
-    // What was stored since is not what was saved.
-    test.order(6, Some(Output::Save));
-    test.order(7, None);
-    assert!(!test.captures.may_quit());
+    assert_eq!((DIALOGS.take(), contents().len()), (1, 0));
+    assert!(TOLD.take().is_empty() && test.captures.may_quit());
+
+    // Another edit is stored, one more is saved and the person quits while the dialog is open.
+    let theirs = folder.path().join("theirs.png");
+    fs::write(&theirs, "theirs").unwrap();
+    SAVE_TO.replace(Some(theirs.clone()));
+    test.order(4, Some(Output::Save));
+    assert!(!test.captures.may_quit(), "nothing has asked where yet");
     assert_eq!(TOLD.take().len(), 1);
     test.write();
-    assert_eq!(fs::read(&ours).unwrap(), [6, 1]);
-    assert!(test.captures.may_quit());
-    // Changed by the person, it is theirs.
-    fs::write(&ours, "theirs").unwrap();
-    test.edit(5, Some(Output::Save));
-    assert_eq!(fs::read(&ours).unwrap(), b"theirs");
-    assert_eq!(fs::read(folder.path().join("a 3.png")).unwrap(), [5, 1]);
+    assert_eq!(
+        (DIALOGS.take(), fs::read(&theirs).unwrap()),
+        (1, vec![4, 1])
+    );
+
+    let item = test.writer.history().unwrap().items()[0].clone();
+    let press = vec![(Revision::from(&item), item.snapshot().unwrap())];
+    test.edit(5, None);
+    MEANWHILE.replace(Some(|| {
+        System::with(|captures| {
+            assert!(captures.may_quit());
+            assert_eq!(captures.busy(false, false), Some(Busy::Saving));
+            captures.save(Vec::new(), Asker::Library);
+            assert_eq!(DIALOGS.get(), 1, "the next one waits");
+        });
+    }));
+    fs::write(&theirs, "theirs").unwrap();
+    test.captures.save(press, Asker::Capture);
+    test.write();
+    assert_eq!(DIALOGS.take(), 2);
+    assert_eq!(fs::read(&theirs).unwrap(), [4, 1], "the dialog has asked");
+    assert_eq!(contents().len(), 1);
+
+    // Without its extension it has another name, and that one was not asked about.
+    fs::write(folder.path().join("b.png"), "theirs").unwrap();
+    SAVE_TO.replace(Some(folder.path().join("b")));
+    test.edit(6, Some(Output::Save));
+    assert_eq!(contents()["b.png"], b"theirs");
+    // As one that comes after the answer.
+    let late = saved::Target::file(folder.path().join("c.png"), Path::new("a.png"));
+    fs::write(folder.path().join("c.png"), "theirs").unwrap();
+    let item = test.writer.history().unwrap().items()[0].clone();
+    let refused = saved::save(&item.snapshot().unwrap(), 9, &late).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(contents()["c.png"], b"theirs");
+    SAVE_TO.replace(Some(folder.path().join("d.png")));
+    test.edit(6, Some(Output::Save));
+    assert_eq!(contents()["d.png"], [6, 1]);
 
     test.captures.open_library();
     test.library(LibraryCommand::Delete(vec![id], vec![]));
-    assert!(!item.exists());
-    assert_eq!(files(folder.path()).len(), 3);
+    assert_eq!(contents().len(), 4, "and nothing half done");
+}
+
+#[test]
+fn several_are_saved_with_one_question_and_never_over_a_file() {
+    let folder = tempfile::tempdir().unwrap();
+    SAVE_TO.replace(Some(folder.path().into()));
+    fs::write(folder.path().join("a.png"), "theirs").unwrap();
+    let mut test = Test::new();
+    test.capture();
+    test.edit(2, None);
+    let edited = test.shown();
+    test.capture();
+    let revisions = vec![edited, test.shown()];
+    test.captures.open_library();
+    test.library(LibraryCommand::Save(revisions));
+    test.write();
+    assert_eq!((DIALOGS.take(), TOLD.take()), (1, vec![]));
+    let saved = files(folder.path());
+    assert_eq!(saved["a.png"], b"theirs");
+    assert_eq!(saved["a 2.png"], [2, 1]);
+    assert_eq!(saved["a 3.png"], [40, 30]);
 }
 
 #[test]
@@ -715,17 +785,6 @@ fn a_saved_file_is_shown_only_while_it_is_of_the_present_version() {
     fs::write(&file, [9, 9]).unwrap();
     assert_eq!(shown(3, None), None, "changed by the person");
     assert_eq!(shown(4, None), None);
-}
-
-#[test]
-fn a_file_in_use_is_told_without_the_settings() {
-    let mut test = Test::new();
-    test.capture();
-    let (revision, _) = test.window();
-    test.captures.saved(revision, Err("Not saved"));
-    assert!(test.says("Settings"));
-    test.captures.saved(revision, Err(IN_USE));
-    assert!(test.says(IN_USE) && !test.says("Settings"));
 }
 
 #[test]
@@ -940,8 +999,9 @@ fn an_edit_and_a_disconnect_do_not_hide_that_the_older_revision_may_be_online() 
     let (revision, host) = test.window();
     EDIT.with_borrow(|edit| edit[&revision.item](&host, EditorCommand::Edited));
     test.captures.account(&window::Command::Disconnect);
-    notice(Notice::Failed(target, Failure::MayBeOnline));
-    assert_eq!(TOLD.take(), ["Old upload may still be online."]);
+    let link = link(&target);
+    notice(Notice::Failed(target, Failure::MayBeOnline(link)));
+    assert!(ASKED.take()[0].starts_with("The link may still work."));
 }
 
 #[test]
@@ -1118,7 +1178,12 @@ fn a_link_from_before_an_edit_or_of_another_press_never_reaches_the_clipboard() 
     let id = ids[0];
     test.captures.look_up(
         move |history| {
-            let gone: Vec<_> = history.links(&[id]).cloned().collect();
+            let gone: Vec<_> = history
+                .items()
+                .iter()
+                .filter(|item| item.meta.created_at == id)
+                .flat_map(|item| item.meta.uploads.clone())
+                .collect();
             history.forget_links(&gone)
         },
         |_, gone| assert_eq!(gone.unwrap().len(), 1),
@@ -1428,7 +1493,7 @@ fn a_deletion_takes_the_windows_and_the_uploads_after_a_question() {
     assert_eq!(
         ASKED.take(),
         [
-            "Delete this capture? The local copy moves to the Trash. Files you saved elsewhere stay. \
+            "Delete this capture? The local copy moves to the Trash. Files saved elsewhere stay. \
              Uploads in progress will be canceled."
         ]
     );
@@ -1491,21 +1556,24 @@ fn the_copy_on_the_server_goes_only_when_chosen_and_is_not_called_deleted_before
     let (past, extended) = test.linked(|link| link.expires_at = 1);
 
     test.library(LibraryCommand::Delete(vec![kept], vec![]));
-    assert!(ASKED.take()[0].contains("a link that others can open"));
+    assert!(ASKED.take()[0].ends_with(
+        "Delete Local Copy: the link stays active.\nDelete Local and Cloud: the link is deleted permanently."
+    ));
     assert!(test.deletions().is_empty(), "here only");
 
     MORE.set(true);
     test.library(LibraryCommand::Delete(vec![past], vec![]));
     let asked = ASKED.take();
-    assert!(asked[0].contains("This capture was shared; the link may still work."));
-    assert!(!asked[0].contains("expire"));
+    assert!(asked[0].contains("Delete Local Copy: the link stays as it is."));
+    assert!(!asked[0].contains("active"));
     let [(links, done)] = <[_; 1]>::try_from(test.deletions()).ok().unwrap();
     assert_eq!(links, [extended]);
     done(Vec::new(), None);
     test.library(LibraryCommand::Delete(vec![gone, foreign], vec![]));
     let asked = ASKED.take();
-    assert!(asked[0].contains("All of them have links"));
-    assert!(asked[0].contains("links for shown@example.test on example.test stop working"));
+    assert!(asked[0].contains(
+        "Local and Cloud: links for shown@example.test on example.test are deleted permanently."
+    ));
     assert!(asked[0].contains("Links from another account or server stay."));
     assert_eq!(ENTRIES.get(), 0, "before the server answers");
     let [(links, done)] = <[_; 1]>::try_from(test.deletions()).ok().unwrap();
@@ -1823,4 +1891,160 @@ fn an_upload_asked_for_is_waited_for_before_it_is_in_the_queue() {
     assert_eq!(test.captures.busy(false, false), Some(Busy::Uploading));
     published(target.clone());
     assert_eq!(test.captures.busy(false, false), None);
+}
+
+impl Test {
+    /// The button in the window of the capture `id`.
+    fn delete_in_window(&mut self, id: u64) -> bool {
+        let place = self.captures.place(id).unwrap();
+        match &place {
+            Place::Editor(editor) => {
+                self.captures
+                    .edited(editor, id, &blank(FRAME), 1.0, EditorCommand::Delete)
+            }
+            Place::Trim(trim) => self.captures.trimmed(trim, id, trim::Command::Delete),
+        }
+        self.write();
+        !place.is_open()
+    }
+
+    fn has(&mut self, id: u64) -> bool {
+        let mut items = self.writer.history().unwrap().items().iter();
+        items.any(|item| item.meta.created_at == id)
+    }
+}
+
+#[test]
+fn the_first_window_deletes_the_capture_and_its_links_without_a_question() {
+    let mut test = Test::new();
+    let id = test.capture();
+    assert!(test.delete_in_window(id) && !test.has(id));
+    assert_eq!(paste(), Board::Image(vec![40, 30]));
+
+    let (id, link) = test.linked(|_| {});
+    assert!(test.delete_in_window(id) && !test.has(id));
+    let [(links, done)] = <[_; 1]>::try_from(test.deletions()).ok().unwrap();
+    assert_eq!(links, std::slice::from_ref(&link));
+    assert!(ASKED.take().is_empty() && TOLD.take().is_empty());
+    assert_eq!(paste(), text(URL));
+    // The server cannot be reached.
+    done(links, Some(Failure::Network));
+    assert!(ASKED.take()[0].starts_with("The link may still work."));
+    assert_eq!(test.deletions().len(), 1, "tried again");
+
+    // Of an account that is not here.
+    let (id, _) = test.linked(|link| link.account = "other@example.test".into());
+    assert!(test.delete_in_window(id));
+    assert!(test.deletions().is_empty() && ASKED.take().is_empty());
+    assert_eq!(TOLD.take(), ["A link still works."]);
+
+    let job = test.record();
+    test.finish(job);
+    let id = test.recording().0.borrow().revision().item;
+    assert!(test.delete_in_window(id) && !test.has(id));
+    assert!(ASKED.take().is_empty());
+}
+
+#[test]
+fn a_window_opened_again_asks_before_it_deletes() {
+    let mut test = Test::new();
+    for linked in [false, true] {
+        let id = if linked {
+            test.linked(|_| {}).0
+        } else {
+            test.capture()
+        };
+        test.captures.place(id).unwrap().close();
+        test.captures.open_editor(Some(id));
+        test.write();
+        ANSWER.set(false);
+        MORE.set(false);
+        assert!(!test.delete_in_window(id) && test.has(id));
+        assert!(ASKED.take()[0].starts_with("Delete this capture?"));
+        ANSWER.set(true);
+        MORE.set(true);
+        assert!(test.delete_in_window(id) && !test.has(id));
+        assert_eq!(ASKED.take().len(), 1);
+        assert_eq!(test.deletions().len(), usize::from(linked));
+    }
+}
+
+#[test]
+fn an_upload_that_arrives_after_its_capture_was_deleted_goes_too() {
+    let mut test = Test::new();
+    let target = test.upload();
+    let id = test.shown().item;
+    // In the history, and not told of yet.
+    kept(&target, &link(&target));
+    assert!(test.delete_in_window(id));
+    notice(Notice::LinkReady(target.clone(), link(&target)));
+    let [(links, _)] = <[_; 1]>::try_from(test.deletions()).ok().unwrap();
+    assert_eq!(links[0].public_id, link(&target).public_id);
+    assert!(TOLD.take().is_empty() && ASKED.take().is_empty());
+}
+
+#[test]
+fn a_window_stays_when_the_trash_refuses() {
+    let mut test = Test::new();
+    let (id, link) = test.linked(|_| {});
+    REFUSES_TRASH.set(true);
+    let editor = test.window().1;
+    assert!(!test.delete_in_window(id) && test.has(id));
+    assert!(test.says("Could not delete") && !test.says("Try Again"));
+    assert!(editor.0.borrow().deletes());
+
+    test.captures.open_library();
+    MORE.set(true);
+    test.library(LibraryCommand::Delete(vec![id], vec![]));
+    assert!(test.has(id) && test.deletions().is_empty());
+    let kept = &test.writer.history().unwrap().items()[0];
+    assert_eq!(kept.meta.uploads, [link]);
+}
+
+#[test]
+fn who_connects_under_the_question_loses_no_link() {
+    let mut test = Test::new();
+    let (id, _) = test.linked(|link| link.account = "other@example.test".into());
+    test.captures.place(id).unwrap().close();
+    test.captures.open_editor(Some(id));
+    test.write();
+    ANSWER.set(true);
+    MEANWHILE.set(Some(|| {
+        System::with(|captures| {
+            let mut other = device();
+            other.account_id = "other@example.test".into();
+            captures.account(&window::Command::Disconnect);
+            captures.account(&window::Command::Connect);
+            captures.heard(flow::Event::Connected(1, Ok((other, SERVER_A.into()))));
+        });
+    }));
+    assert!(test.delete_in_window(id) && !test.has(id));
+    let owner = test.captures.uploads.borrow().owner();
+    assert_eq!(owner.unwrap().account, "other@example.test");
+    assert!(test.deletions().is_empty());
+}
+
+#[test]
+fn a_capture_is_not_deleted_under_its_save_as() {
+    let mut test = Test::new();
+    test.capture();
+    let deletes = |test: &Test| test.window().1.0.borrow().deletes();
+    MEANWHILE.set(Some(|| {
+        System::with(|captures| {
+            let id = captures.editors.items()[0];
+            assert!(!captures.editors.get(id).unwrap().0.borrow().deletes());
+        });
+    }));
+    test.edit(6, Some(Output::Save));
+    assert_eq!(DIALOGS.take(), 1);
+    assert!(deletes(&test), "canceled");
+
+    let folder = tempfile::tempdir().unwrap();
+    SAVE_TO.replace(Some(folder.path().join("a.png")));
+    test.edit(7, Some(Output::Save));
+    // The answer of the thread that writes does not arrive here.
+    assert!(!deletes(&test));
+    let shown = test.shown();
+    test.captures.exported(&vec![(shown, PathBuf::new())]);
+    assert!(deletes(&test), "written");
 }

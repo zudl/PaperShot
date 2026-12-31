@@ -741,3 +741,20 @@ fn a_failed_save_stays_beside_the_upload_and_escape_ends_a_typed_size_first() {
     let escaped = test.key(Key::Escape, NONE);
     assert!(test.0.title.slip.status().is_none() && !escaped.contains(&Effect::Close));
 }
+
+#[test]
+fn marks_are_not_stored_for_a_deletion_but_again_when_it_was_canceled() {
+    let mut test = Test::new();
+    test.draw();
+    let trash = test.0.title.trash();
+    test.press(trash);
+    let asked = test.release(trash);
+    assert!(asked.contains(&Effect::Command(Command::Delete)));
+    assert_eq!(stored(&test.send(Event::Focus(false))), None);
+    test.press(trash);
+    let again = test.release(trash);
+    assert!(!again.contains(&Effect::Command(Command::Delete)));
+    test.0.stays(None);
+    assert!(test.0.deletes());
+    assert_eq!(stored(&test.send(Event::Focus(false))), Some((1, None)));
+}

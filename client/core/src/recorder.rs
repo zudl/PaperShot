@@ -353,7 +353,7 @@ pub struct Job<S: Shell> {
     _done: Sender<()>,
 }
 
-const KEPT: &str = "What was recorded has been saved.";
+const KEPT: &str = "Saved to the Library.";
 const LATER: &str = concat!(
     "The unfinished file was kept, and ",
     env!("APP_NAME"),

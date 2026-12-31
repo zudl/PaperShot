@@ -1,5 +1,4 @@
-//! Save: the file of a capture in the folder of the person. Only a press writes there, and it
-//! replaces nothing but what the last one wrote.
+//! Save As…: the file of a capture where the person wants it. Only that writes there.
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -10,11 +9,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::brand;
-use crate::captures::Shell;
 use crate::history::{Item, write_atomic};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Which folder of the system the first dialog begins in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Media {
     Picture,
     /// GIFs too.
@@ -30,12 +28,50 @@ impl Media {
     }
 }
 
+/// What the dialog asks for.
+pub enum Wanted<'a> {
+    /// A name and a folder for this one: its name is the first proposal, its extension is fixed.
+    File(&'a Path),
+    /// A folder for so many.
+    Folder(usize),
+}
+
+impl Wanted<'_> {
+    pub fn media(&self) -> Media {
+        match self {
+            Self::File(file) => Media::of(file),
+            Self::Folder(_) => Media::Picture,
+        }
+    }
+}
+
+/// The answer to `Wanted`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Folder {
-    pub path: PathBuf,
-    /// Ours in a folder of the system, made with the first file. A chosen one is never made: absent,
-    /// its disk is away, and a folder in its place would hide the files.
-    pub default: bool,
+pub(crate) enum Target {
+    /// `replaces`: it was there at the answer, so the dialog has asked.
+    File { path: PathBuf, replaces: bool },
+    /// Nothing there is replaced.
+    Folder(PathBuf),
+}
+
+impl Target {
+    /// Right after the answer to `Wanted::File`, for a file of the kind of `file`.
+    pub fn file(path: PathBuf, file: &Path) -> Self {
+        let kind = file.extension().unwrap_or_default();
+        let own = path.extension();
+        if own.is_some_and(|own| own.eq_ignore_ascii_case(kind)) {
+            let replaces = fs::symlink_metadata(&path).is_ok();
+            return Self::File { path, replaces };
+        }
+        // Under this name the dialog has asked nothing.
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".");
+        name.push(kind);
+        Self::File {
+            path: path.with_file_name(name),
+            replaces: false,
+        }
+    }
 }
 
 /// A file as we wrote it: with other contents it is of the person.
@@ -48,27 +84,17 @@ struct Saved {
 
 impl Saved {
     fn read(path: PathBuf, file: &Path) -> io::Result<Self> {
-        Self::of(path, File::open(file)?)
-    }
-
-    fn of(path: PathBuf, mut contents: impl io::Read) -> io::Result<Self> {
         let mut hash = Sha256::new();
-        let size = io::copy(&mut contents, &mut hash)?;
+        let size = io::copy(&mut File::open(file)?, &mut hash)?;
         let sha256 = format!("{:x}", hash.finalize());
         Ok(Self { path, size, sha256 })
     }
 
     /// `false`: changed, moved or deleted by the person, or its disk is away.
-    fn is_ours(&self) -> io::Result<bool> {
-        match fs::symlink_metadata(&self.path) {
-            Ok(there) if there.is_file() && there.len() == self.size => {
-                let there = Self::read(self.path.clone(), &self.path).map_err(in_use)?;
-                Ok(there == *self)
-            }
-            Ok(_) => Ok(false),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
+    fn is_ours(&self) -> bool {
+        let there = fs::symlink_metadata(&self.path);
+        there.is_ok_and(|there| there.is_file() && there.len() == self.size)
+            && Self::read(self.path.clone(), &self.path).is_ok_and(|there| there == *self)
     }
 }
 
@@ -86,7 +112,7 @@ fn in_use(error: io::Error) -> io::Error {
     }
 }
 
-/// Another program often lets go of a file in a moment.
+/// On Windows a scanner or an indexer holds a new file for a moment.
 fn patiently<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for _ in 0..5 {
         match act() {
@@ -97,20 +123,6 @@ fn patiently<T>(mut act: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         }
     }
     act()
-}
-
-/// Puts `temp`, which is in the same folder, in the place of `last`.
-fn replace(temp: &Path, last: &Saved) -> io::Result<()> {
-    patiently(|| {
-        if !last.is_ours()? {
-            return Err(ErrorKind::AlreadyExists.into());
-        }
-        fs::rename(temp, &last.path).map_err(|error| match error.kind() {
-            // The folder takes files: it is this one.
-            ErrorKind::PermissionDenied => ErrorKind::ResourceBusy.into(),
-            _ => in_use(error),
-        })
-    })
 }
 
 fn numbered(file: &Path, number: u32) -> PathBuf {
@@ -127,7 +139,7 @@ fn numbered(file: &Path, number: u32) -> PathBuf {
     numbered.into()
 }
 
-/// `export.json` beside `meta.json`.
+/// `export.json` beside `meta.json`: for showing the file again.
 #[derive(Serialize, Deserialize)]
 struct Export {
     /// The output revision in `file`.
@@ -139,103 +151,88 @@ const EXPORT: &str = "export.json";
 
 /// Of what `item` shows, unless the person has changed, moved or deleted it.
 pub(crate) fn current(item: &Item) -> Option<PathBuf> {
-    let last = last(item.directory()?).ok()??;
-    (last.rev == item.meta.output_rev).then_some(last.file.path)
-}
-
-/// `None`: there is none of ours.
-fn last(item: &Path) -> io::Result<Option<Export>> {
-    let bytes = fs::read(item.join(EXPORT)).ok();
-    let last = bytes.and_then(|bytes| serde_json::from_slice::<Export>(&bytes).ok());
-    match last {
-        Some(last) if patiently(|| last.file.is_ours())? => Ok(Some(last)),
-        _ => Ok(None),
-    }
+    let bytes = fs::read(item.directory()?.join(EXPORT)).ok()?;
+    let last = serde_json::from_slice::<Export>(&bytes).ok()?;
+    (last.rev == item.meta.output_rev && last.file.is_ours()).then_some(last.file.path)
 }
 
 /// `snapshot` is `<item>/<folder>/<name>`, of the output revision `rev`. Their disk may be slow: not
 /// on the main thread.
-pub(crate) fn save<S: Shell>(
-    snapshot: &Path,
-    rev: u64,
-    folder: Option<Folder>,
-) -> io::Result<PathBuf> {
+pub(crate) fn save(snapshot: &Path, rev: u64, target: &Target) -> io::Result<PathBuf> {
     let item = snapshot.ancestors().nth(2).ok_or(ErrorKind::NotFound)?;
-    let last = last(item)?;
-    if let Some(last) = &last
-        && last.rev >= rev
-    {
-        return Ok(last.file.path.clone());
-    }
-    let path = match &last {
-        Some(last) => last.file.path.clone(),
-        None => new_name(&folder.ok_or(ErrorKind::NotFound)?, snapshot)?,
+    let folder = match target {
+        Target::File { path, .. } => path.parent().unwrap_or(path),
+        Target::Folder(folder) => folder,
     };
-    let temp = temporary(path.parent().unwrap_or(&path))?;
-    let file = Saved::read(path, snapshot)?;
+    let temp = temporary(folder)?;
     let write = || {
         // A clone on APFS.
         fs::copy(snapshot, &temp)?;
         // Windows flushes only a writable handle.
         File::options().write(true).open(&temp)?.sync_all()?;
-        match &last {
-            Some(last) => replace(&temp, &last.file),
-            None => S::publish(&temp, &file.path),
+        match target {
+            Target::File { path, replaces } => {
+                if *replaces {
+                    put(&temp, path)?;
+                } else {
+                    publish(&temp, path)?;
+                }
+                Ok(path.clone())
+            }
+            Target::Folder(folder) => {
+                let mut names = (1..).map(|number| folder.join(numbered(snapshot, number)));
+                loop {
+                    let path = names.next().expect("endless");
+                    match publish(&temp, &path) {
+                        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                        done => return done.map(|()| path),
+                    }
+                }
+            }
         }
     };
-    write().inspect_err(|_| {
+    let path = write().inspect_err(|_: &io::Error| {
         let _ = fs::remove_file(&temp);
     })?;
-    let path = file.path.clone();
-    // Not noted, the file is of the person: the next Save makes another.
-    let note = serde_json::to_vec(&Export { rev, file })?;
-    let _ = write_atomic(&item.join(EXPORT), &note);
+    // Not noted, it is only not found again.
+    if let Ok(file) = Saved::read(path.clone(), snapshot)
+        && let Ok(note) = serde_json::to_vec(&Export { rev, file })
+    {
+        let _ = write_atomic(&item.join(EXPORT), &note);
+    }
     Ok(path)
 }
 
-fn new_name(folder: &Folder, file: &Path) -> io::Result<PathBuf> {
-    if folder.default && !folder.path.is_dir() {
-        fs::create_dir(&folder.path)?;
-    }
-    if !folder.path.is_dir() {
-        return Err(ErrorKind::NotFound.into());
-    }
-    let names = (1..).map(|number| folder.path.join(numbered(file, number)));
-    let mut free = names.filter(|path| fs::symlink_metadata(path).is_err());
-    Ok(free.next().expect("endless"))
+/// Never over a file: the name is taken first, by an empty one of ours. A rename that replaces
+/// nothing does not exist on every disk, this does.
+fn publish(temp: &Path, path: &Path) -> io::Result<()> {
+    File::create_new(path)?;
+    put(temp, path).inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
 }
 
-/// Whether files can be written there. The system may ask the user.
-pub fn try_out(folder: &Path) -> io::Result<()> {
-    let temp = temporary(folder)?;
-    File::create_new(&temp)?;
-    fs::remove_file(temp)
+/// Puts `temp`, which is in the same folder, in the place of `path`.
+fn put(temp: &Path, path: &Path) -> io::Result<()> {
+    patiently(|| {
+        fs::rename(temp, path).map_err(|error| match error.kind() {
+            // The folder takes files: it is this one.
+            ErrorKind::PermissionDenied => ErrorKind::ResourceBusy.into(),
+            _ => in_use(error),
+        })
+    })
 }
-
-/// The settings do not help.
-pub const IN_USE: &str = "Not saved: file in use";
 
 pub fn why_not(error: &io::Error) -> &'static str {
     match error.kind() {
-        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "Not saved: disk full",
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "Copy not saved: disk full",
         ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
-            "Not saved: no access to folder"
+            "Copy not saved: no folder access"
         }
-        ErrorKind::ResourceBusy => IN_USE,
-        ErrorKind::NotFound | ErrorKind::NotADirectory => "Not saved: folder not found",
-        _ => "Not saved",
-    }
-}
-
-pub fn default_in(media: &Path) -> PathBuf {
-    media.join(brand::NAME)
-}
-
-pub fn shown(path: &Path, home: Option<&Path>) -> String {
-    match home.and_then(|home| path.strip_prefix(home).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => Path::new("~").join(rest).display().to_string(),
-        None => path.display().to_string(),
+        ErrorKind::AlreadyExists => "Copy not saved: file exists",
+        ErrorKind::ResourceBusy => "Copy not saved: file in use",
+        ErrorKind::NotFound | ErrorKind::NotADirectory => "Copy not saved: folder not found",
+        _ => "Copy not saved",
     }
 }
 
@@ -259,6 +256,6 @@ mod tests {
             })
         };
         assert_eq!(act(2).unwrap(), 3);
-        assert_eq!(why_not(&act(9).unwrap_err()), IN_USE);
+        assert_eq!(why_not(&act(9).unwrap_err()), "Copy not saved: file in use");
     }
 }

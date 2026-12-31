@@ -1,20 +1,12 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::thread;
-
-use glib::MainLoop;
-use glib::VariantDict;
-use glib::variant::ToVariant;
 
 use papershot_core::captures::Busy;
 use papershot_core::event::Key;
 use papershot_core::geometry::Size;
 use papershot_core::history::writer::Shell as _;
 use papershot_core::keymap::{ACTIONS, Action, Binding, Platform};
-use papershot_core::saved::Media;
 use papershot_core::settings::{self, window};
 use papershot_core::surface::{Effect, Window as _};
 use papershot_core::update::Act;
@@ -27,7 +19,7 @@ use crate::editor::placed;
 use crate::host::{self, Host, Kind};
 use crate::shortcuts::Hotkey;
 use crate::writer::System;
-use crate::{bus, instance, login, media, shortcuts, update};
+use crate::{instance, login, media, shortcuts, update};
 
 pub(super) type State = settings::State<Shell>;
 
@@ -95,26 +87,6 @@ impl settings::Shell for Shell {
         crate::library::moment(ms)
     }
 
-    fn media(&self, kind: Media) -> Option<PathBuf> {
-        glib::user_special_dir(match kind {
-            Media::Picture => glib::UserDirectory::Pictures,
-            Media::Video => glib::UserDirectory::Videos,
-        })
-    }
-
-    fn choose_folder(&self, kind: Media, at: &Path) -> Option<PathBuf> {
-        let mut chosen = None;
-        with(|app| {
-            if app.asking.replace(true) {
-                return;
-            }
-            chosen = choose_folder(self.window(), kind, at);
-            app.asking.set(false);
-            app.present_waiting();
-        });
-        chosen
-    }
-
     fn update(&self, change: impl FnOnce(&mut window::Window) -> Vec<Effect<window::Command>>) {
         let window = self.preferences.borrow().clone();
         if let Some(window) = window {
@@ -154,50 +126,6 @@ impl flow::Shell for System {
 
 fn sign_ins() -> SignIns {
     SignIns::new(&instance::data(), |_| {})
-}
-
-/// Of the portal, which every desktop fills with its own dialog. Runs the main loop until then.
-fn choose_folder(owner: Option<host::WindowId>, kind: Media, at: &Path) -> Option<PathBuf> {
-    let title = match kind {
-        Media::Picture => "Folder for saved pictures",
-        Media::Video => "Folder for saved videos",
-    };
-    let owner = owner.map_or_else(String::new, |window| format!("x11:{window:x}"));
-    let mut folder = at.as_os_str().as_bytes().to_vec();
-    folder.push(0);
-    let waits = MainLoop::new(None, false);
-    // Outer: whether there is an answer.
-    let chosen = Rc::new(Cell::new(None::<Option<PathBuf>>));
-    let (done, answer) = (waits.clone(), chosen.clone());
-    bus::request(
-        ("org.freedesktop.portal.FileChooser", "OpenFile"),
-        |token| {
-            let options = VariantDict::new(None);
-            options.insert("handle_token", token);
-            options.insert("directory", true);
-            options.insert("modal", true);
-            options.insert("current_folder", folder);
-            (owner, title, options).to_variant()
-        },
-        move |answered| {
-            let uris = answered.and_then(|results| {
-                let uris = results.lookup::<Vec<String>>("uris");
-                uris.map_err(io::Error::other)
-            });
-            let path = uris.ok().flatten().and_then(|uris| {
-                let (path, _) = glib::filename_from_uri(uris.first()?).ok()?;
-                Some(path)
-            });
-            answer.set(Some(path));
-            done.quit();
-        },
-    );
-    // One that failed at once has answered already, and nothing would end the loop.
-    let at_once = chosen.take();
-    at_once.unwrap_or_else(|| {
-        waits.run();
-        chosen.take().flatten()
-    })
 }
 
 impl App {

@@ -11,7 +11,6 @@ use std::thread;
 use std::time::Duration;
 
 use glib::MainLoop;
-use papershot_core::brand::NAME;
 use papershot_core::canvas::Image;
 use papershot_core::captures::{Busy, Captures, QUIT_TIMEOUT};
 use papershot_core::document::{Document, whole};
@@ -62,6 +61,10 @@ pub struct App {
     microphone: RefCell<Option<String>>,
     history: PathBuf,
     asking: Cell<bool>,
+    /// Of the dialog of Save As…, while it is open: quitting ends it.
+    dialog: RefCell<Option<MainLoop>>,
+    /// Asked for under it.
+    quits: Cell<bool>,
     waiting: RefCell<Vec<Dialog>>,
     ends: MainLoop,
 }
@@ -102,7 +105,7 @@ pub fn run() -> io::Result<()> {
             // The session ends: nobody can answer a question any more.
             with(|app| {
                 app.captures.saved_all(QUIT_TIMEOUT);
-                app.ends.quit();
+                app.end();
             });
             glib::ControlFlow::Continue
         });
@@ -177,6 +180,8 @@ impl App {
             microphone: RefCell::default(),
             history,
             asking: Cell::default(),
+            dialog: RefCell::default(),
+            quits: Cell::default(),
             waiting: RefCell::default(),
             ends,
         });
@@ -526,10 +531,22 @@ impl App {
         self.captures.busy(choosing, self.settings.unconfirmed())
     }
 
+    /// Under the dialog of Save As… after it: a question of ours needs it gone.
     fn quit(&self) {
-        if self.captures.may_quit() && self.captures.saved_all(QUIT_TIMEOUT) {
-            self.ends.quit();
+        if let Some(dialog) = &*self.dialog.borrow() {
+            self.quits.set(true);
+            return dialog.quit();
         }
+        if self.captures.may_quit() && self.captures.saved_all(QUIT_TIMEOUT) {
+            self.end();
+        }
+    }
+
+    fn end(&self) {
+        if let Some(dialog) = self.dialog.take() {
+            dialog.quit();
+        }
+        self.ends.quit();
     }
 }
 
@@ -537,7 +554,8 @@ impl App {
 fn menu() -> Vec<Line> {
     let mut lines = Vec::new();
     with(|app| {
-        if app.asking.get() {
+        let placing = app.captures.is_placing();
+        if app.asking.get() && !placing {
             return;
         }
         let item = |title: String, enabled, keys, chosen: Rc<dyn Fn()>| Line::Item {
@@ -546,6 +564,10 @@ fn menu() -> Vec<Line> {
             keys,
             chosen,
         };
+        let quit = item("Quit".into(), true, Vec::new(), Rc::new(|| with(App::quit)));
+        if placing {
+            return lines.push(quit);
+        }
         let recording = app.captures.recording.borrow().running().is_some();
         let area = app.captures.previous.get().is_some();
         let keymap = app.settings.keymap();
@@ -581,13 +603,7 @@ fn menu() -> Vec<Line> {
             Vec::new(),
             Rc::new(settings),
         ));
-        let quit = || with(App::quit);
-        lines.push(item(
-            format!("Quit {NAME}"),
-            true,
-            Vec::new(),
-            Rc::new(quit),
-        ));
+        lines.push(quit);
     });
     lines
 }

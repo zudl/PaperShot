@@ -18,6 +18,7 @@ use crate::editor::trim::Range;
 use crate::geometry::{PixelRect, PixelSize};
 use crate::library::Thumbnail;
 use crate::upload::Save;
+use crate::upload::Upload;
 
 /// What the writer asks of the system. `scale`: pixels per point.
 pub trait Shell: 'static {
@@ -187,10 +188,15 @@ pub enum Order<S: Shell> {
     Trim(Trim),
     Retention(u16),
     Library(LibraryOrder),
-    Delete(Vec<u64>, Deleted),
+    /// `None`: every link stays.
+    Delete(Vec<u64>, Option<Mine>, Deleted),
 }
 
-type Deleted = Box<dyn FnOnce(io::Result<()>) + Send>;
+/// Of the links that go with an item.
+pub type Mine = Box<dyn Fn(&Upload) -> bool + Send>;
+
+/// Gets the links of the items that are gone.
+type Deleted = Box<dyn FnOnce(io::Result<()>, Vec<Upload>) + Send>;
 
 /// Whether everything ordered so far was written; `None`: not known in time. A failure since the
 /// last call counts even when it was shown: one still in the queue looks the same.
@@ -285,14 +291,16 @@ impl<S: Shell> Writer<S> {
                 }
             }
             Order::Library(act) => act(&mut self.history),
-            Order::Delete(ids, done) => {
-                let mut result = Ok(());
+            Order::Delete(ids, mine, done) => {
+                let mine = mine.unwrap_or_else(|| Box::new(|_| false));
+                let (mut result, mut links) = (Ok(()), Vec::new());
                 for id in ids {
-                    if let Err(error) = self.history().and_then(|all| all.delete(id)) {
-                        result = Err(error);
+                    match self.history().and_then(|all| all.delete_with(id, &*mine)) {
+                        Ok(gone) => links.extend(gone),
+                        Err(error) => result = Err(error),
                     }
                 }
-                self.shell.post(move || done(result));
+                self.shell.post(move || done(result, links));
             }
         }
     }

@@ -1,13 +1,12 @@
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use papershot_core::brand::FOLDER;
 use papershot_core::captures::Busy;
 use papershot_core::event::Key;
 use papershot_core::geometry::Size;
 use papershot_core::keymap::{ACTIONS, Action, Binding, Platform};
-use papershot_core::saved::Media;
 use papershot_core::settings::{self, window};
 use papershot_core::surface::{Effect, Window as _};
 use papershot_core::update::Act;
@@ -170,23 +169,6 @@ impl settings::Shell for Shell {
         crate::library::moment(ms)
     }
 
-    fn media(&self, kind: Media) -> Option<PathBuf> {
-        known_folder(match kind {
-            Media::Picture => &FOLDERID_Pictures,
-            Media::Video => &FOLDERID_Videos,
-        })
-    }
-
-    fn choose_folder(&self, kind: Media, at: &Path) -> Option<PathBuf> {
-        let preferences = self.preferences.borrow().clone();
-        let owner = preferences.and_then(|host| host.window());
-        let chosen = choose_folder(owner.unwrap_or(self.window), kind, at);
-        chosen.unwrap_or_else(|error| {
-            super::fail(self.window, "Could not choose a folder.", &error.message());
-            None
-        })
-    }
-
     fn update(&self, change: impl FnOnce(&mut window::Window) -> Vec<Effect<window::Command>>) {
         let window = self.preferences.borrow().clone();
         if let Some(window) = window {
@@ -206,30 +188,6 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
         let text = path.to_string();
         CoTaskMemFree(Some(path.as_ptr().cast()));
         Some(text.ok()?.into())
-    }
-}
-
-/// `None`: the user chose nothing.
-fn choose_folder(owner: HWND, kind: Media, at: &Path) -> Result<Option<PathBuf>> {
-    unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-        dialog.SetTitle(match kind {
-            Media::Picture => w!("Folder for saved pictures"),
-            Media::Video => w!("Folder for saved videos"),
-        })?;
-        if let Ok(at) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(at), None) {
-            dialog.SetFolder(&at)?;
-        }
-        match dialog.Show(Some(owner)) {
-            Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
-            result => result?,
-        }
-        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let chosen = path.to_string();
-        CoTaskMemFree(Some(path.as_ptr().cast()));
-        Ok(Some(chosen?.into()))
     }
 }
 

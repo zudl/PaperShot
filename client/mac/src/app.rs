@@ -20,11 +20,12 @@ use objc2_app_kit::{
     NSStatusItem, NSVariableStatusItemLength, NSWindow,
 };
 use objc2_foundation::{
-    NSArray, NSData, NSNotification, NSObject, NSObjectProtocol, NSRect, NSString, NSURL, ns_string,
+    NSArray, NSData, NSNotification, NSObject, NSObjectProtocol, NSRect, NSRunLoop, NSString,
+    NSURL, ns_string,
 };
 use papershot_core::brand::{FOLDER, NAME};
 use papershot_core::canvas::{Image, TextMeasure};
-use papershot_core::captures::{self, Answer, Busy, Captures, QUIT_TIMEOUT, Question};
+use papershot_core::captures::{self, Answer, Busy, Captures, Place, QUIT_TIMEOUT, Question};
 use papershot_core::cloud::List;
 use papershot_core::document::{Document, whole};
 use papershot_core::editor::trim::{Command as TrimCommand, Store, Trim};
@@ -37,7 +38,7 @@ use papershot_core::keymap::{ACTIONS, Action, Binding, DISCARD, MENU, key_label}
 use papershot_core::library::{Command as LibraryCommand, Entry, Library};
 use papershot_core::overlay::{Command, Overlay, escape};
 use papershot_core::recorder::{self as lifecycle, Command as RecorderCommand, Job, Plan};
-use papershot_core::saved::{Folder, Media};
+use papershot_core::saved::Wanted;
 use papershot_core::settings::Format;
 use papershot_core::settings::window::{Account, Command as SettingsCommand};
 use papershot_core::surface::{Clip, Surface};
@@ -56,6 +57,7 @@ use crate::hotkeys::{self, Hotkey};
 use crate::library;
 use crate::overlay::Selection;
 use crate::recorder::{self, Access, Front, Input, Recording, Stage};
+use crate::save_panel;
 use crate::settings;
 use crate::trim;
 use crate::update;
@@ -88,6 +90,8 @@ struct App {
     escape: RefCell<Option<Hotkey>>,
     stage: RefCell<Option<Stage>>,
     waiting: RefCell<Vec<Box<dyn FnOnce() + Send>>>,
+    /// The dialog of Save As… is open.
+    asking: Cell<bool>,
     update_item: Retained<NSMenuItem>,
     restarts: Cell<bool>,
 }
@@ -166,7 +170,8 @@ define_class!(
             with(|app| {
                 if let Some((action, _)) = app.action_items.iter().find(|(_, own)| &**own == item) {
                     let area = app.captures.previous.get().is_some();
-                    enabled = action.is_enabled(area, || has_captures(&app.history));
+                    enabled =
+                        app.takes(action) && action.is_enabled(area, || has_captures(&app.history));
                 } else if &*app.update_item == item {
                     enabled = app.show_update();
                 }
@@ -309,12 +314,7 @@ pub fn run() {
         ns_string!(","),
     );
     unsafe { settings_item.setTarget(Some(&target)) };
-    add_item(
-        &menu,
-        ns_string!(concat!("Quit ", env!("APP_NAME"))),
-        sel!(terminate:),
-        ns_string!("q"),
-    );
+    add_item(&menu, ns_string!("Quit"), sel!(terminate:), ns_string!("q"));
 
     app.setMainMenu(Some(&main_menu(mtm, &target)));
 
@@ -340,6 +340,7 @@ pub fn run() {
         escape: RefCell::default(),
         stage: RefCell::default(),
         waiting: RefCell::default(),
+        asking: Cell::default(),
         update_item,
         restarts: Cell::default(),
     };
@@ -461,7 +462,10 @@ fn pressed(id: u32) {
                 Some(host) => escape(&host, &CoreText),
                 None => app.cancel(),
             }
-        } else if let Some(act) = ACTIONS.get(id as usize).and_then(handler) {
+        } else if let Some(action) = ACTIONS.get(id as usize)
+            && app.takes(action)
+            && let Some(act) = handler(action)
+        {
             act(app);
         }
     });
@@ -518,6 +522,13 @@ fn restart() -> bool {
 }
 
 impl App {
+    /// What would come over the dialog of Save As… waits for the person; a recording ends.
+    fn takes(&self, action: &Action) -> bool {
+        let ends =
+            || action.id == "record.toggle" && self.captures.recording.borrow().running().is_some();
+        !self.asking.get() || ends()
+    }
+
     fn busy(&self) -> Option<Busy> {
         let choosing = self.selection.borrow().is_some() || self.stage.borrow().is_some();
         self.captures.busy(choosing, self.settings.unconfirmed())
@@ -928,8 +939,7 @@ impl App {
                     &Question {
                         title: "The microphone is off.".into(),
                         details: format!(
-                            "To record audio, allow {NAME} to use your microphone, then turn it \
-                             on again."
+                            "Allow {NAME} to use the microphone, then turn it on again."
                         ),
                         act: "Open System Settings",
                         more: None,
@@ -969,7 +979,7 @@ impl App {
         drop(selection);
         changed(&System);
         for dialog in self.waiting.take() {
-            DispatchQueue::main().exec_async(move || present(dialog));
+            soon(move || present(dialog));
         }
     }
 }
@@ -1070,10 +1080,13 @@ impl captures::Shell for System {
             .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&files));
     }
 
-    fn folder(&self, kind: Media) -> Option<Folder> {
-        let mut folder = None;
-        with(|app| folder = app.settings.folder(kind));
-        folder
+    fn ask_where(&self, _: Option<&Place<Self>>, wanted: &Wanted) -> Option<PathBuf> {
+        let mtm = MainThreadMarker::new()?;
+        front::activate(&NSApplication::sharedApplication(mtm));
+        with(|app| app.asking.set(true));
+        let chosen = save_panel::ask(mtm, wanted);
+        with(|app| app.asking.set(false));
+        chosen
     }
 
     fn show_general(&self) {
@@ -1096,7 +1109,7 @@ impl captures::Shell for System {
     }
 
     fn present(&self, dialog: impl FnOnce(&Captures<Self>) + Send + 'static) {
-        present(|| <Self as captures::Shell>::with(dialog));
+        soon(|| present(|| <Self as captures::Shell>::with(dialog)));
     }
 
     fn choose(&self, question: &Question) -> Answer {
@@ -1178,10 +1191,6 @@ impl captures::Shell for System {
 
     fn entries(history: &History, list: &List) -> Vec<Entry> {
         library::entries(history, list)
-    }
-
-    fn publish(temp: &Path, to: &Path) -> io::Result<()> {
-        library::publish(temp, to)
     }
 }
 
@@ -1294,6 +1303,18 @@ fn alert(
 }
 
 /// Runs a dialog now, or after the selection: under its windows nobody could reach it.
+/// Not as a block of the main queue: until its dialog is answered that would run no other one, and the
+/// panels of the system need it themselves.
+fn soon(act: impl FnOnce() + Send + 'static) {
+    let act = Cell::new(Some(act));
+    let block = RcBlock::new(move || {
+        if let Some(act) = act.take() {
+            act();
+        }
+    });
+    unsafe { NSRunLoop::mainRunLoop().performBlock(&block) };
+}
+
 fn present(dialog: impl FnOnce() + Send + 'static) {
     let mut dialog = Some(dialog);
     with(|app| {
@@ -1387,11 +1408,7 @@ fn main_menu(mtm: MainThreadMarker, target: &MenuTarget) -> Retained<NSMenu> {
                 ns_string!(""),
             ),
             line,
-            (
-                ns_string!(concat!("Quit ", env!("APP_NAME"))),
-                sel!(terminate:),
-                ns_string!("q"),
-            ),
+            (ns_string!("Quit"), sel!(terminate:), ns_string!("q")),
         ],
     );
     if let Some(settings) = own.itemAtIndex(0) {

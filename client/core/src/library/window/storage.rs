@@ -24,7 +24,7 @@ const OFFERS: [(&str, &str); 4] = [
     ),
     (
         "Due within 7 days",
-        "Removed automatically when due. Use Keep Local to keep them.",
+        "Removed when due unless marked Keep Local.",
     ),
 ];
 const IN_CLOUD: usize = 0;
@@ -346,10 +346,10 @@ impl Library {
         line(
             canvas,
             228.0,
-            "Erased if Cloud confirms the same file for over 7 more days.",
+            "Erased if Cloud still has the same file for over 7 days.",
             theme.secondary,
         );
-        let note = format!("Otherwise moved to the {bin}. Kept and saved stay.");
+        let note = format!("Else moved to {bin}. Keep Local and files saved elsewhere stay.");
         line(canvas, 246.0, &note, theme.secondary);
         storage.settings.paint(canvas, theme);
         for (index, ((name, _), button)) in OFFERS.iter().zip(&storage.offers).enumerate() {

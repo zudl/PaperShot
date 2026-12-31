@@ -158,6 +158,13 @@ struct Press {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Done {
+    /// To a folder of the person.
+    Saved,
+    Downloaded,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Seen {
     /// The small picture, until the file is here.
     Loading,
@@ -222,7 +229,7 @@ pub struct Library {
     menu: Vec<Act>,
     said: Option<String>,
     /// What that line counts, and how many.
-    done: Option<(&'static str, usize)>,
+    done: Option<(Done, usize)>,
     look: Option<Look>,
     storage: Option<Storage>,
     manage: Button,
@@ -372,15 +379,21 @@ impl Library {
     }
 
     /// One more is downloaded or saved; the count begins again once the line is gone.
-    pub fn done(&mut self, what: &'static str) -> Vec<Effect<Command>> {
+    pub fn done(&mut self, what: Done) -> Vec<Effect<Command>> {
         let count = match self.done.filter(|_| self.said.is_some()) {
             Some((last, count)) if last == what => count + 1,
             _ => 1,
         };
         self.done = Some((what, count));
         self.said = Some(match count {
-            1 => what.into(),
-            count => format!("{count} {}", what.to_lowercase()),
+            1 => match what {
+                Done::Saved => "Copy saved".into(),
+                Done::Downloaded => "Downloaded".into(),
+            },
+            count => match what {
+                Done::Saved => format!("{count} copies saved"),
+                Done::Downloaded => format!("{count} downloaded"),
+            },
         });
         self.update_controls();
         vec![Effect::Redraw(self.bounds)]
@@ -701,7 +714,7 @@ impl Library {
             Act::Show => show_label(self.platform).into(),
             Act::Delete => "Delete…".into(),
             Act::More => "•••".into(),
-            Act::Save => "Save to Folder".into(),
+            Act::Save => "Save As…".into(),
             Act::Keep => "Keep Local".into(),
             Act::Release => "Stop Keeping".into(),
             Act::Browse => "Open in Browser".into(),
@@ -1519,7 +1532,7 @@ impl Surface for Library {
                 (true, _) => ["Loading captures…", ""],
                 (false, true) => [
                     "No captures yet.",
-                    "Take a screenshot or record a video — it will appear here.",
+                    "Screenshots and recordings appear here.",
                 ],
                 (false, false) => ["Nothing matches these filters.", ""],
             };

@@ -137,7 +137,7 @@ pub enum Failure {
     },
     /// The upload was given up after it was published, and it was not deleted: the user has to know
     /// that the old file may still be online.
-    MayBeOnline,
+    MayBeOnline(Upload),
 }
 
 impl Failure {
@@ -156,7 +156,7 @@ impl Failure {
             Self::Full { .. } => "Not enough Cloud storage",
             Self::Local(_) => "Could not read the capture",
             Self::Refused(Code::TooLarge) => "File is too large for the server",
-            Self::MayBeOnline => "Old upload may still be online",
+            Self::MayBeOnline(_) => "Old upload may still be online",
             Self::Cancelled => "Upload canceled",
             _ => "Upload failed",
         }
@@ -438,7 +438,7 @@ where
             // Saved in the history: from here the upload stays.
             Ok(upload) => {
                 return match self.checkpoint(target) {
-                    Err(Failure::SessionChanged) => Err(Failure::MayBeOnline),
+                    Err(Failure::SessionChanged) => Err(Failure::MayBeOnline(upload)),
                     _ => Ok(upload),
                 };
             }
@@ -454,7 +454,14 @@ where
         );
         if (away && !completing) || client.delete(&remote.public_id).is_err() {
             if completing {
-                return Err(Failure::MayBeOnline);
+                return Err(Failure::MayBeOnline(Upload {
+                    account: target.account.clone(),
+                    server: client.server.clone(),
+                    public_id: remote.public_id,
+                    url: String::new(),
+                    output_rev: target.output_rev,
+                    expires_at: 0,
+                }));
             }
             self.broken.push(remote.public_id);
         }

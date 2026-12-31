@@ -22,7 +22,9 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::SystemServices::SS_BLACKRECT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BSTR, Interface, Result, implement, w};
 
@@ -86,25 +88,27 @@ pub(crate) fn open(
         command,
         closed,
     )?;
-    let player = if opened.movie.is_some() {
-        host.window()
-            .ok_or_else(windows::core::Error::empty)
-            .and_then(|window| Video::open(window, &path, size, system.clone(), id))
-            .map(Media::Video)
-    } else {
-        let system = system.clone();
-        let show = move |picture: io::Result<_>| match picture {
-            Ok(picture) => system.post(move || update(id, |surface| surface.picture(picture))),
-            Err(error) => system.fail("Could not preview the recording.", error.to_string()),
-        };
-        let (timeline, hold) = (opened.timeline.clone(), opened.hold.clone());
-        Player::start(path, timeline, hold, show)
-            .map(Media::Gif)
-            .map_err(windows::core::Error::from)
+    let window = host.window().ok_or_else(windows::core::Error::empty)?;
+    let load = {
+        let (system, opened) = (system.clone(), opened.clone());
+        move || {
+            if opened.movie.is_some() {
+                return Video::open(window, &path, size, system.clone(), id).map(Media::Video);
+            }
+            let system = system.clone();
+            let show = move |picture: io::Result<_>| match picture {
+                Ok(picture) => system.post(move || update(id, |surface| surface.picture(picture))),
+                Err(error) => system.fail("Could not preview the recording.", error.to_string()),
+            };
+            let (timeline, hold) = (opened.timeline.clone(), opened.hold.clone());
+            let player = Player::start(path.clone(), timeline, hold, show)?;
+            Ok(Media::Gif(player))
+        }
     };
-    let mut player = player.inspect_err(|_| host.close())?;
+    let mut player = load().inspect_err(|_| host.close())?;
     player.seek(initial);
     media.replace(Some(player));
+    let_go(window, &media, load, system.clone(), id)?;
     let (trim, text) = (host.clone(), host::shared_drawing()?);
     let attached = ear::attach(&host, move |asked| {
         trim.update(|trim| trim.pull(asked, &*text));
@@ -117,6 +121,69 @@ pub(crate) fn open(
         host.show();
     }
     Ok(host)
+}
+
+type Shown = Box<dyn Fn(bool)>;
+
+/// The file is open only while the window is to be seen: Windows does not move the folder of an
+/// open file to the Recycle Bin.
+fn let_go(
+    window: HWND,
+    media: &Rc<RefCell<Option<Media>>>,
+    load: impl Fn() -> Result<Media> + 'static,
+    system: System,
+    id: u64,
+) -> Result<()> {
+    let (media, cover) = (Rc::downgrade(media), Cell::new(None));
+    let shown: Shown = Box::new(move |shown| {
+        let Some(media) = media.upgrade() else {
+            return;
+        };
+        if !shown {
+            let gone = media.take();
+            if let Some(Media::Video(video)) = &gone {
+                cover.set(video.cover.get());
+            }
+        } else if media.borrow().is_none() {
+            match load() {
+                Ok(mut player) => {
+                    player.cover(cover.take());
+                    media.replace(Some(player));
+                    system.post(move || {
+                        update(id, |surface| {
+                            vec![Effect::Command(Command::Seek(surface.current()))]
+                        });
+                    });
+                }
+                Err(error) => system.fail("Could not preview the recording.", error.to_string()),
+            }
+        }
+    });
+    let shown = Box::into_raw(Box::new(shown));
+    unsafe { SetWindowSubclass(window, Some(watch), 0, shown as usize) }.ok()
+}
+
+unsafe extern "system" fn watch(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    shown: usize,
+) -> LRESULT {
+    unsafe {
+        let result = DefSubclassProc(window, message, wparam, lparam);
+        match message {
+            // 0: by `ShowWindow`, not with its owner.
+            WM_SHOWWINDOW if lparam.0 == 0 => (*(shown as *const Shown))(wparam.0 != 0),
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(window, Some(watch), id);
+                drop(Box::from_raw(shown as *mut Shown));
+            }
+            _ => {}
+        }
+        result
+    }
 }
 
 /// Without them the strip stays empty, and still cuts.
@@ -207,6 +274,7 @@ type Cover = Rc<Cell<Option<(Rect, f64)>>>;
 /// Plays an MP4 into a window of its own over the preview.
 struct Video {
     engine: IMFMediaEngine,
+    parent: HWND,
     view: HWND,
     cover: Cover,
     end: u64,
@@ -254,6 +322,7 @@ impl Video {
             let cover = Cover::default();
             let video = Self {
                 engine,
+                parent,
                 view,
                 cover: cover.clone(),
                 end: u64::MAX,
@@ -292,7 +361,15 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
-        let _ = unsafe { self.engine.Shutdown() };
+        unsafe {
+            let _ = self.engine.Shutdown();
+            let mut preview = 0;
+            if GetWindowSubclass(self.parent, Some(follow), 0, Some(&mut preview)).as_bool() {
+                let _ = RemoveWindowSubclass(self.parent, Some(follow), 0);
+                drop(Box::from_raw(preview as *mut Preview));
+                let _ = DestroyWindow(self.view);
+            }
+        }
     }
 }
 
@@ -374,14 +451,17 @@ unsafe extern "system" fn follow(
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
-    _: usize,
+    id: usize,
     preview: usize,
 ) -> LRESULT {
     unsafe {
         let result = DefSubclassProc(window, message, wparam, lparam);
         match message {
             WM_SIZE => (*(preview as *const Preview)).fit(window),
-            WM_NCDESTROY => drop(Box::from_raw(preview as *mut Preview)),
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(window, Some(follow), id);
+                drop(Box::from_raw(preview as *mut Preview));
+            }
             _ => {}
         }
         result

@@ -10,7 +10,6 @@ use papershot_core::library::{self, Command, Entry, Library, Thumbnail, duration
 use papershot_core::surface::Window as _;
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::*;
@@ -124,13 +123,6 @@ pub(crate) fn thumbnail(path: &Path, size: PixelSize) -> Thumbnail {
     }
 }
 
-pub(crate) fn publish(temp: &Path, to: &Path) -> io::Result<()> {
-    let [temp, to] = [temp, to].map(HSTRING::from);
-    // The kinds are known for the codes of Win32, not for an HRESULT.
-    unsafe { MoveFileExW(&temp, &to, MOVEFILE_WRITE_THROUGH) }
-        .map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
-}
-
 /// On any thread.
 pub(crate) fn trash(path: &Path) -> io::Result<()> {
     let _thread = host::UiThread::new()?;
@@ -159,30 +151,4 @@ pub(crate) fn trash(path: &Path) -> io::Result<()> {
         return Err(io::Error::other("Could not move it to the Recycle Bin."));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-
-    #[test]
-    fn a_new_file_never_replaces_one() {
-        let name = format!("shot-publish-{}", std::process::id());
-        let root = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir(&root).unwrap();
-        let [temp, to] = ["temp", "to"].map(|name| root.join(name));
-        fs::write(&temp, "ours").unwrap();
-        fs::write(&to, "theirs").unwrap();
-        let taken = publish(&temp, &to).unwrap_err();
-        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&to).unwrap(), b"theirs");
-        fs::remove_file(&to).unwrap();
-        publish(&temp, &to).unwrap();
-        assert_eq!(fs::read(&to).unwrap(), b"ours");
-        assert!(!temp.exists());
-        fs::remove_dir_all(&root).unwrap();
-    }
 }

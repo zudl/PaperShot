@@ -107,6 +107,8 @@ struct Active<S: captures::Shell> {
     target: Target,
     job: Job<S>,
     cancelled: bool,
+    /// Its links go with the capture: one that still came is among them.
+    deleted: bool,
 }
 
 pub struct Flow<S: captures::Shell> {
@@ -419,7 +421,7 @@ impl<S: captures::Shell> Flow<S> {
         self.end();
         self.send(Order::Disconnect);
         // Without the network it stays there.
-        self.note = "If this device still appears on the web, disconnect it under Devices.";
+        self.note = "Still on the web? Disconnect it under Devices.";
     }
 
     /// To ask the server something beside the uploads, on another thread.
@@ -497,9 +499,7 @@ impl<S: captures::Shell> Flow<S> {
                 system.present(move |captures| {
                     let question = Question {
                         title: message.into(),
-                        details: "The capture is saved in the Library. Open Library and press \
-                                  Upload to try again."
-                            .into(),
+                        details: "It is saved in the Library. Upload it again from there.".into(),
                         act: "Open Library",
                         more: None,
                         leave: "Close",
@@ -559,6 +559,7 @@ impl<S: captures::Shell> Flow<S> {
                 target,
                 job,
                 cancelled: false,
+                deleted: false,
             });
         } else {
             self.lost(&job, "Upload unavailable.");
@@ -592,6 +593,14 @@ impl<S: captures::Shell> Flow<S> {
             writer::changed(&self.system);
         }
         cancelled
+    }
+
+    /// The capture goes; `everywhere`: with its links.
+    pub(crate) fn discard(&mut self, id: u64, everywhere: bool) {
+        self.edited(id);
+        for active in &mut self.active {
+            active.deleted |= everywhere && active.job.capture.item.meta.created_at == id;
+        }
     }
 
     /// `now`: of the server.
@@ -660,6 +669,11 @@ impl<S: captures::Shell> Flow<S> {
             Notice::Progress(..) => unreachable!(),
         };
         Some((active.job, result))
+    }
+
+    fn is_deleted(&self, target: &Target) -> bool {
+        let mut active = self.active.iter();
+        active.any(|active| active.target == *target && active.deleted)
     }
 
     fn is(&self, account: &str) -> bool {
@@ -1027,18 +1041,27 @@ impl<S: captures::Shell> Captures<S> {
 
     fn notified(&self, notice: Notice) {
         let refused = matches!(notice, Notice::Failed(_, Failure::SignInRequired));
-        let online = matches!(notice, Notice::Failed(_, Failure::MayBeOnline));
-        let published = matches!(notice, Notice::LinkReady(..));
+        let online = match &notice {
+            Notice::Failed(_, Failure::MayBeOnline(link)) => Some(link.clone()),
+            _ => None,
+        };
+        let published = match &notice {
+            Notice::LinkReady(target, _) => !self.uploads.borrow().is_deleted(target),
+            _ => false,
+        };
         let finished = self.uploads.borrow_mut().notice(notice);
         if refused {
             self.refresh_account();
         }
         let Some((job, result)) = finished else {
-            if online {
-                self.shell.fail(
-                    "Old upload may still be online.",
-                    "Check your uploads on the web.".into(),
-                );
+            if let Some(link) = online {
+                let why = if self.uploads.borrow().owns(&link) {
+                    Failure::Cancelled
+                } else {
+                    Failure::SessionChanged
+                };
+                self.shell
+                    .present(move |captures| captures.offer_deletion(vec![link], &why));
             } else if published {
                 self.shell.fail(
                     "The upload finished before it could be canceled.",
@@ -1120,13 +1143,13 @@ impl<S: captures::Shell> Captures<S> {
         let never = needed > limit;
         let details = if never {
             format!(
-                "This file is {file}, which exceeds your {whole} Cloud storage limit. Ask your \
-                 server administrator for more space. The capture is saved in the Library."
+                "This file is {file}, more than your {whole} Cloud limit. Ask your server \
+                 administrator for more. It is saved in the Library."
             )
         } else {
             format!(
-                "This file is {file}, and {} of {whole} is free. Delete links you no longer need, \
-                 then try uploading again. The capture is saved in the Library.",
+                "This file is {file}, and {} of {whole} is free. Delete links you no longer need \
+                 and upload it again. It is saved in the Library.",
                 size_text(limit.saturating_sub(used))
             )
         };
@@ -1188,28 +1211,6 @@ impl<S: captures::Shell> Captures<S> {
     }
 
     /// Takes the links of `ids`, which are deleted here next, and `rows` off the server.
-    pub(crate) fn delete_links(&self, ids: Vec<u64>, rows: Vec<Upload>) {
-        let Some(owner) = self.uploads.borrow().owner() else {
-            return;
-        };
-        self.look_up(
-            move |history| {
-                let mine = history.links(&ids).filter(|link| owner.owns(link));
-                let mut links: Vec<_> = mine.cloned().collect();
-                // Put back from the Trash, the capture must not give out a dead link.
-                let _ = history.forget_links(&links);
-                links.extend(rows);
-                Ok(links)
-            },
-            |captures, links| match links {
-                Ok(links) => captures.order_deletion(links),
-                Err(error) => captures
-                    .shell
-                    .fail("Could not delete the link.", error.to_string()),
-            },
-        );
-    }
-
     pub(crate) fn order_deletion(&self, links: Vec<Upload>) {
         if links.is_empty() {
             return;
@@ -1353,8 +1354,8 @@ impl<S: captures::Shell> Captures<S> {
     fn may_reset(&self) -> bool {
         let asked = self.shell.ask(&Question {
             title: "Reset all settings?".into(),
-            details: "Shortcuts, tools, recording options, and the server return to defaults. \
-                      Your captures, retention setting, and sign-in stay."
+            details: "Shortcuts, tools, recording options, and the server are reset. Captures, \
+                      retention, and sign-in stay."
                 .into(),
             act: "Reset",
             more: None,

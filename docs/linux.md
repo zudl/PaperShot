@@ -22,7 +22,7 @@ Crate `client/linux`, early. Ubuntu and Kubuntu 26.04 and newer, `.deb`. One X11
 - Icon: StatusNotifierItem, `com.canonical.dbusmenu`; GNOME needs the AppIndicator extension of Ubuntu.
 - Under Wayland the pointer's place is known only over our windows: Capture Screen with several monitors opens a selection.
 - Nothing leaves our windows out of a recording: bar and outline lie outside the area. Over a whole monitor there is neither; icon and shortcut stop.
-- One process per data folder (`lock`). SIGTERM saves, then ends.
+- One process per data folder (`lock`). SIGTERM saves, then ends. Save As…: last folder in `save-folder`.
 - Updates: a verified `.deb`, shown; the person installs it.
-- Lint, test, build: `scripts/gate.sh client`; a command on a desktop: `client/linux/l2/run.sh gnome|kde`. Both in Docker.
+- `scripts/gate.sh client`; on a desktop: `client/linux/l2/run.sh gnome|kde`. Both in Docker.
 - Not covered: other desktops, rotated or hot-plugged monitors, old releases.

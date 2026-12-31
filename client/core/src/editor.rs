@@ -501,7 +501,8 @@ pub enum Command {
     /// Answered by `compare_clipboard`.
     CheckLink,
     Reveal(PathBuf),
-    ShowFolders,
+    /// The capture and its files on the server.
+    Delete,
 }
 
 const ZOOMS: (f64, f64) = (0.1, 8.0);
@@ -589,9 +590,7 @@ impl Editor {
     ) -> Self {
         let framed = original.pixels.get(3).is_none_or(|alpha| *alpha == 255);
         let view = View::default();
-        let name = item.output.file_name().unwrap_or_default();
-        let name = name.to_string_lossy().into_owned();
-        let title = Title::new(platform, keymap.clone(), name);
+        let title = Title::new(platform, keymap.clone());
         let document = item.meta.document.clone();
         let session = Session::new(platform, keymap, original, density, document, settings);
         Self {
@@ -764,11 +763,11 @@ impl Editor {
         }
         match file {
             Ok(file) => {
-                let said = Status::Said("Saved");
+                let said = Status::Said("Copy saved");
                 self.title.offer(said, Offer::Show(file), text, &mut out);
             }
             Err(why) => {
-                self.title.unsaved(why, text, &mut out);
+                self.title.tell(Some(Status::Failed(why)), &mut out);
             }
         }
         (true, out)
@@ -977,6 +976,25 @@ impl Editor {
         let (undo, redo) = (annotator.can_undo(), annotator.can_redo());
         let uncopied = *annotator.document() != self.copied;
         self.title.show(undo, redo, uncopied, out);
+    }
+
+    #[cfg(test)]
+    pub fn deletes(&self) -> bool {
+        self.title.deletes()
+    }
+
+    pub fn may_delete(&mut self, may: bool) -> Vec<Effect<Command>> {
+        let mut out = Vec::new();
+        self.title.may_delete(may, &mut out);
+        out
+    }
+
+    /// After `Command::Delete`: what waits here is stored again.
+    pub fn stays(&mut self, failed: Option<&'static str>) -> Vec<Effect<Command>> {
+        self.refused = None;
+        let mut out = Vec::new();
+        self.title.stays(failed, &mut out);
+        out
     }
 
     /// The capture went to the clipboard with the marks it opens with.
@@ -1219,12 +1237,16 @@ impl Editor {
             }
             Event::PointerUp { .. } => match self.title.event(event, out) {
                 Some(Clicked::Action(id)) => return self.session.perform(id, text, out),
+                Some(Clicked::Delete) => {
+                    // What waits here is not stored for that, when a question takes the keyboard.
+                    self.refused = Some(self.session.annotator.document().clone());
+                    out.push(Effect::Command(Command::Delete));
+                }
                 Some(Clicked::Show(file)) => out.push(Effect::Command(Command::Reveal(file))),
                 Some(Clicked::Open(url)) => out.push(Effect::Command(Command::Open(url))),
                 Some(Clicked::CopyLink(link)) => {
                     out.push(Effect::Command(Command::CopyLink(self.revision(), link)));
                 }
-                Some(Clicked::Folders) => out.push(Effect::Command(Command::ShowFolders)),
                 None => {}
             },
             Event::PointerLeave => {

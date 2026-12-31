@@ -29,6 +29,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Shutdown::ShutdownBlockReasonDestroy;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
@@ -87,6 +88,10 @@ pub(crate) struct App {
     system: System,
     escape: Cell<bool>,
     asking: Cell<bool>,
+    /// Of Save As…, while it is open: its own loop would outlive the one that quits.
+    chooser: RefCell<Option<IOleWindow>>,
+    /// Asked for under it.
+    quits: Cell<bool>,
     /// Windows wants to end the session: no question can wait for an answer.
     ending: Cell<bool>,
     waiting: RefCell<Vec<Dialog>>,
@@ -202,6 +207,8 @@ fn run_tray() -> Result<()> {
             system: system.clone(),
             escape: Cell::new(false),
             asking: Cell::new(false),
+            chooser: RefCell::default(),
+            quits: Cell::default(),
             ending: Cell::new(false),
             waiting: RefCell::default(),
             captures: Captures::new(system, writer, &server, ways),
@@ -736,8 +743,23 @@ impl App {
         }
     }
 
+    /// Under the dialog of Save As… after it: a question of ours needs it gone.
+    pub(crate) fn quit(&self) -> Result<()> {
+        if let Some(chooser) = &*self.chooser.borrow() {
+            self.quits.set(true);
+            return unsafe {
+                PostMessageW(Some(chooser.GetWindow()?), WM_CLOSE, WPARAM(0), LPARAM(0))
+            };
+        }
+        if self.captures.may_quit() && self.captures.saved_all(QUIT_TIMEOUT) {
+            unsafe { PostQuitMessage(0) };
+        }
+        Ok(())
+    }
+
     fn menu(&self) -> Result<()> {
-        if self.asking.get() {
+        let placing = self.captures.is_placing();
+        if self.asking.get() && !placing {
             return Ok(());
         }
         unsafe {
@@ -754,7 +776,8 @@ impl App {
             let line = self.settings.updates.line(self.busy());
             let choose = || -> Result<usize> {
                 let mut id = 0;
-                for (index, group) in MENU.iter().enumerate() {
+                let shown = if placing { &[][..] } else { &MENU[..] };
+                for (index, group) in shown.iter().enumerate() {
                     for action in group.iter().map(|id| Action::find(id)) {
                         id += 1;
                         let taken = self.settings.taken(action);
@@ -773,17 +796,14 @@ impl App {
                     }
                     AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
                 }
-                if let Some((title, enabled)) = &line {
+                if let Some((title, enabled)) = line.as_ref().filter(|_| !placing) {
                     let state = if *enabled { MF_ENABLED } else { MF_GRAYED };
                     AppendMenuW(menu, MF_STRING | state, update, &HSTRING::from(title))?;
                 }
-                AppendMenuW(menu, MF_STRING, settings, w!("Settings…"))?;
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    quit,
-                    &HSTRING::from(concat!("Quit ", env!("APP_NAME"))),
-                )?;
+                if !placing {
+                    AppendMenuW(menu, MF_STRING, settings, w!("Settings…"))?;
+                }
+                AppendMenuW(menu, MF_STRING, quit, w!("Quit"))?;
                 let foreground = GetForegroundWindow();
                 let _ = SetForegroundWindow(self.window);
                 // Stop is in this menu: open, it is of the recording itself.
@@ -813,9 +833,7 @@ impl App {
             let command: usize = command?;
             destroyed?;
             if command == quit {
-                if self.captures.may_quit() && self.captures.saved_all(QUIT_TIMEOUT) {
-                    PostQuitMessage(0);
-                }
+                self.quit()?;
             } else if command == discard {
                 papershot_core::recorder::discard(&self.captures);
             } else if command == update {

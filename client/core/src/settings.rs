@@ -13,7 +13,6 @@ use crate::captures::Busy;
 use crate::event::Key;
 use crate::history::write_atomic;
 use crate::keymap::{ACTIONS, Action, BindError, Binding, Keymap, Platform, Scope};
-use crate::saved::{self, Folder, Media};
 use crate::surface::Effect;
 use crate::tools::ToolSettings;
 use crate::update::{Act, News, Step, Updates};
@@ -103,43 +102,6 @@ impl Recording {
     }
 }
 
-/// For saved files. `None`: the default, wherever the system has it now.
-#[derive(Clone, Default)]
-pub struct Folders {
-    pictures: Option<PathBuf>,
-    videos: Option<PathBuf>,
-}
-
-impl Folders {
-    fn from_value(value: &Value) -> Self {
-        let folder = |name| field::<PathBuf>(value, name).filter(|path| path.is_absolute());
-        Self {
-            pictures: folder("pictures"),
-            videos: folder("videos"),
-        }
-    }
-
-    fn to_value(&self) -> Option<Value> {
-        let mut value = json!({});
-        for (name, folder) in [("pictures", &self.pictures), ("videos", &self.videos)] {
-            if let Some(path) = folder.as_ref().and_then(|path| path.to_str()) {
-                value[name] = path.into();
-            }
-        }
-        value
-            .as_object()
-            .is_some_and(|all| !all.is_empty())
-            .then_some(value)
-    }
-
-    fn of(&mut self, kind: Media) -> &mut Option<PathBuf> {
-        match kind {
-            Media::Picture => &mut self.pictures,
-            Media::Video => &mut self.videos,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Settings {
     pub retention_days: u16,
@@ -150,7 +112,6 @@ pub struct Settings {
     pub recording: Recording,
     pub server: Choice,
     pub check_updates: bool,
-    pub folders: Folders,
     /// Other addresses of the server, from the user.
     pub reserve: Vec<String>,
     /// Of a newer version: read, never written.
@@ -233,7 +194,6 @@ impl Settings {
                 .unwrap_or_default(),
             server: Choice::from_value(value.get("server").unwrap_or(&Value::Null)),
             check_updates: field(value, "checkUpdates").unwrap_or(true),
-            folders: Folders::from_value(value.get("saveTo").unwrap_or(&Value::Null)),
             reserve: field(value, "reserve").unwrap_or_default(),
             newer: field::<u64>(value, "format").is_some_and(|format| format > FORMAT),
             login_due: field(value, "loginDue").unwrap_or(false),
@@ -262,9 +222,6 @@ impl Settings {
         }
         if let Some(server) = self.server.to_value() {
             value["server"] = server;
-        }
-        if let Some(folders) = self.folders.to_value() {
-            value["saveTo"] = folders;
         }
         if !self.reserve.is_empty() {
             value["reserve"] = json!(self.reserve);
@@ -312,13 +269,10 @@ pub trait Shell {
     fn open_login_items(&self) {}
     /// Whether it runs from where applications are installed, for the user whose session it is.
     fn is_installed(&self) -> bool;
-    fn media(&self, kind: Media) -> Option<PathBuf>;
     /// What an update has to wait for.
     fn busy(&self) -> Option<Busy>;
     /// Day and time in the zone of the user.
     fn moment(&self, ms: u64) -> (String, String);
-    /// Asks for a folder, beginning at `at`. `None`: nothing chosen.
-    fn choose_folder(&self, kind: Media, at: &Path) -> Option<PathBuf>;
     fn update(&self, change: impl FnOnce(&mut Window) -> Vec<Effect<Command>>);
     fn fail(&self, what: &'static str, why: String);
 }
@@ -350,9 +304,12 @@ impl<S: Shell> State<S> {
         if value.newer {
             shell.fail(
                 concat!("The settings are of a newer ", env!("APP_NAME"), "."),
-                "They are used as far as this one knows them. Changes are lost when it quits. \
-                 Update it."
-                    .into(),
+                concat!(
+                    "Some settings may not apply, and changes are not saved. Update ",
+                    env!("APP_NAME"),
+                    "."
+                )
+                .into(),
             );
         }
         let key = match &value.server {
@@ -399,37 +356,6 @@ impl<S: Shell> State<S> {
 
     pub fn retention_days(&self) -> u16 {
         self.value.borrow().retention_days
-    }
-
-    /// `None`: the system does not say.
-    pub fn folder(&self, kind: Media) -> Option<Folder> {
-        let chosen = self.value.borrow_mut().folders.of(kind).clone();
-        let default = chosen.is_none();
-        let path = chosen.or_else(|| Some(saved::default_in(&self.shell.media(kind)?)))?;
-        Some(Folder { path, default })
-    }
-
-    fn choose_folder(&self, kind: Media) -> Option<Result<(), String>> {
-        let now = self.folder(kind).map(|folder| folder.path);
-        // The default one is not there before the first file.
-        let mut there = now.as_deref();
-        while let Some(path) = there.filter(|path| !path.is_dir()) {
-            there = path.parent();
-        }
-        let chosen = self
-            .shell
-            .choose_folder(kind, there.unwrap_or(Path::new("")))?;
-        if chosen.to_str().is_none() {
-            return Some(Err("The name of this folder cannot be stored.".into()));
-        }
-        if let Err(error) = saved::try_out(&chosen) {
-            return Some(Err(format!("Cannot write to this folder. {error}")));
-        }
-        let media = self.shell.media(kind);
-        let default = media.is_some_and(|media| saved::default_in(&media) == chosen);
-        let mut next = self.value.borrow().clone();
-        *next.folders.of(kind) = (!default).then_some(chosen);
-        Some(self.save(next))
     }
 
     pub fn upload_expiry_days(&self) -> Option<u16> {
@@ -590,10 +516,6 @@ impl<S: Shell> State<S> {
                 decided.and_then(|()| self.shell.set_login(on))
             }
             Command::AllowLogin => return self.shell.open_login_items(),
-            Command::ChooseFolder(kind) => match self.choose_folder(kind) {
-                Some(result) => result,
-                None => return,
-            },
             Command::Retention(days) => {
                 next.retention_days = days;
                 self.save(next)
@@ -714,12 +636,6 @@ impl<S: Shell> State<S> {
         window.set_login(login, note.into(), self.shell.login_waits());
         window.set_updates(self.value.borrow().check_updates);
         window.set_step(step);
-        let home = std::env::home_dir();
-        window.set_folders([Media::Picture, Media::Video].map(|kind| {
-            self.folder(kind)
-                .map(|folder| saved::shown(&folder.path, home.as_deref()))
-                .unwrap_or_default()
-        }));
         let keys = self.keymap();
         let taken = self.taken.borrow();
         window.set_shortcuts(|action| {
@@ -795,17 +711,11 @@ mod tests {
         fn is_installed(&self) -> bool {
             INSTALLED.get()
         }
-        fn media(&self, _: Media) -> Option<PathBuf> {
-            MEDIA.with_borrow(Clone::clone)
-        }
         fn busy(&self) -> Option<Busy> {
             None
         }
         fn moment(&self, _: u64) -> (String, String) {
             Default::default()
-        }
-        fn choose_folder(&self, _: Media, _: &Path) -> Option<PathBuf> {
-            CHOSEN.with_borrow(Clone::clone)
         }
         fn update(&self, _: impl FnOnce(&mut Window) -> Vec<Effect<Command>>) {}
         fn fail(&self, what: &'static str, _: String) {
@@ -825,32 +735,6 @@ mod tests {
         state.remember(&[state.tools(), changed.clone()]);
         assert_eq!(load().tools(), changed);
         assert_eq!(load().retention_days(), 7);
-    }
-
-    #[test]
-    fn a_default_folder_follows_the_system_and_a_chosen_one_stays() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let load = || State::load(path.clone(), System);
-        let folder = |kind| load().folder(kind).unwrap();
-        let media = dir.path().join("media");
-        let ours = saved::default_in(&media);
-        fs::create_dir_all(&ours).unwrap();
-        let choose = |chosen: &Path| {
-            CHOSEN.replace(Some(chosen.into()));
-            load().apply(Command::ChooseFolder(Media::Picture));
-        };
-        MEDIA.replace(Some(media.clone()));
-        choose(dir.path());
-        assert_eq!(folder(Media::Picture).path, dir.path());
-        assert!(!folder(Media::Picture).default && folder(Media::Video).default);
-        choose(&dir.path().join("away"));
-        assert_eq!(folder(Media::Picture).path, dir.path());
-
-        choose(&ours);
-        let moved = dir.path().join("moved");
-        MEDIA.replace(Some(moved.clone()));
-        assert_eq!(folder(Media::Picture).path, saved::default_in(&moved));
     }
 
     #[test]

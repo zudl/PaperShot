@@ -21,6 +21,8 @@ mod overlay;
 #[cfg(target_os = "macos")]
 mod recorder;
 #[cfg(target_os = "macos")]
+mod save_panel;
+#[cfg(target_os = "macos")]
 mod settings;
 #[cfg(target_os = "macos")]
 mod trim;

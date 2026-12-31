@@ -364,6 +364,38 @@ impl History {
         Ok(())
     }
 
+    /// `mine`: links to go with it. Those of an item that the Trash refuses stay, and it is an error.
+    pub fn delete_with(
+        &mut self,
+        created_at: u64,
+        mine: &dyn Fn(&Upload) -> bool,
+    ) -> io::Result<Vec<Upload>> {
+        let mut items = self.items.iter_mut();
+        let Some(item) = items.find(|item| item.meta.created_at == created_at) else {
+            return Ok(Vec::new());
+        };
+        let before = item.meta.clone();
+        let (links, others): (Vec<_>, _) = before.uploads.iter().cloned().partition(mine);
+        if !links.is_empty() && !before.is_newer() {
+            // Put back from the Trash, the capture must not give out a dead link.
+            let _ = item.change(Meta {
+                uploads: others,
+                ..before.clone()
+            });
+        }
+        let deleted = self.delete(created_at);
+        if deleted.is_err()
+            && let Some(item) = self
+                .items
+                .iter_mut()
+                .find(|item| item.meta.created_at == created_at)
+            && item.meta.uploads != before.uploads
+        {
+            let _ = item.change(before);
+        }
+        deleted.map(|()| links)
+    }
+
     pub fn upload_item(&mut self, id: u64) -> io::Result<Option<UploadItem>> {
         self.snapshot(id, None)
     }
@@ -412,15 +444,6 @@ impl History {
         meta.save(&metadata)?;
         item.meta = meta;
         Ok(true)
-    }
-
-    /// All links of `ids`, those past their date too: the web can have extended them.
-    pub fn links(&self, ids: &[u64]) -> impl Iterator<Item = &Upload> {
-        let chosen = self
-            .items
-            .iter()
-            .filter(|item| ids.contains(&item.meta.created_at));
-        chosen.flat_map(|item| &item.meta.uploads)
     }
 
     /// The items that had one of `gone`.

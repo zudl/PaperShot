@@ -90,7 +90,7 @@ pub static ACTIONS: &[Action] = actions! {
         "edit.duplicate", "Duplicate" => &[chord(KeyD, CMD)]; &[chord(KeyD, CTRL)],
         "edit.delete", "Delete" => &[key(Backspace), key(Delete)]; &[key(Delete)],
         "edit.copy", "Copy" => &[chord(KeyC, CMD)]; &[chord(KeyC, CTRL)],
-        "edit.save", "Save" => &[chord(KeyS, CMD)]; &[chord(KeyS, CTRL)],
+        "edit.save", "Save As…" => &[chord(KeyS, CMD)]; &[chord(KeyS, CTRL)],
         "edit.upload", "Upload" => &[chord(KeyU, CMD)]; &[chord(KeyU, CTRL)],
         "edit.copyAndClose", "Copy and Close" => &[key(Enter), chord(KeyC, OPT_CMD)]; &[key(Enter), chord(KeyC, CTRL_SHIFT)],
     }

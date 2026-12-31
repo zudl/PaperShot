@@ -1,18 +1,16 @@
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, class, msg_send};
-use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSWindowStyleMask};
+use objc2_app_kit::NSWindowStyleMask;
 use objc2_foundation::{
-    NSArray, NSBundle, NSError, NSFileManager, NSHomeDirectoryForUser, NSSearchPathDirectory,
-    NSSearchPathDomainMask, NSString, NSURL, NSUserName, ns_string,
+    NSArray, NSBundle, NSError, NSHomeDirectoryForUser, NSString, NSUserName, ns_string,
 };
 use papershot_core::captures::Busy;
 use papershot_core::event::Key;
 use papershot_core::geometry::Size;
 use papershot_core::keymap::{Binding, Platform};
-use papershot_core::saved::Media;
 use papershot_core::settings::window::{Command, SIZE, Window};
 use papershot_core::settings::{self, Shell};
 use papershot_core::surface::{Effect, Window as _};
@@ -88,34 +86,6 @@ impl Shell for System {
 
     fn moment(&self, ms: u64) -> (String, String) {
         (dates("MMM d")(ms), dates("HH:mm")(ms))
-    }
-
-    fn media(&self, kind: Media) -> Option<PathBuf> {
-        let folder = match kind {
-            Media::Picture => NSSearchPathDirectory::PicturesDirectory,
-            Media::Video => NSSearchPathDirectory::MoviesDirectory,
-        };
-        let found = NSFileManager::defaultManager()
-            .URLsForDirectory_inDomains(folder, NSSearchPathDomainMask::UserDomainMask);
-        Some(found.firstObject()?.path()?.to_string().into())
-    }
-
-    fn choose_folder(&self, kind: Media, at: &Path) -> Option<PathBuf> {
-        let panel = NSOpenPanel::openPanel(MainThreadMarker::new()?);
-        panel.setCanChooseDirectories(true);
-        panel.setCanChooseFiles(false);
-        panel.setCanCreateDirectories(true);
-        panel.setPrompt(Some(ns_string!("Choose")));
-        panel.setMessage(Some(match kind {
-            Media::Picture => ns_string!("Choose a folder for saved pictures."),
-            Media::Video => ns_string!("Choose a folder for saved videos."),
-        }));
-        let at = NSString::from_str(&at.to_string_lossy());
-        panel.setDirectoryURL(Some(&NSURL::fileURLWithPath(&at)));
-        if panel.runModal() != NSModalResponseOK {
-            return None;
-        }
-        Some(panel.URL()?.path()?.to_string().into())
     }
 
     fn update(&self, change: impl FnOnce(&mut Window) -> Vec<Effect<Command>>) {

@@ -217,7 +217,8 @@ pub enum Command {
     /// What now lies over the player, with the radius of its corners.
     Cover(Option<(Rect, f64)>),
     Reveal(PathBuf),
-    ShowFolders,
+    /// The capture and its files on the server.
+    Delete,
 }
 
 pub trait Media {
@@ -322,6 +323,8 @@ pub struct Trim {
     /// One export at a time: they share a temporary file.
     busy: Option<(Option<Range>, Option<Output>)>,
     queue: VecDeque<(Option<Range>, Option<Output>)>,
+    /// A Save As… has its file.
+    exporting: bool,
     /// What the clipboard got last, as far as this window knows.
     copied: Option<Range>,
     cursor: Cursor,
@@ -388,9 +391,7 @@ impl Trim {
         } else {
             whole
         };
-        let name = item.output.file_name().unwrap_or_default();
-        let name = name.to_string_lossy().into_owned();
-        let mut title = Title::new(platform, keys.clone(), name);
+        let mut title = Title::new(platform, keys.clone());
         title.slip.outlined = true;
         title.hint_in_row = true;
         Self {
@@ -413,6 +414,7 @@ impl Trim {
             saved,
             busy: None,
             queue: VecDeque::new(),
+            exporting: false,
             copied: None,
             cursor: Cursor::Arrow,
             until: None,
@@ -593,11 +595,11 @@ impl Trim {
         self.until = None;
         match file {
             Ok(file) => {
-                let said = Status::Said("Saved");
+                let said = Status::Said("Copy saved");
                 self.title.offer(said, Offer::Show(file), text, &mut out);
             }
             Err(why) => {
-                self.title.unsaved(why, text, &mut out);
+                self.title.tell(Some(Status::Failed(why)), &mut out);
             }
         }
         (true, out)
@@ -684,6 +686,22 @@ impl Trim {
         let (undo, redo) = (!self.undo.is_empty(), !self.redo.is_empty());
         let uncopied = self.trim() != self.copied;
         self.title.show(undo, redo, uncopied, out);
+        let free = !self.saving() && !self.exporting;
+        self.title.may_delete(free, out);
+    }
+
+    /// After `Command::Delete`.
+    pub fn stays(&mut self, failed: Option<&'static str>) -> Vec<Effect<Command>> {
+        let mut out = Vec::new();
+        self.title.stays(failed, &mut out);
+        out
+    }
+
+    pub fn may_delete(&mut self, may: bool) -> Vec<Effect<Command>> {
+        self.exporting = !may;
+        let mut out = Vec::new();
+        self.show_title(&mut out);
+        out
     }
 
     fn stop(&mut self, out: &mut Vec<Effect<Command>>) {
@@ -1187,12 +1205,12 @@ impl Surface for Trim {
             Event::PointerUp { at, .. } => {
                 match self.title.event::<Command>(event, &mut out) {
                     Some(Clicked::Action(id)) => self.perform(id, &mut out),
+                    Some(Clicked::Delete) => out.push(Effect::Command(Command::Delete)),
                     Some(Clicked::Show(file)) => out.push(Effect::Command(Command::Reveal(file))),
                     Some(Clicked::Open(url)) => out.push(Effect::Command(Command::Open(url))),
                     Some(Clicked::CopyLink(link)) => {
                         out.push(Effect::Command(Command::CopyLink(self.revision(), link)));
                     }
-                    Some(Clicked::Folders) => out.push(Effect::Command(Command::ShowFolders)),
                     None => {}
                 }
                 if self.play.event(event, &mut out) {

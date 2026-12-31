@@ -4,8 +4,9 @@
 mod tests;
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashSet, VecDeque};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,9 +24,10 @@ use crate::history::writer::{
 };
 use crate::history::{History, Hold, Item, Revision};
 use crate::keymap::Keymap;
+use crate::library::window::Done;
 use crate::library::{Command as LibraryCommand, Entry, Library};
 use crate::recorder;
-use crate::saved::{self, Folder, Media};
+use crate::saved::{self, Target, Wanted};
 use crate::settings::window::Account;
 use crate::surface::{Clip, Surface, Window};
 use crate::tools::ToolSettings;
@@ -82,8 +84,9 @@ pub trait Shell: flow::Shell + recorder::Shell {
     /// Selected in their folders, a window for each. Folders can be slow: not on this thread.
     fn reveal(&self, files: Vec<PathBuf>);
     fn show_general(&self);
-    /// Where Save puts files. `None`: the system does not say.
-    fn folder(&self, kind: Media) -> Option<Folder>;
+    /// The dialog of the system, over the window `over`. Runs until the answer; `None`: canceled.
+    /// `None` for `over`: the Library.
+    fn ask_where(&self, over: Option<&Place<Self>>, wanted: &Wanted) -> Option<PathBuf>;
     fn cancel(&self);
     /// What the user asked for does not exist.
     fn nothing(&self, why: &str);
@@ -115,9 +118,6 @@ pub trait Shell: flow::Shell + recorder::Shell {
     ) -> Option<Self::Host<Library>>;
     /// `library::entries` with the dates of the system. On the thread of the writer.
     fn entries(history: &History, list: &List) -> Vec<Entry>;
-    /// Gives `temp` the name `to` in the same folder; there is something: `AlreadyExists`. On any
-    /// thread.
-    fn publish(temp: &Path, to: &Path) -> io::Result<()>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,7 +170,7 @@ impl Busy {
             Self::Choosing => "A capture area is being selected. Finish or cancel it first.",
             Self::Typing => "Finish your unconfirmed changes in Settings first.",
             Self::Connecting => {
-                "An upload is waiting for sign-in. Connect to continue, or close Settings to cancel the upload."
+                "An upload is waiting for sign-in. Connect, or close Settings to cancel it."
             }
             Self::Uploading => "An upload is in progress. Wait for it to finish.",
             Self::Saving => "A capture is being saved. Wait for it to finish.",
@@ -229,6 +229,49 @@ pub enum Place<S: Shell> {
 }
 
 impl<S: Shell> Place<S> {
+    pub(crate) fn leave(&self) {
+        match self {
+            Self::Editor(editor) => editor.leave(),
+            Self::Trim(trim) => trim.leave(),
+        }
+    }
+
+    fn may_delete(&self, may: bool) {
+        match self {
+            Self::Editor(editor) => editor.update(|editor| editor.may_delete(may)),
+            Self::Trim(trim) => trim.update(|trim| trim.may_delete(may)),
+        }
+    }
+
+    /// The capture stays after all.
+    pub(crate) fn keep(&self, failed: Option<&'static str>) {
+        match self {
+            Self::Editor(editor) => editor.update(|editor| editor.stays(failed)),
+            Self::Trim(trim) => trim.update(|trim| trim.stays(failed)),
+        }
+    }
+
+    pub(crate) fn bring_back(&self) {
+        match self {
+            Self::Editor(editor) => editor.bring_back(),
+            Self::Trim(trim) => trim.bring_back(),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        match self {
+            Self::Editor(editor) => editor.close(),
+            Self::Trim(trim) => trim.close(),
+        }
+    }
+
+    fn show(&self) {
+        match self {
+            Self::Editor(editor) => editor.show(),
+            Self::Trim(trim) => trim.show(),
+        }
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         match self {
             Self::Editor(editor) => editor.is_open(),
@@ -244,12 +287,25 @@ impl<S: Shell> Place<S> {
     }
 }
 
+/// Of one press, each with the file of its revision.
+type Files = Vec<(Revision, PathBuf)>;
+
+/// The window a Save As… was pressed in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    Library,
+    /// Or the capture itself, which has just got it.
+    Capture,
+}
+
 pub struct Captures<S: Shell> {
     pub shell: S,
     pub writer: Sender<Order<S>>,
     pub editors: Windows<S::Host<Editor>>,
     /// The item whose window opened by itself last.
     untouched: Cell<Option<u64>>,
+    /// Items in the window that opened by itself, not closed since.
+    fresh: RefCell<HashSet<u64>>,
     pub trimmers: Windows<S::Host<Trim>>,
     /// Until its file is in the history.
     pub recording: RefCell<recorder::Flow<S>>,
@@ -261,10 +317,18 @@ pub struct Captures<S: Shell> {
     promise: Arc<()>,
     pub(crate) sync: RefCell<Sync>,
     pub(crate) library: RefCell<Option<S::Host<Library>>>,
-    /// Shared by every Save from its press to its end.
+    /// Shared by every Save As… from its press to its end, but not while the person is asked where:
+    /// the captures are in the Library, and quitting loses nothing.
     saves: Arc<()>,
-    /// Of the one Save that writes.
+    /// Of the one that writes.
     turn: Arc<Mutex<()>>,
+    /// To be asked about, one after the other.
+    unplaced: RefCell<VecDeque<(Files, Asker)>>,
+    placing: Cell<bool>,
+    /// Recordings that ended under that dialog: their windows would lie behind it.
+    late: RefCell<Vec<(u64, writer::Film<S>)>>,
+    /// Items in a Save As…, once for each, until it is written or canceled.
+    exporting: RefCell<Vec<u64>>,
 }
 
 impl<S: Shell> Captures<S> {
@@ -285,6 +349,7 @@ impl<S: Shell> Captures<S> {
             writer,
             editors: Windows::default(),
             untouched: Cell::default(),
+            fresh: RefCell::default(),
             trimmers: Windows::default(),
             exports: Exports::default(),
             previous: Cell::default(),
@@ -294,6 +359,10 @@ impl<S: Shell> Captures<S> {
             library: RefCell::default(),
             saves: Arc::default(),
             turn: Arc::default(),
+            unplaced: RefCell::default(),
+            placing: Cell::default(),
+            late: RefCell::default(),
+            exporting: RefCell::default(),
         }
     }
 
@@ -386,12 +455,22 @@ impl<S: Shell> Captures<S> {
     pub fn recorded(&self, item: Item, file: HandedOut, shown: Option<writer::Film<S>>) {
         let revision = Revision::from(&item);
         let claim = self.recording.borrow_mut().claim();
-        if let Some((display, (recording, picture))) = self.shell.display().zip(shown)
-            && let Some(window) = self.show_recording(display, revision.item, recording)
+        if let Some(film) = shown {
+            if self.placing.get() {
+                self.late.borrow_mut().push((revision.item, film));
+            } else {
+                self.show_film(revision.item, film);
+            }
+        }
+        self.deliver(Some(Output::CopyFile), revision, claim, None, file);
+    }
+
+    fn show_film(&self, id: u64, (recording, picture): writer::Film<S>) {
+        if let Some(display) = self.shell.display()
+            && let Some(window) = self.show_recording(display, id, recording)
         {
             window.update(|trim| picture.map_or_else(Vec::new, |first| trim.picture(first)));
         }
-        self.deliver(Some(Output::CopyFile), revision, claim, None, file);
     }
 
     /// What follows once `revision` is in the history. The writer has copied an image already;
@@ -414,36 +493,137 @@ impl<S: Shell> Captures<S> {
         }
         match (output, file) {
             (Some(Output::Upload), _) => self.upload(revision, change, true),
-            (Some(Output::Save), Some(file)) => self.save(revision, file),
+            (Some(Output::Save), Some(file)) => self.save(vec![(revision, file)], Asker::Capture),
             _ => {}
         }
     }
 
-    /// `file` is of `revision`, whatever was stored since.
-    pub(crate) fn save(&self, revision: Revision, file: PathBuf) {
+    /// Asks where, or after what covers the dialog. Each file is of its revision, whatever was stored
+    /// since.
+    pub(crate) fn save(&self, files: Files, from: Asker) {
+        let ids = files.iter().map(|(revision, _)| revision.item);
+        self.exporting.borrow_mut().extend(ids);
+        self.show_exporting(&files);
+        self.unplaced.borrow_mut().push_back((files, from));
+        // Not inside the answer to the press: that would last as long as the dialog.
+        self.shell
+            .post(|| S::with(|captures| captures.shell.present(Self::place_next)));
+    }
+
+    fn exported(&self, files: &Files) {
+        for (revision, _) in files {
+            let mut all = self.exporting.borrow_mut();
+            if let Some(at) = all.iter().position(|id| *id == revision.item) {
+                all.swap_remove(at);
+            }
+        }
+        self.show_exporting(files);
+    }
+
+    fn show_exporting(&self, files: &Files) {
+        for (revision, _) in files {
+            if let Some(place) = self.place(revision.item) {
+                place.may_delete(!self.is_exporting(revision.item));
+            }
+        }
+    }
+
+    pub(crate) fn is_exporting(&self, id: u64) -> bool {
+        self.exporting.borrow().contains(&id)
+    }
+
+    /// Whether the dialog of Save As… is open.
+    pub fn is_placing(&self) -> bool {
+        self.placing.get()
+    }
+
+    fn place_next(&self) {
+        // The one that is open comes back for the rest.
+        if self.placing.get() {
+            return;
+        }
+        let next = self.unplaced.borrow_mut().pop_front();
+        let Some((files, from)) = next else {
+            for (id, film) in self.late.take() {
+                if self.place(id).is_none() {
+                    self.show_film(id, film);
+                }
+            }
+            return;
+        };
+        self.placing.set(true);
+        changed(&self.shell);
+        let target = self.ask_where(&files, from);
+        self.placing.set(false);
+        if let Some(target) = target {
+            self.write_files(files, target);
+        } else {
+            self.exported(&files);
+        }
+        changed(&self.shell);
+        self.shell.present(Self::place_next);
+    }
+
+    fn ask_where(&self, files: &Files, from: Asker) -> Option<Target> {
+        let [(revision, file)] = &files[..] else {
+            let folder = self.shell.ask_where(None, &Wanted::Folder(files.len()));
+            return folder.map(Target::Folder);
+        };
+        let place = self.place_of(*revision);
+        let place = place.filter(|place| from == Asker::Capture && place.is_open());
+        if let Some(place) = &place {
+            place.show();
+        }
+        let path = self.shell.ask_where(place.as_ref(), &Wanted::File(file))?;
+        Some(Target::file(path, file))
+    }
+
+    fn write_files(&self, files: Files, target: Target) {
         // Onto another disk it takes a while.
-        if let Some(place @ Place::Trim(_)) = self.place_of(revision) {
+        if let [(revision, _)] = files[..]
+            && let Some(place @ Place::Trim(_)) = self.place_of(revision)
+        {
             place.tell(Status::Said("Saving…"));
         }
-        let folder = self.shell.folder(Media::of(&file));
         let (system, saves, turn) = (self.shell.clone(), self.saves.clone(), self.turn.clone());
         self.exports.run(move || {
             let turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-            let result = saved::save::<S>(&file, revision.output, folder);
+            let mut done = Vec::new();
+            for (revision, file) in &files {
+                let result = saved::save(file, revision.output, &target);
+                let failed = result.is_err();
+                done.push(result.map_err(|error| saved::why_not(&error)));
+                // The others would fail as well, each after its timeout.
+                if failed {
+                    break;
+                }
+            }
             drop(turn);
-            // Deleted meanwhile.
-            let gone = result.is_err() && !file.exists();
-            let result = result.map_err(|error| saved::why_not(&error));
             system.post(move || {
                 S::with(|captures| {
-                    if !gone {
-                        captures.saved(revision, result);
+                    match &files[..] {
+                        [(revision, _)] => captures.saved(*revision, done.remove(0)),
+                        all => captures.saved_several(all.len(), done),
                     }
                     drop(saves);
+                    captures.exported(&files);
                     changed(&captures.shell);
                 });
             });
         });
+    }
+
+    fn saved_several(&self, count: usize, done: Vec<Result<PathBuf, &'static str>>) {
+        let written = done.iter().filter(|one| one.is_ok()).count();
+        for _ in 0..written {
+            self.tell_library(Done::Saved);
+        }
+        if let Some(Err(why)) = done.last() {
+            let left = count - written;
+            let details =
+                format!("{left} of {count} copies are missing. The captures are in the Library.");
+            self.shell.fail(why, details);
+        }
     }
 
     /// In the folders of the person, else one of the Library.
@@ -479,8 +659,10 @@ impl<S: Shell> Captures<S> {
             return;
         }
         match why {
-            Some(why) => self.ask_for_folder(why),
-            None => self.tell_library("Saved"),
+            Some(why) => self
+                .shell
+                .fail(why, "The capture is in the Library.".into()),
+            None => self.tell_library(Done::Saved),
         }
     }
 
@@ -510,23 +692,8 @@ impl<S: Shell> Captures<S> {
         })
     }
 
-    fn ask_for_folder(&self, why: &'static str) {
-        self.shell.present(move |captures| {
-            let question = Question {
-                title: format!("{why}."),
-                details: "The capture is saved in the Library.".into(),
-                act: "Open Settings",
-                more: None,
-                leave: "Close",
-                careful: false,
-            };
-            if captures.shell.ask(&question) {
-                captures.shell.show_general();
-            }
-        });
-    }
-
     fn closed(&self, id: u64) {
+        self.fresh.borrow_mut().remove(&id);
         self.editors.forget(id);
         self.trimmers.forget(id);
     }
@@ -556,6 +723,7 @@ impl<S: Shell> Captures<S> {
         self.dismiss();
         let editor = self.edit(Some(display), opened)?;
         self.untouched.set(Some(id));
+        self.fresh.borrow_mut().insert(id);
         Some(editor)
     }
 
@@ -568,6 +736,7 @@ impl<S: Shell> Captures<S> {
         self.dismiss();
         let trim = self.play(Some(display), id, opened)?;
         self.untouched.set(Some(id));
+        self.fresh.borrow_mut().insert(id);
         Some(trim)
     }
 
@@ -584,6 +753,7 @@ impl<S: Shell> Captures<S> {
             move || S::with(|captures| captures.closed(id)),
         )?;
         self.trimmers.add(id, trim.clone());
+        Place::<S>::Trim(trim.clone()).may_delete(!self.is_exporting(id));
         Some(trim)
     }
 
@@ -671,6 +841,7 @@ impl<S: Shell> Captures<S> {
             move || S::with(|captures| captures.closed(id)),
         )?;
         self.editors.add(id, editor.clone());
+        Place::<S>::Editor(editor.clone()).may_delete(!self.is_exporting(id));
         Some(editor)
     }
 
@@ -726,7 +897,7 @@ impl<S: Shell> Captures<S> {
             EditorCommand::CopyLink(revision, link) => self.copy_link(revision, link),
             EditorCommand::CheckLink => self.compare_links(),
             EditorCommand::Reveal(file) => self.shell.reveal(vec![file]),
-            EditorCommand::ShowFolders => self.shell.show_general(),
+            EditorCommand::Delete => self.delete_here(id, self.fresh.borrow().contains(&id)),
         }
     }
 
@@ -771,7 +942,7 @@ impl<S: Shell> Captures<S> {
             trim::Command::CopyLink(revision, link) => self.copy_link(revision, link),
             trim::Command::CheckLink => self.compare_links(),
             trim::Command::Reveal(file) => self.shell.reveal(vec![file]),
-            trim::Command::ShowFolders => self.shell.show_general(),
+            trim::Command::Delete => self.delete_here(id, self.fresh.borrow().contains(&id)),
             _ => {}
         }
     }
@@ -907,6 +1078,7 @@ impl<S: Shell> Captures<S> {
             () if self.uploading() => Busy::Uploading,
             () if trimming
                 || self.saving()
+                || self.placing.get()
                 || recording.is_active()
                 || !self.exports.wait(Duration::ZERO) =>
             {

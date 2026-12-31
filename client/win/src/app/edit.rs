@@ -1,35 +1,34 @@
 use std::collections::BTreeMap;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use papershot_core::brand::NAME;
 use papershot_core::canvas::TextMeasure;
-use papershot_core::captures::{self, Answer, Captures, Question};
+use papershot_core::captures::{self, Answer, Captures, Place, Question};
 use papershot_core::cloud::List;
 use papershot_core::editor::trim::{Command as TrimCommand, Store, Trim};
 use papershot_core::editor::{Command as EditorCommand, Editor};
 use papershot_core::history::History;
 use papershot_core::history::writer::{self, Opened};
 use papershot_core::library::{Command as LibraryCommand, Entry, Library};
-use papershot_core::saved::{Folder, Media};
+use papershot_core::saved::{Media, Wanted};
 use papershot_core::settings::Shell as _;
 use papershot_core::settings::window::{Account, Window as Settings};
 use papershot_core::surface::{Clip, Surface};
 use papershot_core::tools::ToolSettings;
 use papershot_core::upload::server::Server;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::System::Shutdown::ShutdownBlockReasonCreate;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{
-    ILFindLastID, ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName,
-};
+use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IDCANCEL, SetForegroundWindow};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
 use super::{App, current_monitor, fail, notify, with};
 use crate::exchange::{self, Claim};
@@ -151,10 +150,35 @@ impl captures::Shell for System {
         });
     }
 
-    fn folder(&self, kind: Media) -> Option<Folder> {
-        let mut folder = None;
-        with(|app| folder = app.settings.folder(kind));
-        folder
+    fn ask_where(&self, over: Option<&Place<Self>>, wanted: &Wanted) -> Option<PathBuf> {
+        let over = over.and_then(|place| match place {
+            Place::Editor(editor) => editor.window(),
+            Place::Trim(trim) => trim.window(),
+        });
+        let mut chosen = None;
+        with(|app| {
+            if app.asking.replace(true) {
+                return;
+            }
+            let answer = in_front(app.window, over, |owner| {
+                ask_where(owner, wanted, |open| {
+                    app.chooser.replace(Some(open));
+                })
+            });
+            app.chooser.take();
+            app.asking.set(false);
+            if app.quits.take() {
+                let system = self.clone();
+                writer::Shell::post(self, move || {
+                    with(|app| {
+                        system.told("Could not quit.", app.quit());
+                    });
+                });
+            }
+            app.present_waiting();
+            chosen = self.told("Could not open Save As.", answer).flatten();
+        });
+        chosen
     }
 
     fn show_general(&self) {
@@ -246,10 +270,6 @@ impl captures::Shell for System {
     fn entries(history: &History, list: &List) -> Vec<Entry> {
         library::entries(history, list)
     }
-
-    fn publish(temp: &Path, to: &Path) -> io::Result<()> {
-        library::publish(temp, to)
-    }
 }
 
 /// Free with `ILFree`.
@@ -290,6 +310,77 @@ fn reveal(files: &[PathBuf]) -> windows::core::Result<()> {
     result
 }
 
+/// `act` shows a dialog over `over`, else over our active window: it takes no input meanwhile.
+fn in_front<T>(tray: HWND, over: Option<HWND>, act: impl FnOnce(HWND) -> T) -> T {
+    unsafe {
+        let active = over.unwrap_or_else(|| GetActiveWindow());
+        let owner = if active.is_invalid() { tray } else { active };
+        let foreground = GetForegroundWindow();
+        let _ = SetForegroundWindow(owner);
+        let answer = act(owner);
+        // The tray has no window to see: the keyboard would stay with it.
+        if !foreground.is_invalid() {
+            let _ = SetForegroundWindow(foreground);
+        }
+        answer
+    }
+}
+
+/// Windows remembers the last folder by this id, one for both dialogs.
+const DIALOG: GUID = GUID::from_u128(0x6b1f0f0e_52c4_4d0b_9a63_2f8e1c7d9a45);
+
+/// `None`: canceled.
+fn ask_where(
+    owner: HWND,
+    wanted: &Wanted,
+    opens: impl FnOnce(IOleWindow),
+) -> windows::core::Result<Option<PathBuf>> {
+    unsafe {
+        let (dialog, options): (IFileDialog, _) = match wanted {
+            Wanted::File(file) => {
+                let dialog: IFileSaveDialog =
+                    CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+                let kind = file.extension().unwrap_or_default().to_string_lossy();
+                let title = HSTRING::from(kind.to_uppercase());
+                let (pattern, kind) = (HSTRING::from(format!("*.{kind}")), HSTRING::from(&*kind));
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(title.as_ptr()),
+                    pszSpec: PCWSTR(pattern.as_ptr()),
+                }])?;
+                dialog.SetDefaultExtension(&kind)?;
+                dialog.SetFileName(&HSTRING::from(file.file_name().unwrap_or_default()))?;
+                (dialog.cast()?, FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES)
+            }
+            Wanted::Folder(count) => {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+                let title = format!("Choose a folder for {count} captures");
+                dialog.SetTitle(&HSTRING::from(title))?;
+                (dialog.cast()?, FOS_PICKFOLDERS)
+            }
+        };
+        dialog.SetClientGuid(&DIALOG)?;
+        dialog.SetOptions(dialog.GetOptions()? | options | FOS_FORCEFILESYSTEM)?;
+        let first = match wanted.media() {
+            Media::Picture => &FOLDERID_Pictures,
+            Media::Video => &FOLDERID_Videos,
+        };
+        // Only until it remembers one.
+        if let Ok(first) = SHGetKnownFolderItem::<IShellItem>(first, KF_FLAG_DEFAULT, None) {
+            dialog.SetDefaultFolder(&first)?;
+        }
+        opens(dialog.cast()?);
+        match dialog.Show(Some(owner)) {
+            Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+            result => result?,
+        }
+        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let chosen = path.to_string();
+        CoTaskMemFree(Some(path.as_ptr().cast()));
+        Ok(Some(chosen?.into()))
+    }
+}
+
 fn dialog(tray: HWND, question: &Question) -> windows::core::Result<Answer> {
     const ACT: i32 = 100;
     const MORE: i32 = 101;
@@ -312,13 +403,8 @@ fn dialog(tray: HWND, question: &Question) -> windows::core::Result<Answer> {
         buttons.insert(1, button(MORE, &more));
     }
     let mut pressed = 0;
-    unsafe {
-        // The window it is about takes no input meanwhile.
-        let active = GetActiveWindow();
-        let owner = if active.is_invalid() { tray } else { active };
-        let foreground = GetForegroundWindow();
-        let _ = SetForegroundWindow(owner);
-        let shown = TaskDialogIndirect(
+    in_front(tray, None, |owner| unsafe {
+        TaskDialogIndirect(
             &TASKDIALOGCONFIG {
                 cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
                 hwndParent: owner,
@@ -334,13 +420,8 @@ fn dialog(tray: HWND, question: &Question) -> windows::core::Result<Answer> {
             Some(&mut pressed),
             None,
             None,
-        );
-        // The tray has no window to see: the keyboard would stay with it.
-        if !foreground.is_invalid() {
-            let _ = SetForegroundWindow(foreground);
-        }
-        shown?;
-    }
+        )
+    })?;
     Ok(match pressed {
         ACT => Answer::Act,
         MORE => Answer::More,

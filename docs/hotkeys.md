@@ -24,7 +24,7 @@ Text focus keeps modified shortcuts. Esc ends editing, Enter commits, Shift+Ente
 
 Global `record.toggle` enters and leaves record mode, records the chosen area, stops. Focused area: Enter records, arrows, Esc. The bar never has the keyboard: Discard Recording has no chord: the menu shows it only during a recording.
 
-Trim: Space plays, ←/→ step, Esc closes keeping the cut. Edit bindings include undo, redo, copy, copy and close, save and upload.
+Trim: Space plays, ←/→ step, Esc closes keeping the cut. Edit bindings include undo, redo, copy, copy and close, Save As…, upload.
 
 ## Library
 

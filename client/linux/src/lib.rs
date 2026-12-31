@@ -14,6 +14,7 @@ pub mod instance;
 pub mod library;
 pub mod login;
 pub mod media;
+pub mod save_dialog;
 pub mod screen;
 pub mod shortcuts;
 pub mod tray;

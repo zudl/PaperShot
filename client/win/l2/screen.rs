@@ -1071,11 +1071,8 @@ fn end_with_us(child: &Child) -> Done<()> {
 }
 
 fn write_settings(home: &Path, format: &str, sound: bool) -> Done<()> {
-    let saved = home.join("Saved");
-    fs::create_dir_all(&saved).map_err(failure)?;
-    // Else every capture lands in the real Pictures. `Debug` escapes the backslashes.
     let text = format!(
-        r#"{{"checkUpdates":false,"saveTo":{{"pictures":{saved:?},"videos":{saved:?}}},"recording":{{"format":"{format}","systemSound":{sound}}}}}"#
+        r#"{{"checkUpdates":false,"recording":{{"format":"{format}","systemSound":{sound}}}}}"#
     );
     let directory = home.join(FOLDER);
     fs::create_dir_all(&directory).map_err(failure)?;

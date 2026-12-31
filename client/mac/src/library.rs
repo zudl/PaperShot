@@ -1,8 +1,6 @@
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
+use std::io;
 use std::path::Path;
 use std::rc::Rc;
-use std::{fs, io};
 
 use objc2::rc::autoreleasepool;
 use objc2::{AnyThread, MainThreadMarker};
@@ -71,24 +69,6 @@ pub fn trash(path: &Path) -> io::Result<()> {
             .trashItemAtURL_resultingItemURL_error(url.as_ref(), None)
             .map_err(|error| io::Error::other(error.localizedDescription().to_string()))
     })
-}
-
-pub fn publish(temp: &Path, to: &Path) -> io::Result<()> {
-    let [old, new] = [temp, to].map(|path| CString::new(path.as_os_str().as_bytes()));
-    let (old, new) = (old?, new?);
-    if unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::ENOTSUP) {
-        return Err(error);
-    }
-    // exFAT, FAT32: a file that comes in this moment is lost.
-    match fs::symlink_metadata(to) {
-        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(temp, to),
-        Err(error) => Err(error),
-    }
 }
 
 pub fn thumbnail(path: &Path, size: PixelSize) -> Thumbnail {
@@ -189,28 +169,4 @@ pub fn pixels(image: &CGImage, limit: PixelSize) -> Option<Image> {
         },
         pixels,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_new_file_never_replaces_one() {
-        let name = format!("shot-publish-{}", std::process::id());
-        let root = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir(&root).unwrap();
-        let [temp, to] = ["temp", "to"].map(|name| root.join(name));
-        fs::write(&temp, "ours").unwrap();
-        fs::write(&to, "theirs").unwrap();
-        let taken = publish(&temp, &to).unwrap_err();
-        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&to).unwrap(), b"theirs");
-        fs::remove_file(&to).unwrap();
-        publish(&temp, &to).unwrap();
-        assert_eq!(fs::read(&to).unwrap(), b"ours");
-        assert!(!temp.exists());
-        fs::remove_dir_all(&root).unwrap();
-    }
 }

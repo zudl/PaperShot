@@ -3,7 +3,6 @@ use crate::canvas::{Canvas, Font, Path, TextMeasure};
 use crate::event::{Event, Key, View};
 use crate::geometry::Rect;
 use crate::keymap::{Action, Binding, Platform};
-use crate::saved::Media;
 use crate::surface::{Effect, Surface, TextField};
 use crate::update::{Act, Step};
 use crate::upload::server::{self, Choice};
@@ -30,13 +29,6 @@ const QUALITIES: [Quality; 3] = [Quality::Low, Quality::Medium, Quality::High];
 const HOTKEY_TOP: f64 = 108.0;
 const HOTKEY_HEIGHT: f64 = 36.0;
 const VISIBLE_HOTKEYS: usize = 10;
-const FOLDERS_TOP: f64 = if brand::UPDATES.is_some() {
-    316.0
-} else {
-    204.0
-};
-const FOLDER_HEIGHT: f64 = 38.0;
-
 pub enum Command {
     /// Of what changes elsewhere: the window came to the front, its tab, something typed or not.
     Shown,
@@ -46,7 +38,6 @@ pub enum Command {
     CheckUpdates(bool),
     /// The shell does all but the check, then passes it on.
     Update(Act),
-    ChooseFolder(Media),
     UploadExpiry(u16),
     Connect,
     CancelConnect,
@@ -173,62 +164,6 @@ impl Entry {
             theme.text,
         );
         canvas.restore();
-    }
-}
-
-struct FolderRow {
-    label: &'static str,
-    kind: Media,
-    path: String,
-    room: Rect,
-    hovered: bool,
-    choose: Button,
-}
-
-impl FolderRow {
-    fn new(label: &'static str, kind: Media) -> Self {
-        Self {
-            label,
-            kind,
-            path: String::new(),
-            room: Rect::default(),
-            hovered: false,
-            choose: button("Choose…"),
-        }
-    }
-
-    fn paint(&self, canvas: &mut dyn Canvas, theme: &Theme) {
-        let middle = self.room.y + self.room.height / 2.0;
-        theme.text(canvas, self.label, theme.px(42.0), middle, theme.text);
-        let path = shortened(&self.path, |path| {
-            theme.measure(canvas, path).width <= self.room.width
-        });
-        theme.text(canvas, &path, self.room.x, middle, theme.secondary);
-        self.choose.paint(canvas, theme);
-    }
-
-    /// The whole path, over the rows: in as many lines as it takes.
-    fn paint_hint(&self, canvas: &mut dyn Canvas, theme: &Theme, surface: Rect) {
-        let width = surface.width - theme.px(40.0);
-        let mut rest: Vec<char> = self.path.chars().collect();
-        let mut bar = self.room;
-        while !rest.is_empty() {
-            let fits = |count: &usize| {
-                let line: String = rest[..*count].iter().collect();
-                theme.measure(canvas, &line).width <= width
-            };
-            let mut count = (1..=rest.len()).rev().find(fits).unwrap_or(1);
-            if count < rest.len() {
-                let apart = |letter: &char| matches!(letter, '/' | '\\' | ' ');
-                count = rest[..count]
-                    .iter()
-                    .rposition(apart)
-                    .map_or(count, |at| at + 1);
-            }
-            let line: String = rest.drain(..count).collect();
-            theme.hint(canvas, &line, self.room, bar, surface);
-            bar.y += theme.px(Theme::HINT);
-        }
     }
 }
 
@@ -399,7 +334,6 @@ pub struct Window {
     update: Button,
     retention: NumberField,
     retention_note: String,
-    folders: [FolderRow; 2],
     account: Account,
     account_note: String,
     account_button: Button,
@@ -467,10 +401,6 @@ impl Window {
             update: button(""),
             retention: NumberField::new(settings.retention_days, RETENTION_DAYS),
             retention_note: "Older ones are cleaned up, except Keep Local.".into(),
-            folders: [
-                FolderRow::new("Save pictures to", Media::Picture),
-                FolderRow::new("Save videos to", Media::Video),
-            ],
             account: Account::Disconnected,
             account_note: String::new(),
             account_button: button("Connect"),
@@ -556,12 +486,6 @@ impl Window {
         match self.tab {
             Tab::General => vec![Effect::Redraw(self.bounds)],
             _ => Vec::new(),
-        }
-    }
-
-    pub fn set_folders(&mut self, paths: [String; 2]) {
-        for (row, path) in self.folders.iter_mut().zip(paths) {
-            row.path = path;
         }
     }
 
@@ -771,7 +695,7 @@ impl Window {
         let (note, ink) = match self.reserve_note {
             Some(why) => (why.into(), theme.failure()),
             None if listed.is_empty() => (
-                "Used if the main address is unreachable. Separate with commas.".into(),
+                "Fallback if the main address fails. Comma-separated.".into(),
                 theme.secondary,
             ),
             None => (
@@ -892,11 +816,6 @@ impl Window {
         self.retention.control().rect = rect(428.0, 142.0, 84.0, 28.0);
         self.update.control.rect = rect(372.0, 212.0, 140.0, 28.0);
         self.updates.control.rect = rect(476.0, 274.0, 36.0, 20.0);
-        for (index, row) in self.folders.iter_mut().enumerate() {
-            let y = FOLDERS_TOP + 12.0 + index as f64 * FOLDER_HEIGHT;
-            row.room = rect(158.0, y, 232.0, 28.0);
-            row.choose.control.rect = rect(400.0, y, 112.0, 28.0);
-        }
         self.account_button.control.rect = rect(400.0, 84.0, 112.0, 28.0);
         self.upload_expiry.control().rect = rect(428.0, 162.0, 84.0, 28.0);
         self.open_web.control.rect = rect(400.0, 214.0, 112.0, 28.0);
@@ -1076,18 +995,6 @@ impl Surface for Window {
                     self.update.paint(canvas, &theme);
                     self.updates.paint(canvas, &theme);
                 }
-                let height = 2.0 * FOLDER_HEIGHT + 44.0;
-                panel(canvas, &theme, 24.0, FOLDERS_TOP, 512.0, height);
-                for row in &self.folders {
-                    row.paint(canvas, &theme);
-                }
-                line(
-                    canvas,
-                    "Used only by Save. The Library has every capture. GIFs save with videos.",
-                    42.0,
-                    FOLDERS_TOP + 2.0 * FOLDER_HEIGHT + 24.0,
-                    theme.secondary,
-                );
             }
             Tab::Hotkeys => self.paint_hotkeys(canvas, theme),
             Tab::Advanced => self.paint_advanced(canvas, theme),
@@ -1186,10 +1093,6 @@ impl Surface for Window {
             let version = format!("{NAME} {VERSION}");
             line(canvas, &version, 24.0, 508.0, theme.secondary);
         }
-        let hovered = self.folders.iter().find(|row| row.hovered);
-        if let Some(row) = hovered.filter(|_| self.tab == Tab::General) {
-            row.paint_hint(canvas, &theme, self.bounds);
-        }
     }
 
     fn event(&mut self, event: &Event, _: &dyn TextMeasure) -> Vec<Effect<Command>> {
@@ -1260,8 +1163,6 @@ impl Window {
                 if brand::UPDATES.is_some() {
                     controls.extend([&mut self.update.control, &mut self.updates.control]);
                 }
-                let rows = self.folders.iter_mut();
-                controls.extend(rows.map(|row| &mut row.choose.control));
             }
             Tab::Account => controls.extend([
                 &mut self.account_button.control,
@@ -1334,19 +1235,6 @@ impl Window {
                         && let Some(act) = self.step.act
                     {
                         out.push(Effect::Command(Command::Update(act)));
-                    }
-                }
-                for row in &mut self.folders {
-                    if row.choose.event(event, &mut out) {
-                        out.push(Effect::Command(Command::ChooseFolder(row.kind)));
-                    }
-                    let hovered = match *event {
-                        Event::PointerMove { at, .. } => row.room.contains(at),
-                        Event::PointerLeave => false,
-                        _ => continue,
-                    };
-                    if std::mem::replace(&mut row.hovered, hovered) != hovered {
-                        out.push(Effect::Redraw(self.bounds));
                     }
                 }
                 if let Some(result) = self.retention.event(event, &self.theme, &mut out) {

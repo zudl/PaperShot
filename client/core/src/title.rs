@@ -6,7 +6,6 @@ use crate::canvas::{Canvas, Path, TextMeasure};
 use crate::event::{Event, View};
 use crate::geometry::{Point, Rect};
 use crate::keymap::{Keymap, Platform};
-use crate::saved::IN_USE;
 use crate::slip::{Hit, Slip};
 use crate::surface::Effect;
 use crate::toolbar::icon;
@@ -19,28 +18,33 @@ const PADDING: f64 = 10.0;
 
 const COPY: usize = 2;
 const UPLOAD: usize = 4;
+const DELETE: usize = 5;
+/// From the pair beside it.
+const APART: f64 = 10.0;
 /// Beside what was just done, only as long as that is said.
-const OFFER: usize = 5;
+const OFFER: usize = 6;
 const OFFER_GAP: f64 = 8.0;
-const ACTIONS: [&str; 6] = [
+const ACTIONS: [&str; 7] = [
     "edit.undo",
     "edit.redo",
     "edit.copy",
     "edit.save",
     "edit.upload",
+    // Neither has a hotkey.
+    "",
     "",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Offer {
     Show(PathBuf),
-    Folders,
 }
 
 pub enum Clicked {
+    /// The whole capture.
+    Delete,
     Action(&'static str),
     Show(PathBuf),
-    Folders,
     Open(String),
     CopyLink(Upload),
 }
@@ -51,9 +55,11 @@ pub struct Title {
     theme: Theme,
     surface: Rect,
     row: Rect,
-    buttons: [Button; 6],
+    buttons: [Button; 7],
     hovered: Option<usize>,
-    name: String,
+    may_delete: bool,
+    /// From the press until the capture is gone, or stays.
+    deleting: bool,
     status: Option<Status>,
     offered: Option<Offer>,
     pub slip: Slip,
@@ -69,15 +75,19 @@ pub(crate) fn show_label(platform: Platform) -> &'static str {
     }
 }
 
+/// While there is nothing else to say; the first one that has room.
+const RESTS: [&str; 2] = ["Autosaves to Library", "In Library"];
+
 impl Title {
     /// Logical.
     pub const HEIGHT: f64 = 34.0;
 
-    pub fn new(platform: Platform, keymap: Rc<Keymap>, name: String) -> Self {
+    pub fn new(platform: Platform, keymap: Rc<Keymap>) -> Self {
         let mut buttons = ACTIONS.map(|id| Button::new(Face::Icon(icon(id))));
         buttons[COPY].face = Face::Quiet("Copy".into());
-        buttons[COPY + 1].face = Face::Quiet("Save".into());
+        buttons[COPY + 1].face = Face::Quiet("Save As…".into());
         buttons[UPLOAD].face = Face::Primary("Upload".into());
+        buttons[DELETE].face = Face::Danger(icon("delete"));
         Self {
             platform,
             keymap,
@@ -86,7 +96,8 @@ impl Title {
             row: Rect::default(),
             buttons,
             hovered: None,
-            name,
+            may_delete: true,
+            deleting: false,
             status: None,
             offered: None,
             slip: Slip::new(Theme::new(View::default())),
@@ -123,6 +134,8 @@ impl Title {
             button.control.rect = Rect::new(right - width, y, width, height);
             right -= width + theme.px(if index == UPLOAD { 7.0 } else { 0.0 });
         }
+        let x = right - theme.px(APART) - height;
+        self.buttons[DELETE].control.rect = Rect::new(x, y, height, height);
         if self.offered.is_some() {
             self.place_offer(measure);
         }
@@ -196,28 +209,10 @@ impl Title {
         out: &mut Vec<Effect<C>>,
     ) {
         self.tell(Some(status), out);
-        let label = match (&offer, self.platform) {
-            (Offer::Show(_), platform) => show_label(platform),
-            (Offer::Folders, _) => "Settings",
-        };
-        self.buttons[OFFER].face = Face::Plain(label.into());
+        self.buttons[OFFER].face = Face::Plain(show_label(self.platform).into());
         self.offered = Some(offer);
         self.place_offer(measure);
         out.push(Effect::Redraw(self.row));
-    }
-
-    pub fn unsaved<C>(
-        &mut self,
-        why: &'static str,
-        measure: &dyn TextMeasure,
-        out: &mut Vec<Effect<C>>,
-    ) {
-        let said = Status::Failed(why);
-        if why == IN_USE {
-            self.tell(Some(said), out);
-        } else {
-            self.offer(said, Offer::Folders, measure, out);
-        }
     }
 
     /// The next press or key ends the offer, except the press on it. A failure stays.
@@ -250,7 +245,7 @@ impl Title {
     fn name_room(&self) -> (f64, f64) {
         let gap = self.theme.px(8.0);
         let left = self.buttons[COPY - 1].control.rect.right() + gap;
-        (left, self.buttons[COPY].control.rect.x - gap)
+        (left, self.buttons[DELETE].control.rect.x - gap)
     }
 
     pub fn show<C>(&mut self, undo: bool, redo: bool, uncopied: bool, out: &mut Vec<Effect<C>>) {
@@ -332,10 +327,14 @@ impl Title {
             if button.event(event, out) {
                 clicked = Some(match &self.offered {
                     Some(Offer::Show(file)) if index == OFFER => Clicked::Show(file.clone()),
-                    Some(Offer::Folders) if index == OFFER => Clicked::Folders,
+                    _ if index == DELETE => Clicked::Delete,
                     _ => Clicked::Action(ACTIONS[index]),
                 });
             }
+        }
+        if matches!(clicked, Some(Clicked::Delete)) {
+            self.deleting = true;
+            self.show_delete(out);
         }
         clicked
     }
@@ -358,6 +357,7 @@ impl Title {
                 crate::document::union(left.control.rect, right.control.rect),
             );
         }
+        theme.group(canvas, self.buttons[DELETE].control.rect);
         let shown = &self.buttons[..OFFER + usize::from(self.offered.is_some())];
         for (index, button) in shown.iter().enumerate() {
             match self.slip.progress().filter(|_| index == UPLOAD) {
@@ -369,9 +369,50 @@ impl Title {
             .hinted()
             .filter(|_| !self.hint_in_row && !self.slip.is_seen())
         {
-            let hint = self.keymap.hint(ACTIONS[index], self.platform);
+            let hint = self.hint(index);
             let of = self.buttons[index].control.rect;
             theme.hint(canvas, &hint, of, self.row, self.surface);
+        }
+    }
+
+    fn hint(&self, index: usize) -> String {
+        match index {
+            DELETE => "Delete".into(),
+            _ => self.keymap.hint(ACTIONS[index], self.platform),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn trash(&self) -> Point {
+        let Rect { x, y, .. } = self.buttons[DELETE].control.rect;
+        Point::new(x + 1.0, y + 1.0)
+    }
+
+    #[cfg(test)]
+    pub fn deletes(&self) -> bool {
+        self.buttons[DELETE].control.enabled
+    }
+
+    pub fn may_delete<C>(&mut self, may: bool, out: &mut Vec<Effect<C>>) {
+        self.may_delete = may;
+        self.show_delete(out);
+    }
+
+    /// `failed`: beside it no strip, whose button would upload the capture.
+    pub fn stays<C>(&mut self, failed: Option<&'static str>, out: &mut Vec<Effect<C>>) {
+        self.deleting = false;
+        self.show_delete(out);
+        if let Some(why) = failed {
+            self.let_go(out);
+            self.tell(Some(Status::Failed(why)), out);
+        }
+    }
+
+    fn show_delete<C>(&mut self, out: &mut Vec<Effect<C>>) {
+        let enabled = self.may_delete && !self.deleting;
+        let control = &mut self.buttons[DELETE].control;
+        if std::mem::replace(&mut control.enabled, enabled) != enabled {
+            out.push(control.redraw());
         }
     }
 
@@ -387,12 +428,13 @@ impl Title {
             .hinted()
             .filter(|_| self.hint_in_row && self.offered.is_none());
         let (text, color) = match &self.status {
-            _ if let Some(index) = hint => {
-                let hint = self.keymap.hint(ACTIONS[index], self.platform);
-                (hint, theme.secondary)
-            }
+            _ if let Some(index) = hint => (self.hint(index), theme.secondary),
             Some(status) => (status.text(), theme.text),
-            None => (self.name.clone(), theme.secondary),
+            None => {
+                let fits = |text: &&str| theme.measure(canvas, text).width <= right - left;
+                let text = RESTS.into_iter().find(fits).unwrap_or_default();
+                (text.into(), theme.secondary)
+            }
         };
         let width = theme.measure(canvas, &text).width;
         let room = Rect::new(left, self.row.y, (right - left).max(0.0), self.row.height);
