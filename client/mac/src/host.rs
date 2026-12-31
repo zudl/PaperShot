@@ -28,7 +28,6 @@ use objc2_app_kit::{
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowDepth,
     NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
-use objc2_core_foundation::{CFRetained, CFType};
 use objc2_core_graphics::CGContext;
 use objc2_foundation::{
     NSArray, NSData, NSNotification, NSObject, NSObjectNSDelayedPerforming, NSObjectProtocol,
@@ -1345,7 +1344,8 @@ impl Claim {
 
     /// One image in both formats. `Some` identifies the pasteboard ownership of this write.
     pub fn image_change(self, png: &NSData, tiff: &NSData) -> Result<Option<isize>, ()> {
-        self.write_change(|pasteboard| write_image(pasteboard, png, tiff))
+        let items = vec![image_item(png, tiff)];
+        self.write_change(|pasteboard| write_items(pasteboard, items).map(Some).ok_or(()))
     }
 
     pub fn files_change(self, files: &[PathBuf]) -> Result<Option<isize>, ()> {
@@ -1383,43 +1383,11 @@ pub fn clear(pasteboard: &NSPasteboard, change: isize) -> Option<isize> {
     (pasteboard.changeCount() == change).then(|| pasteboard.clearContents())
 }
 
-/// By the C interface: `NSPasteboard` keeps what was written through it in this process until the
-/// next copy, and the bitmap of a screen has 30 MB. As `Claim::image_change`.
-fn write_image(
-    pasteboard: &NSPasteboard,
-    png: &NSData,
-    tiff: &NSData,
-) -> Result<Option<isize>, ()> {
-    const CLIENT_IS_OWNER: u32 = 1 << 1;
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C-unwind" {
-        fn PasteboardCreate(name: &NSString, made: *mut Option<NonNull<CFType>>) -> i32;
-        fn PasteboardClear(pasteboard: &CFType) -> i32;
-        fn PasteboardSynchronize(pasteboard: &CFType) -> u32;
-        fn PasteboardPutItemFlavor(
-            pasteboard: &CFType,
-            item: usize,
-            kind: &NSString,
-            data: &NSData,
-            flags: u32,
-        ) -> i32;
-    }
-    unsafe {
-        let mut made = None;
-        PasteboardCreate(&pasteboard.name(), &mut made);
-        let own = CFRetained::from_raw(made.ok_or(())?);
-        if PasteboardClear(&own) != 0 {
-            return Err(());
-        }
-        let put = |kind, data| PasteboardPutItemFlavor(&own, 1, kind, data, 0) == 0;
-        let written = put(NSPasteboardTypePNG, png) && put(NSPasteboardTypeTIFF, tiff);
-        // Right after the clearing it is still the old one.
-        let change = pasteboard.changeCount();
-        if PasteboardSynchronize(&own) & CLIENT_IS_OWNER == 0 {
-            return Ok(None);
-        }
-        written.then_some(Some(change)).ok_or(())
-    }
+fn image_item(png: &NSData, tiff: &NSData) -> Retained<NSPasteboardItem> {
+    let item = NSPasteboardItem::new();
+    item.setData_forType(png, unsafe { NSPasteboardTypePNG });
+    item.setData_forType(tiff, unsafe { NSPasteboardTypeTIFF });
+    item
 }
 
 fn items(clip: &Clip) -> Vec<Retained<NSPasteboardItem>> {
