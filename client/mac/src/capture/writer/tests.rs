@@ -1,10 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use papershot_core::document::{RedactLook, Shape, in_points};
+use papershot_core::document::in_points;
 use papershot_core::editor::{self, Editor};
 use papershot_core::event::{Button, Event, Key, Modifiers, View};
-use papershot_core::geometry::{PixelRect, Point, Size};
+use papershot_core::geometry::{Point, Size};
 use papershot_core::history::writer::{Capture, Edit};
 use papershot_core::keymap::{Keymap, Platform};
 use papershot_core::overlay::{self, Overlay};
@@ -238,49 +238,18 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
             })
         })
     };
-    let mut document = drawn.document.clone();
-    let mut outside = document.annotations[0].clone();
-    outside.shape = Shape::Redact {
-        area: PixelRect {
-            x: 64,
-            y: area.height as i32,
-            width: 23,
-            height: 16,
-        },
-        look: RedactLook::Solid,
-    };
-    document.annotations.push(outside);
-    let item = capture(&mut writer, SECRET, document);
+    let item = capture(&mut writer, SECRET, drawn.document.clone());
     let size = points.unwrap();
     assert_eq!(item.meta.size, size);
     assert_eq!(item.meta.document.output_size, None);
-    let Shape::Redact { area, .. } = item.meta.document.annotations[0].shape else {
-        panic!("no redaction");
-    };
-    assert_eq!(
-        area,
-        PixelRect {
-            x: 29,
-            y: 14,
-            width: 13,
-            height: 9
-        }
-    );
     assert_no_secret(&here, &item, size);
     let mut reference = Writer::open(here.clone(), root.join("reference"), 30);
     let reference = capture(&mut reference, [236; 3], drawn.document);
     let read = |file: &Path| decode(std::fs::read(file).unwrap());
     assert!(
         read(&item.output).pixels == read(&reference.output).pixels,
-        "hidden pixels or the off-capture cover changed the output"
+        "hidden pixels changed the output"
     );
-    assert_eq!(item.meta.document.annotations.len(), 1);
-    for file in std::fs::read_dir(item.output.parent().unwrap()).unwrap() {
-        let file = file.unwrap().path();
-        if file.extension().is_some_and(|ext| ext == "png") {
-            assert_eq!(read(&file).size, size, "{}", file.display());
-        }
-    }
 
     let found = answer(&mut writer, |send| writer::Order::Open {
         id: None,

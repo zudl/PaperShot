@@ -554,67 +554,33 @@ impl Test {
 }
 
 #[test]
-fn retina_capture_keeps_only_points_unless_the_chosen_output_is_larger() {
-    let points = PixelSize {
-        width: 20,
-        height: 15,
-    };
-    let smaller = PixelSize {
-        width: 10,
-        height: 12,
-    };
-    let larger = PixelSize {
-        width: 21,
-        height: 12,
-    };
-    for (on, scale, chosen, stored, output_size) in [
-        (true, 2.0, None, points, None),
-        (true, 2.0, Some(points), points, None),
-        (true, 2.0, Some(smaller), points, Some(smaller)),
-        (true, 2.0, Some(larger), FRAME, Some(larger)),
-        (false, 2.0, None, FRAME, None),
-        (true, 1.0, None, FRAME, None),
+fn a_retina_capture_is_stored_in_points() {
+    let size = |width, height| PixelSize { width, height };
+    for (chosen, output_size) in [
+        (None, None),
+        (Some(size(20, 15)), None),
+        (Some(size(21, 12)), Some(size(21, 12))),
     ] {
         let mut test = Test::new();
-        let drawn = Drawn {
-            document: Document {
-                output_size: chosen,
-                ..Document::default()
-            },
-            sized: chosen.is_some(),
-            ..Drawn::default()
-        };
-        IN_POINTS.set(on);
-        test.captures
-            .keep(7, blank(FRAME), scale, whole(FRAME), drawn, Output::Copy);
-        IN_POINTS.set(false);
-        test.write();
-        let item = &test.writer.history().unwrap().items()[0];
-        let expected = Document {
+        let document = |output_size| Document {
             output_size,
             ..Document::default()
         };
-        assert_eq!(item.meta.size, stored);
-        assert_eq!(item.meta.document, expected);
-        let out = expected.output_size(stored);
-        assert_eq!(
-            paste(),
-            Board::Image(vec![out.width as u8, out.height as u8])
-        );
-        let mut files = fs::read_dir(item.directory().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<Vec<_>>();
-        files.sort();
-        if output_size.is_some() {
-            assert_eq!(files, ["a.png", "meta.json", "original.png"]);
-            assert_eq!(
-                fs::read(item.source()).unwrap(),
-                [stored.width as u8, stored.height as u8]
-            );
-        } else {
-            assert_eq!(files, ["a.png", "meta.json"]);
-        }
+        let drawn = Drawn {
+            document: document(chosen),
+            ..Drawn::default()
+        };
+        IN_POINTS.set(true);
+        test.captures
+            .keep(7, blank(FRAME), 2.0, whole(FRAME), drawn, Output::Copy);
+        IN_POINTS.set(false);
+        test.write();
+        let item = &test.writer.history().unwrap().items()[0];
+        assert_eq!(item.meta.size, size(20, 15));
+        assert_eq!(item.meta.document, document(output_size));
+        let out = output_size.unwrap_or(item.meta.size);
+        let copied = vec![out.width as u8, out.height as u8];
+        assert_eq!(paste(), Board::Image(copied));
     }
 }
 

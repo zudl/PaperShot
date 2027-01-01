@@ -473,26 +473,17 @@ impl<S: Shell> Captures<S> {
         display: S::Display,
         frame: Image,
         (scale, area): (f64, PixelRect),
-        Drawn {
-            mut document,
-            tool,
-            sized,
-        }: Drawn,
+        Drawn { document, tool }: Drawn,
         output: Output,
         mut claim: Option<Claim<S>>,
     ) {
         self.compare_links();
         let copy = claim.take_if(|_| output != Output::CopyFile);
-        let points = if self.shell.in_points() {
-            in_points(area.size(), scale)
-        } else {
-            None
-        };
-        if let Some(points) = points
-            && !sized
-        {
-            document.output_size = Some(points);
-        }
+        let in_points = self
+            .shell
+            .in_points()
+            .then(|| in_points(area.size(), scale));
+        let points = in_points.flatten();
         let display = self.shell.display().unwrap_or(display);
         let promise = self.promise_for(Some(output));
         let live = self.uploads.borrow().live();

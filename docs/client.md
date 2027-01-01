@@ -48,7 +48,7 @@
 ## Capture
 
 - macOS: one `SCScreenshotManager` frame per display. Own windows show, except a running recording's bar and outline.
-- Optimize for Retina (macOS, on): areas use whole points; screenshots store 1× unless a larger output was chosen. Editor fits in points.
+- Optimize for Retina (macOS, on): areas use whole points; screenshots are stored at 1×, larger outputs scaled up. Editor fits in points.
 - Windows: one WGC frame per monitor; HDR scRGB float/SDR white, clamped, to sRGB. Bar and outline: display affinity.
 
 ## Recording

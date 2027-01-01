@@ -167,7 +167,7 @@ fn a_size_chosen_on_the_overlay_is_not_that_in_points() {
         };
         let size = size.map(|(width, height)| PixelSize { width, height });
         assert_eq!(*taken, area(100, 80, 202, 102));
-        assert_eq!((drawn.document.output_size, drawn.sized), (size, true));
+        assert_eq!(drawn.document.output_size, size);
     }
 }
 

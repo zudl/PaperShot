@@ -52,8 +52,6 @@ pub struct Drawn {
     /// In pixels of its area.
     pub document: Document,
     pub tool: Tool,
-    /// Its output size is final.
-    pub sized: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -248,11 +246,7 @@ impl Overlay {
                 let tool = session.annotator.chosen;
                 out.push(Effect::Command(Command::Finish {
                     area,
-                    drawn: Drawn {
-                        document,
-                        tool,
-                        sized: self.in_points,
-                    },
+                    drawn: Drawn { document, tool },
                     output,
                 }));
             }

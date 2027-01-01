@@ -411,17 +411,14 @@ impl<S: Shell> Writer<S> {
         } = capture;
         let mut original = cut(&frame, area);
         drop(frame);
-        let output = document.output_size(original.size);
-        if let Some(points) =
-            points.filter(|p| output.width <= p.width && output.height <= p.height)
-        {
+        if let Some(points) = points {
             document.rebase_capture(original.size, points);
             let shrink = Document {
                 output_size: Some(points),
                 ..Document::default()
             };
             original = draw(&self.shell, original, &shrink).ok_or(NOT_ENCODED)?;
-            document.output_size = (output != points).then_some(output);
+            document.output_size.take_if(|output| *output == points);
             scale = 1.0;
         }
         let size = original.size;

@@ -422,14 +422,6 @@ pub struct Showing<'a> {
 
 impl Document {
     pub(crate) fn rebase_capture(&mut self, from: PixelSize, to: PixelSize) {
-        self.annotations
-            .retain(|annotation| match annotation.shape {
-                Shape::Redact { area, .. } => {
-                    let visible = area.within(from);
-                    visible.width > 0 && visible.height > 0
-                }
-                _ => true,
-            });
         let map = Transform::map(from.into(), to.into());
         for Annotation { shape, style, .. } in &mut self.annotations {
             style.width *= map.scale_x.min(map.scale_y);
