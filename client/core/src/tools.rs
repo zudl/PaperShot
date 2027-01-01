@@ -446,7 +446,7 @@ impl Annotator {
     /// Where the surface shows `shown`, and its `View::scale`.
     pub fn place(&mut self, frame: Rect, scale: f64) {
         let map = Transform::map(self.shown().into(), frame);
-        self.view = map_rect(map, self.capture.into());
+        self.view = map.apply_rect(self.capture.into());
         self.scale = scale;
     }
 
@@ -1025,7 +1025,7 @@ impl Annotator {
         let seen = if self.crop_resizable || self.room.width <= 0.0 {
             limit
         } else {
-            map_rect(Transform::map(self.view, self.capture.into()), self.room)
+            Transform::map(self.view, self.capture.into()).apply_rect(self.room)
         };
         let (Some(typing), Some(draft)) = (&mut self.typing, &mut self.draft) else {
             return Vec::new();
@@ -1046,7 +1046,7 @@ impl Annotator {
         // Room for the next character: the field must not scroll before it grows.
         area.width += stretch.undo(Point::new(font.size, 0.0)).x;
         let field = TextField {
-            rect: map_rect(map, area),
+            rect: map.apply_rect(area),
             text: content.clone(),
             font: Font {
                 size: font.size * map.scale_x.min(map.scale_y),
@@ -1110,7 +1110,7 @@ impl Annotator {
     }
 
     fn to_surface(&self, area: Rect) -> Rect {
-        map_rect(Transform::map(self.capture.into(), self.view), area)
+        Transform::map(self.capture.into(), self.view).apply_rect(area)
     }
 
     /// Logical pixels of the screen in pixels of the capture.
@@ -1248,11 +1248,4 @@ impl Annotator {
             }
         }
     }
-}
-
-fn map_rect(map: Transform, area: Rect) -> Rect {
-    Rect::from_corners(
-        map.apply(Point::new(area.x, area.y)),
-        map.apply(Point::new(area.right(), area.bottom())),
-    )
 }

@@ -201,4 +201,11 @@ impl Transform {
             point.y * self.scale_y + self.dy,
         )
     }
+
+    pub fn apply_rect(self, rect: Rect) -> Rect {
+        Rect::from_corners(
+            self.apply(Point::new(rect.x, rect.y)),
+            self.apply(Point::new(rect.right(), rect.bottom())),
+        )
+    }
 }

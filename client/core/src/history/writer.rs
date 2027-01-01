@@ -98,6 +98,7 @@ pub struct Capture<S: Shell> {
     pub area: PixelRect,
     /// Of the display.
     pub scale: f64,
+    pub points: Option<PixelSize>,
     /// In pixels of `area`.
     pub document: Document,
     pub copy: Option<S::Claim>,
@@ -401,14 +402,29 @@ impl<S: Shell> Writer<S> {
         let Capture {
             frame,
             area,
-            scale,
-            document,
+            mut scale,
+            points,
+            mut document,
             copy,
             hand_out,
             stored,
         } = capture;
-        let original = cut(&frame, area);
+        let mut original = cut(&frame, area);
         drop(frame);
+        let output = document.output_size(original.size);
+        if let Some(points) =
+            points.filter(|p| output.width <= p.width && output.height <= p.height)
+        {
+            document.rebase_capture(original.size, points);
+            let shrink = Document {
+                output_size: Some(points),
+                ..Document::default()
+            };
+            original = draw(&self.shell, original, &shrink).ok_or(NOT_ENCODED)?;
+            document.output_size = (output != points).then_some(output);
+            scale = 1.0;
+        }
+        let size = original.size;
         let edited = document != Document::default();
         let image = if edited {
             draw(&self.shell, original.clone(), &document).ok_or(NOT_ENCODED)?
@@ -422,9 +438,9 @@ impl<S: Shell> Writer<S> {
         if edited {
             let original = self.shell.encode(&original, scale).ok_or(NOT_ENCODED)?;
             let history = self.history()?;
-            history.add_edited(now(), &name, area.size(), &original, document, &output)
+            history.add_edited(now(), &name, size, &original, document, &output)
         } else {
-            self.history()?.add(now(), &name, area.size(), &output)
+            self.history()?.add(now(), &name, size, &output)
         }?;
         let history = self.history()?;
         let item = history.items().last().expect("just added").clone();

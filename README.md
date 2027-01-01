@@ -51,7 +51,7 @@ Every capture goes to your **Library**. Edits and trims save themselves.
 
 - **Local** captures stay 180 days by default. **Protect from Cleanup** keeps one.
 - **Cloud** shows your uploads. The menu begins with the space both use.
-- Mac screenshots go out at 1×; the full-resolution original stays here (**Optimize for Retina** in Settings).
+- **Optimize for Retina** stores Mac screenshots at 1× unless you choose a larger size on the overlay.
 
 ## Install
 

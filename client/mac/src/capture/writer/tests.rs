@@ -1,9 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use papershot_core::document::{RedactLook, Shape, in_points};
 use papershot_core::editor::{self, Editor};
 use papershot_core::event::{Button, Event, Key, Modifiers, View};
-use papershot_core::geometry::{Point, Size};
+use papershot_core::geometry::{PixelRect, Point, Size};
 use papershot_core::history::writer::{Capture, Edit};
 use papershot_core::keymap::{Keymap, Platform};
 use papershot_core::overlay::{self, Overlay};
@@ -97,13 +98,13 @@ const META: Modifiers = Modifiers { meta: true, ..NONE };
 const SECRET: [u8; 3] = [255, 0, 255];
 
 fn secret(x: u32, y: u32) -> bool {
-    (90..110).contains(&x) && (50..62).contains(&y)
+    (91..111).contains(&x) && (51..63).contains(&y)
 }
 
-fn frame() -> Image {
+fn frame(hidden: [u8; 3]) -> Image {
     let pixels = (0..FRAME.height).flat_map(|y| {
         (0..FRAME.width).flat_map(move |x| {
-            let [b, g, r] = if secret(x, y) { SECRET } else { [236; 3] };
+            let [b, g, r] = if secret(x, y) { hidden } else { [236; 3] };
             [b, g, r, 255]
         })
     });
@@ -201,7 +202,7 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
     let mut writer = Writer::open(here.clone(), root.clone(), 30);
 
     let mut overlay = Test(Overlay::new(
-        frame(),
+        frame(SECRET),
         Vec::new(),
         Platform::Mac,
         keymap(),
@@ -212,35 +213,74 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
     ));
     overlay.send(view());
     overlay.send(Event::Focus(true));
-    overlay.drag((30.0, 20.0), (279.0, 179.0));
+    overlay.drag((30.0, 20.0), (280.0, 180.0));
     overlay.key(Key::KeyB, NONE);
-    overlay.drag((90.0, 50.0), (110.0, 62.0));
+    overlay.drag((91.0, 51.0), (111.0, 63.0));
     let Some(overlay::Command::Finish {
         area, mut drawn, ..
     }) = overlay.key(Key::Enter, NONE)
     else {
         panic!("not finished");
     };
-    drawn.document.output_size = papershot_core::document::in_points(area.size(), 2.0);
-    let item = answer(&mut writer, |send| {
-        writer::Order::Capture(Capture {
-            frame: frame(),
-            area,
-            scale: 2.0,
-            document: drawn.document,
-            copy: Some(()),
-            hand_out: false,
-            stored: Box::new(move |opened, _, _| send.send(opened.item).unwrap()),
+    let points = in_points(area.size(), 2.0);
+    drawn.document.output_size = points;
+    let capture = |writer: &mut Writer<Here>, hidden, document| {
+        answer(writer, |send| {
+            writer::Order::Capture(Capture {
+                frame: frame(hidden),
+                area,
+                scale: 2.0,
+                points,
+                document,
+                copy: Some(()),
+                hand_out: false,
+                stored: Box::new(move |opened, _, _| send.send(opened.item).unwrap()),
+            })
         })
-    });
-    assert_no_secret(
-        &here,
-        &item,
-        PixelSize {
-            width: 125,
-            height: 80,
+    };
+    let mut document = drawn.document.clone();
+    let mut outside = document.annotations[0].clone();
+    outside.shape = Shape::Redact {
+        area: PixelRect {
+            x: 64,
+            y: area.height as i32,
+            width: 23,
+            height: 16,
         },
+        look: RedactLook::Solid,
+    };
+    document.annotations.push(outside);
+    let item = capture(&mut writer, SECRET, document);
+    let size = points.unwrap();
+    assert_eq!(item.meta.size, size);
+    assert_eq!(item.meta.document.output_size, None);
+    let Shape::Redact { area, .. } = item.meta.document.annotations[0].shape else {
+        panic!("no redaction");
+    };
+    assert_eq!(
+        area,
+        PixelRect {
+            x: 29,
+            y: 14,
+            width: 13,
+            height: 9
+        }
     );
+    assert_no_secret(&here, &item, size);
+    let mut reference = Writer::open(here.clone(), root.join("reference"), 30);
+    let reference = capture(&mut reference, [236; 3], drawn.document);
+    let read = |file: &Path| decode(std::fs::read(file).unwrap());
+    assert!(
+        read(&item.output).pixels == read(&reference.output).pixels,
+        "hidden pixels or the off-capture cover changed the output"
+    );
+    assert_eq!(item.meta.document.annotations.len(), 1);
+    for file in std::fs::read_dir(item.output.parent().unwrap()).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_some_and(|ext| ext == "png") {
+            assert_eq!(read(&file).size, size, "{}", file.display());
+        }
+    }
 
     let found = answer(&mut writer, |send| writer::Order::Open {
         id: None,
@@ -250,7 +290,8 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
     let writer::Found::Closed(opened) = found else {
         panic!("not opened");
     };
-    assert_eq!(opened.scale, 2.0);
+    assert_eq!(opened.original.size, size);
+    assert_eq!(opened.scale, 1.0);
     assert!(shows_secret(&opened.original), "the test sees a secret");
     let mut window = Test(Editor::new(
         Platform::Mac,

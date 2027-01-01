@@ -114,7 +114,7 @@ pub trait Shell: flow::Shell + recorder::Shell {
     fn show_server(&self);
     /// Of a new link; `None`: the server decides.
     fn expiry_days(&self) -> Option<u16>;
-    /// Whether a new screenshot is given out at its size in points.
+    /// Whether a new screenshot is captured at its size in points.
     fn in_points(&self) -> bool {
         false
     }
@@ -483,8 +483,15 @@ impl<S: Shell> Captures<S> {
     ) {
         self.compare_links();
         let copy = claim.take_if(|_| output != Output::CopyFile);
-        if self.shell.in_points() && !sized {
-            document.output_size = in_points(area.size(), scale);
+        let points = if self.shell.in_points() {
+            in_points(area.size(), scale)
+        } else {
+            None
+        };
+        if let Some(points) = points
+            && !sized
+        {
+            document.output_size = Some(points);
         }
         let display = self.shell.display().unwrap_or(display);
         let promise = self.promise_for(Some(output));
@@ -493,6 +500,7 @@ impl<S: Shell> Captures<S> {
             frame,
             area,
             scale,
+            points,
             document,
             copy,
             hand_out: output.hands_out(),

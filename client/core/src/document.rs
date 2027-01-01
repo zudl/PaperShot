@@ -421,6 +421,44 @@ pub struct Showing<'a> {
 }
 
 impl Document {
+    pub(crate) fn rebase_capture(&mut self, from: PixelSize, to: PixelSize) {
+        self.annotations
+            .retain(|annotation| match annotation.shape {
+                Shape::Redact { area, .. } => {
+                    let visible = area.within(from);
+                    visible.width > 0 && visible.height > 0
+                }
+                _ => true,
+            });
+        let map = Transform::map(from.into(), to.into());
+        for Annotation { shape, style, .. } in &mut self.annotations {
+            style.width *= map.scale_x.min(map.scale_y);
+            match shape {
+                Shape::Arrow { from, to } | Shape::Line { from, to } => {
+                    *from = map.apply(*from);
+                    *to = map.apply(*to);
+                }
+                Shape::Rectangle { rect: area, .. }
+                | Shape::Ellipse { rect: area, .. }
+                | Shape::Spotlight { rect: area } => *area = map.apply_rect(*area),
+                Shape::Pen { points } | Shape::Highlighter { points } => {
+                    for point in points {
+                        *point = map.apply(*point);
+                    }
+                }
+                Shape::Label { at, pointer, .. } => {
+                    *at = map.apply(*at);
+                    *pointer = pointer.map(|point| map.apply(point));
+                }
+                Shape::Step { center } => *center = map.apply(*center),
+                Shape::Redact { area, .. } => {
+                    // The resize filter can mix hidden pixels into neighbours used by covers.
+                    *area = PixelRect::covering(map.apply_rect((*area).into()).inset(-1.0));
+                }
+            }
+        }
+    }
+
     pub fn output_size(&self, source: PixelSize) -> PixelSize {
         self.output_size.unwrap_or(self.canvas(source).size())
     }
