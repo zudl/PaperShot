@@ -5,7 +5,6 @@ mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
-use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -21,9 +20,9 @@ use crate::editor::trim::{self, Exports, Trim};
 use crate::editor::{Command as EditorCommand, Editor, Output};
 use crate::geometry::PixelRect;
 use crate::history::writer::{
-    self, Capture, Change, Edit, Found, Handed, HandedOut, Opened, Order, Stored, changed, drain,
+    self, Capture, Change, Edit, Found, HandedOut, Opened, Order, Stored, changed, drain,
 };
-use crate::history::{History, Hold, Item, Label, Revision};
+use crate::history::{History, Hold, Item, Revision};
 use crate::keymap::Keymap;
 use crate::library::window::Done;
 use crate::library::{Command as LibraryCommand, Entry, Library};
@@ -66,7 +65,7 @@ pub trait Shell: flow::Shell + recorder::Shell {
     fn open_trim(
         &self,
         display: Option<Self::Display>,
-        opened: Self::Recording,
+        opened: writer::Recording<Self>,
         command: impl Fn(&Self::Host<Trim>, trim::Command) + 'static,
         closed: impl Fn() + 'static,
     ) -> Option<Self::Host<Trim>>;
@@ -85,8 +84,8 @@ pub trait Shell: flow::Shell + recorder::Shell {
     /// Empties the clipboard if it is still at `change`, and gives the count after it.
     fn clear(&self, change: isize) -> Option<isize>;
 
-    /// Selected in their folders, a window for each. Folders can be slow: not on this thread.
-    fn reveal(&self, files: Vec<PathBuf>);
+    /// Selected in its folder, which can be slow: not on this thread.
+    fn reveal(&self, file: PathBuf);
     fn show_general(&self);
     /// The dialog of the system, over the window `over`. Runs until the answer; `None`: canceled.
     /// `None` for `over`: the Library.
@@ -369,7 +368,9 @@ pub struct Captures<S: Shell> {
     unplaced: RefCell<VecDeque<(Files, Asker)>>,
     placing: Cell<bool>,
     /// Recordings that ended under that dialog: their windows would lie behind it.
-    late: RefCell<Vec<(u64, writer::Film<S>)>>,
+    late: RefCell<Vec<(u64, writer::Shown<S>)>>,
+    /// Cuts that are exported for the Library.
+    pub(crate) preparing: RefCell<HashSet<u64>>,
     /// Items in a Save As…, once for each, until it is written or canceled.
     exporting: RefCell<Vec<u64>>,
 }
@@ -409,6 +410,7 @@ impl<S: Shell> Captures<S> {
             unplaced: RefCell::default(),
             placing: Cell::default(),
             late: RefCell::default(),
+            preparing: RefCell::default(),
             exporting: RefCell::default(),
         }
     }
@@ -516,7 +518,7 @@ impl<S: Shell> Captures<S> {
         }));
     }
 
-    pub fn recorded(&self, item: Item, file: HandedOut, shown: Option<writer::Film<S>>) {
+    pub fn recorded(&self, item: Item, file: HandedOut, shown: Option<writer::Shown<S>>) {
         let revision = Revision::from(&item);
         let claim = self.recording.borrow_mut().claim();
         if let Some(film) = shown {
@@ -529,7 +531,7 @@ impl<S: Shell> Captures<S> {
         self.deliver(Some(Output::CopyFile), revision, claim, None, file, None);
     }
 
-    fn show_film(&self, id: u64, (recording, picture): writer::Film<S>) {
+    fn show_film(&self, id: u64, (recording, picture): writer::Shown<S>) {
         if let Some(display) = self.shell.display()
             && let Some(window) = self.show_recording(display, id, recording)
         {
@@ -567,8 +569,7 @@ impl<S: Shell> Captures<S> {
         }
     }
 
-    /// Asks where, or after what covers the dialog. Each file is of its revision, whatever was stored
-    /// since.
+    /// Asks where, or after what covers the dialog. An edit stored meanwhile is in the file too.
     pub(crate) fn save(&self, files: Files, from: Asker) {
         let ids = files.iter().map(|(revision, ..)| revision.item);
         self.exporting.borrow_mut().extend(ids);
@@ -658,8 +659,8 @@ impl<S: Shell> Captures<S> {
         self.exports.run(move || {
             let turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
             let mut done = Vec::new();
-            for (revision, file, _) in &files {
-                let result = saved::save(file, revision.output, &target);
+            for (_, file, _) in &files {
+                let result = saved::save(file, &target);
                 let failed = result.is_err();
                 done.push(result.map_err(|error| saved::why_not(&error)));
                 // The others would fail as well, each after its timeout.
@@ -695,28 +696,17 @@ impl<S: Shell> Captures<S> {
         }
     }
 
-    /// In the folders of the person, else one of the Library.
+    /// Each lies in a folder of its own: of several only the first, all would be as many windows.
     pub(crate) fn show_files(&self, ids: Vec<u64>) {
         self.look_up(
             move |history| {
-                let shown = |item: &&Item| {
-                    ids.contains(&item.meta.created_at) && item.meta.rev == item.meta.output_rev
-                };
-                Ok(history.items().iter().filter(shown).cloned().collect())
+                let found = ids.iter().find_map(|id| history.find(*id));
+                Ok(found.map(|item| item.file.clone()))
             },
-            |captures, items: io::Result<Vec<Item>>| {
-                let system = captures.shell.clone();
-                let items = items.unwrap_or_default();
-                captures.exports.run(move || {
-                    let mut files: Vec<_> = items.iter().filter_map(saved::current).collect();
-                    if files.is_empty() {
-                        // Each lies in a folder of its own: all of them would be as many windows.
-                        files.extend(items.iter().find_map(|item| item.snapshot().ok()));
-                    }
-                    if !files.is_empty() {
-                        system.post(move || S::with(|captures| captures.shell.reveal(files)));
-                    }
-                });
+            |captures, file| {
+                if let Ok(Some(file)) = file {
+                    captures.shell.reveal(file);
+                }
             },
         );
     }
@@ -796,7 +786,7 @@ impl<S: Shell> Captures<S> {
         &self,
         display: S::Display,
         id: u64,
-        opened: S::Recording,
+        opened: writer::Recording<S>,
     ) -> Option<S::Host<Trim>> {
         self.dismiss();
         let trim = self.play(Some(display), id, opened)?;
@@ -809,7 +799,7 @@ impl<S: Shell> Captures<S> {
         &self,
         display: Option<S::Display>,
         id: u64,
-        opened: S::Recording,
+        opened: writer::Recording<S>,
     ) -> Option<S::Host<Trim>> {
         let trim = self.shell.open_trim(
             display,
@@ -883,7 +873,7 @@ impl<S: Shell> Captures<S> {
         let opened = match found {
             Found::Closed(opened) => opened,
             Found::Recording(_, opened) => {
-                self.play(None, id, opened);
+                self.play(None, id, *opened);
                 return;
             }
             // Closed since the request.
@@ -921,11 +911,7 @@ impl<S: Shell> Captures<S> {
         asked: EditorCommand,
     ) {
         match asked {
-            EditorCommand::Store {
-                document,
-                output,
-                label,
-            } => {
+            EditorCommand::Store { document, output } => {
                 let mut asked = self.asked(id, output);
                 let copy = asked.claim.take_if(|_| output == Some(Output::Copy));
                 self.send(Order::Edit(Edit {
@@ -935,7 +921,7 @@ impl<S: Shell> Captures<S> {
                     document,
                     copy,
                     copied: asked.copied.clone(),
-                    hand_out: output.is_some_and(Output::hands_out).then_some(label),
+                    hand_out: output.is_some_and(Output::hands_out),
                     stored: Box::new(move |stored| {
                         S::with(|captures| {
                             captures.stored(id, asked, stored);
@@ -969,8 +955,8 @@ impl<S: Shell> Captures<S> {
             EditorCommand::Open(url) => self.open_link(&url),
             EditorCommand::CopyLink(revision, link) => self.copy_link(revision, link),
             EditorCommand::CheckLink => self.compare_links(),
-            EditorCommand::Reveal(file) => self.shell.reveal(vec![file]),
-            EditorCommand::Rename(label) => self.rename(id, label),
+            EditorCommand::Reveal(file) => self.shell.reveal(file),
+            EditorCommand::Rename(name) => self.rename(id, name),
             EditorCommand::Library => self.open_library(),
             EditorCommand::Delete => self.delete_here(id, self.fresh.borrow().contains(&id)),
         }
@@ -1047,17 +1033,18 @@ impl<S: Shell> Captures<S> {
             trim::Command::Open(url) => self.open_link(&url),
             trim::Command::CopyLink(revision, link) => self.copy_link(revision, link),
             trim::Command::CheckLink => self.compare_links(),
-            trim::Command::Reveal(file) => self.shell.reveal(vec![file]),
-            trim::Command::Rename(label) => self.rename(id, label),
+            trim::Command::Reveal(file) => self.shell.reveal(file),
+            trim::Command::Rename(name) => self.rename(id, name),
             trim::Command::Library => self.open_library(),
             trim::Command::Delete => self.delete_here(id, self.fresh.borrow().contains(&id)),
             _ => {}
         }
     }
 
-    fn rename(&self, id: u64, label: Label) {
+    fn rename(&self, id: u64, name: String) {
         let stored: Stored = Box::new(move |renamed| {
             S::with(|captures| {
+                captures.refresh_library();
                 let renamed = renamed.map(|(item, _)| item);
                 match (captures.place(id), renamed) {
                     (Some(place), renamed) => place.renamed(renamed),
@@ -1069,17 +1056,19 @@ impl<S: Shell> Captures<S> {
                 }
             });
         });
-        self.send(Order::Rename { id, label, stored });
+        self.send(Order::Rename { id, name, stored });
     }
 
-    /// A save of the cut of `id`; `write` takes what follows its answer.
-    pub fn trim(&self, id: u64, store: &trim::Store, write: impl FnOnce(Stored)) {
+    pub fn store_trim(&self, recording: &writer::Recording<S>, store: trim::Store) {
+        let id = recording.item.meta.created_at;
         let asked = store.press.take();
         let asked = asked.unwrap_or_else(|| self.asked(id, store.output));
         changed(&self.shell);
-        write(Box::new(move |stored| {
+        let stored: Stored = Box::new(move |stored| {
             S::with(|captures| captures.stored(id, asked, stored));
-        }));
+        });
+        let (shell, writer) = (self.shell.clone(), self.writer.clone());
+        self.exports.write(shell, writer, recording, store, stored);
     }
 
     fn promise_for(&self, output: Option<Output>) -> Option<Arc<()>> {
@@ -1125,22 +1114,20 @@ impl<S: Shell> Captures<S> {
         }
     }
 
-    fn stored(&self, id: u64, asked: Asked<S>, stored: Result<(Item, Handed), &'static str>) {
+    fn stored(&self, id: u64, asked: Asked<S>, stored: Result<(Item, HandedOut), &'static str>) {
         if let Some(trim) = self.trimmers.get(id) {
             let holds = |claim| {
                 let at = self.shell.claimed(claim);
                 at.is_none_or(|at| at == self.shell.change())
             };
             let holds = asked.claim.as_ref().is_some_and(holds);
-            let cut = stored.clone().map(|(item, file)| {
-                let copied = file.map(|file| holds && file.is_some());
-                (item, copied)
-            });
+            let copied = |(item, file): (Item, HandedOut)| (item, holds && file.is_some());
+            let cut = stored.clone().map(copied);
             trim.update(|trim| trim.stored(cut));
         }
         let (item, file) = match stored {
-            Ok((item, Ok(file))) => (Ok(item), file),
-            Ok((_, Err(why))) | Err(why) => (Err(why), None),
+            Ok((item, file)) => (Ok(item), file),
+            Err(why) => (Err(why), None),
         };
         let revision = item.as_ref().ok().map(Revision::from);
         if let Some(editor) = self.editors.get(id) {
@@ -1160,7 +1147,6 @@ impl<S: Shell> Captures<S> {
             self.send(order);
         }
         if let Some(revision) = revision {
-            // None was handed out if the name it was asked for with was not stored.
             let output = asked.output.filter(|_| file.is_some() && !deleted);
             self.deliver(
                 output,

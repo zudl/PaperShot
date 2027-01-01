@@ -14,7 +14,7 @@ use crate::ear;
 use crate::event::{Button, Event, Key, Modifiers, View};
 use crate::geometry::{PixelRect, PixelSize, Point, Rect, Size};
 use crate::history::writer::RENAME_FAILED;
-use crate::history::{Item, Label, Revision};
+use crate::history::{Item, Revision};
 use crate::keymap::{ACTIONS, Keymap, Platform, Scope};
 use crate::surface::{Cursor, Effect, Surface};
 use crate::title::{Clicked, Offer, Title};
@@ -487,7 +487,6 @@ pub enum Command {
     Store {
         document: Document,
         output: Option<Output>,
-        label: Label,
     },
     Edited,
     Remember([ToolSettings; 2]),
@@ -505,7 +504,7 @@ pub enum Command {
     CheckLink,
     Reveal(PathBuf),
     /// Answered by `Editor::renamed`.
-    Rename(Label),
+    Rename(String),
     Library,
     /// The capture and its files on the server.
     Delete,
@@ -566,7 +565,8 @@ pub struct Editor {
     spread: f64,
     /// The point of `shown` in the middle of `area`.
     centre: Point,
-    /// What the history has by its last answer; `None`: not known after a failure.
+    /// What the history has by its last answer; `None`: not known after a failure, or its render is
+    /// to be made again.
     saved: Option<Document>,
     /// The last finished step when it was not kept: not stored again by itself.
     refused: Option<Document>,
@@ -578,8 +578,6 @@ pub struct Editor {
     waiting: Option<Waiting>,
     pending: VecDeque<Ordered>,
     pulled: bool,
-    /// That of the last press on the tab.
-    dragged: Label,
     /// What the clipboard got last, as far as this window knows.
     copied: Document,
     /// Else the capture has a shadow of its own, transparent at the corner.
@@ -647,7 +645,7 @@ impl Editor {
             scale: (1.0, 1.0),
             spread,
             centre: Point::default(),
-            saved: (item.meta.rev == item.meta.output_rev).then(|| item.meta.document.clone()),
+            saved: item.shown().map(|_| item.meta.document.clone()),
             refused: None,
             failed: None,
             visible: item.meta.document.clone(),
@@ -655,7 +653,6 @@ impl Editor {
             waiting: None,
             pending: VecDeque::new(),
             pulled: false,
-            dragged: Label::default(),
             copied: Document {
                 output_size,
                 ..Document::default()
@@ -740,7 +737,6 @@ impl Editor {
             ear::Command::Pressed => {
                 self.touched = true;
                 self.store(None, text, &mut out);
-                self.dragged = self.title.label();
                 self.refresh(text, &mut out);
             }
             ear::Command::Pulled => {
@@ -871,20 +867,16 @@ impl Editor {
 
     /// A file without the last edits, a redaction too, is not dragged: then `stored` starts it.
     fn start_drag(&mut self, out: &mut Vec<Effect<Command>>) {
-        self.pulled &= !self.dragged.is_refused();
         if !self.pulled || !self.is_kept() {
             return;
         }
         self.pulled = false;
-        match self.dragged.hand_out(&self.item) {
-            Ok(None) => {}
-            Ok(Some(file)) => out.extend([
+        match self.item.hand_out() {
+            Some(file) => out.extend([
                 Effect::Command(Command::Hide(true)),
                 Effect::Command(Command::Drag(file)),
             ]),
-            Err(_) => {
-                self.say("Could not prepare file — drag again", out);
-            }
+            None => self.say("Could not prepare file — drag again", out),
         }
     }
 
@@ -919,12 +911,7 @@ impl Editor {
             document: document.clone(),
             copies: output.is_some_and(Output::copies),
         });
-        let label = self.title.label();
-        out.push(Effect::Command(Command::Store {
-            document,
-            output,
-            label,
-        }));
+        out.push(Effect::Command(Command::Store { document, output }));
     }
 
     fn plan_store(&mut self, out: &mut Vec<Effect<Command>>) {

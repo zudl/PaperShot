@@ -33,8 +33,8 @@
 - Screenshots open from memory, focused; earlier keys dropped. Next capture replaces an untouched, self-opened one.
 - With `ToolSettings` a chosen area is annotated (`Command::Annotating`: other monitors rest), its handles work under every tool. An output ends it: `Command::Finish`, area pixels. `Esc` ends text, crop, selection, then discards.
 - One Editor per item. Stored 1 s after an edit (within 5 s; unfinished gestures, text wait), on output, focus loss, closing (hidden until written, back on failure). Green check: written. Enter returns focus after filling clipboard. Drag waits for edits, hides window, closes on drop.
-- `Meta::name`: typed in title, given to snapshots, native title; the file here, links keep theirs. Outputs take name shown at their press (`Label`); not stored: no output. Older apps drop it.
-- Edited pixels: `history/writer::draw`; unchanged: reused.
+- A name typed in title renames the files here; links keep theirs, paths given away break. Refused: told, outputs go under the old one.
+- Edited pixels: `history/writer::draw`.
 - A drawn crop applies on release. In the Editor a handle change waits for Crop, Enter, another tool, output, drag, close; Esc, undo drop it.
 - Output: at most 60 MP, 16384 a side (or the picture's own). Its lock closes with sizes.
 - `Stretch`: in other proportions marks follow points; text, widths take lesser scale.
@@ -72,7 +72,7 @@
 
 - Copy: PNG, bitmap. macOS: `Document::density` × 72 dpi, `host::Claim`: empty on acceptance, fill on completion unless superseded. Windows: `exchange::Claim`, same; `CF_DIBV5` and 96 dpi PNG: Paint keeps dimensions at any scale. A recording: file reference only.
 - By captures, Copy, never edits, trims. A requested link replaces copy at its count. Deleting its capture empties it.
-- Drag: history file as one item carrying file URL (`CF_HDROP` on Windows), PNG, bitmap; no promises. Failed copy: `CopyFailed`, rest of batch dropped.
+- Drag: `Item::hand_out` as one item carrying file URL (`CF_HDROP` on Windows), PNG, bitmap; no promises. Failed copy: `CopyFailed`, rest of batch dropped.
 
 ## Library
 
@@ -80,13 +80,15 @@
 - `window::Sort`: not remembered. Created: `Meta::captured`. Updated: `Item::updated`, the last edit, never an upload. Only in Cloud: the server's dates, else `createdAt`.
 - Copy claims at gesture; one screenshot: image, else files.
 - Drag: local files, foot counts the rest; waits for unwritten. A press keeps its card when list changes.
-- Show in Finder: saved files, else a snapshot, never the only file.
-- Delete, retention: the item goes to Trash (Recycle Bin asks before what it does not take), saved files stay; refused: links stay, retention tries again; put back: `History::look_again`. Refused during its Save As. Delete asks for several, links, unsaved edits, uploads, trims. In Editor, Trim: links, late uploads too; asks unless window came with the capture. `Meta::keep` (bookmark): no retention.
+- Show in Finder: the original, redacted or not; of several the first.
+- Cards of edited screenshots: drawn from original and document. A cut: the recording's first picture.
+- A cut without its export: asked for, it is exported, «Preparing…»; the next time it is given.
+- Delete, retention: the item goes to Trash (Recycle Bin asks before what it does not take), saved files stay; refused: links stay, retention tries again; put back: seen after a restart. Refused during its Save As. Delete asks for several, links, unsaved edits, uploads, trims. In Editor, Trim: links, late uploads too; asks unless window came with the capture. `Meta::keep` (bookmark): no retention.
 - `core/cloud::List`: the account's live files, whole or none: on opening, focus (30 s apart), after uploads, deletions. No answer: last one, its age. Another account: list, small pictures deleted. Video without one: from its file, once opened.
 - `History::sync`: the server decides over links known before the reading: dates, addresses taken, missing forgotten. A card: item, or row without one.
 - Uploads only by Upload. One press: links copied at its end unless clipboard changed. `current_links`: only live ones of revisions shown. Links end by the server's clock (`List::time`).
 - Download: `cloud/<id>-new.*`, size, SHA-256 checked, then `History::bring`, with its link if still listed: new id, so retention begins; the server's dates, `updatedAt` until an edit (`uploadedAt`: creation).
-- Local copy erased permanently (`history::remove`): the account's newest list, read now, has the file's SHA-256 > 7 more days; chosen revision; no edits but smaller output, no cut, `original.kept`. Else Trash. Cleanup reads for itself; retention erases only with a reading. Protected, used: stays.
+- Local copy erased permanently (`history::remove`): the account's newest list, read now, has the file's SHA-256 > 7 more days; chosen revision; no edits, no cut. Else Trash. Cleanup reads for itself; retention erases only with a reading. Protected, used: stays.
 - Links go only by Delete Local and Cloud, Delete Link(s), on their own thread; 404: deleted. Failure: Try Again. Of another account: stay.
 
 ## Local data
@@ -96,21 +98,20 @@
 ```
 settings.json                              `settings::Settings`
 reserve.json                               `upload::ways::Known`
-history/<id>/<time>.png|mp4|gif            screenshot output or original recording
-history/<id>/<rev>/<name>.png|mp4|gif      snapshot hard link (`Item::snapshot`; of a trim in `<rev>-shared`) or trim export
-history/<id>/original.png                  pre-edit screenshot, local only
+history/<id>/<name>.png|mp4|gif            as captured, never rewritten; its name is the capture's
 history/<id>/meta.json                     `history::Meta` (fixture in `client/core/testdata/meta.json`)
-history/<id>/export.json                   `saved::Export`, of the last Save As…
+history/<id>/shared/<name>.png|mp4|gif     render or cut of the present revision, only when edited
 cloud/list.json, cloud/<id>.jpg            `cloud::List`, small pictures
 ```
 
-- `<id>`: epoch ms, only the folder's name. First capture: clipboard, media file, then `meta.json`; a download: `meta.json` first.
-- Atomic renames in order: `meta.json` with new `rev`, output, `outputRev`. At start `rev != outputRev` is rendered first. Annotated first save: `original.png` before metadata. An original alone is deleted.
-- Save As… (`Captures::save`, `core/saved`): the system's dialog, one at a time, after a selection; several: one folder. Off main: snapshot at press, temporary file, rename. Replaced only what the dialog asked about. Else the name is claimed (`create_new`); taken: told, several: numbered. Quit: refused only while writing. Under it hotkeys only end a recording.
-- Trim: exported, synced off the writer with a `Hold`; it clears an unpublished revision, moves the file in, selects it by one rename of `meta.json`, deletes the cut before. Reset: the original, new revision.
+- `<id>`: epoch ms, only the folder's name. First capture: clipboard, media file, then `meta.json`; annotated or downloaded: `meta.json` first.
+- `Item::revise`: new render synced, old one deleted, `meta.json`, rename. So a render that exists is current; a missing one is made when a window opens or something asks.
+- `hand_out` sets its mtime; a day later `History::expire` deletes it, unless a `Hold` exists.
+- Save As… (`Captures::save`, `core/saved`): the system's dialog, one at a time, after a selection; several: one folder. Off main: temporary file, rename. Replaced only what the dialog asked about. Else the name is claimed (`create_new`); taken: told, several: numbered. Quit: refused only while writing. Under it hotkeys only end a recording.
+- Trim: exported, synced off the writer with a `Hold`, in a file of its own. Reset: the original, new revision.
 - Only `core/history/writer` changes the rest, upload metadata too. Windows PNGs carry no scale.
-- `format` in `meta.json`, `settings.json`: raised when an older app would lose more than `name`. Higher: capture shown, copied, never opened, written, expired; settings read only, told once. Other files: caches, unreadable: empty.
-- Start: index loaded, temp files swept; item without a readable `meta.json` is rebuilt from its output (MP4 and GIF finished first; it, `original.png` → `*.kept`, never shown: redactions lost), `rev` above all its folders; a trimmed recording: left hidden. Retention runs at start, on change, at captures; skips a `history::Hold`.
+- `format` in `settings.json`: raised when an older app would lose something; higher: read only, told once. Caches, unreadable: empty.
+- Start: 0.8.2 layout converted (`history::convert`), index loaded, temp files swept. Without `meta.json`: rebuilt from the file (MP4 and GIF finished first). Damaged: not shown, left alone. Retention runs at start, on change, at captures; skips a `Hold`.
 
 ## Settings
 
@@ -127,10 +128,10 @@ cloud/list.json, cloud/<id>.jpg            `cloud::List`, small pictures
 - `upload/ways.rs`: other addresses of the same server, from it (daily, with the token), the user (Advanced, `settings.json`). Twice no answer, a foreign one, or < 64 KiB of a chunk → all others asked at once; one with a valid `proof` (`docs/server.md`) used until the main one is back (asked at launch and hourly before an upload); none has one: the upload ends. Each proves itself before a token, the main one once per run (`Ways::ready`).
 - No room (`space_limit`): nothing sent, a question tells what helps.
 - Video poster: first picture, after the bytes within 5 s; failures ignored.
-- `capturedAt`: `Meta::captured`. One worker, one snapshot at a time; dropped connections resume at the server offset, three times without progress.
+- `capturedAt`: `Meta::captured`. One worker, one file at a time; dropped connections resume at the server offset, three times without progress.
 - An edit cancels work for the old revision at once, a cut at its release. Pending: dropped. Active: stops at a request boundary, one DELETE; the same revision waits. Published before: kept, no link, told. An account change stops uploads asked for before. Quit asks while uploads, link deletions outstanding; refused while a trim is saved.
 - Unsaved failure after complete was sent: one DELETE with the job's own token; failed: `MayBeOnline`, told.
-- After complete, the writer checks `rev == outputRev == Upload.outputRev` and saves the upload before the link is issued. Delivery checks only for a draft (moved Trim handles); an accepted offer asks the history again. An upload after editing creates a new link.
+- After complete, the writer checks `rev == Upload.outputRev` and saves the upload before the link is issued. Delivery checks only for a draft (moved Trim handles); an accepted offer asks the history again. An upload after editing creates a new link.
 
 ## Updates
 

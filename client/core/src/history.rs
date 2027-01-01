@@ -3,13 +3,10 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cloud::{List, Row};
@@ -25,8 +22,6 @@ pub mod writer;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Meta {
-    /// A higher one is of a newer version, which can have what this one does not know: shown, never
-    /// written, never expired.
     format: u32,
     /// Epoch ms. Of a download: when it came here. Kept only as the name of the folder.
     #[serde(skip)]
@@ -48,9 +43,6 @@ pub struct Meta {
     pub document: Document,
     #[serde(default)]
     pub rev: u64,
-    /// Revision the current output file was rendered from.
-    #[serde(default)]
-    pub output_rev: u64,
     #[serde(default)]
     pub uploads: Vec<Upload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,18 +50,9 @@ pub struct Meta {
     /// Its time never ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
-    /// Given by the user, without the extension; the file here keeps its own. Older versions drop it.
-    #[serde(
-        default,
-        deserialize_with = "text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub name: Option<String>,
-}
-
-/// Anything else is no reason to lose the rest.
-fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
-    Ok(Value::deserialize(from)?.as_str().map(Into::into))
+    /// Until `convert`: now the file itself has it.
+    #[serde(default, skip_serializing)]
+    name: Option<String>,
 }
 
 impl Meta {
@@ -82,7 +65,6 @@ impl Meta {
             size,
             document: Document::default(),
             rev: 0,
-            output_rev: 0,
             uploads: Vec::new(),
             trim: None,
             keep: false,
@@ -91,41 +73,11 @@ impl Meta {
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
-        let value: Value = serde_json::from_slice(&fs::read(path)?)?;
-        let format = value.get("format").and_then(Value::as_u64);
-        let mut meta = match format {
-            Some(format) if format > FORMAT.into() => Self::of_newer(&value),
-            _ => serde_json::from_value(value)?,
-        };
+        let mut meta: Self = serde_json::from_slice(&fs::read(path)?)?;
         let folder = path.parent().and_then(Path::file_name);
         let id = folder.and_then(|name| name.to_str()?.parse().ok());
         meta.created_at = id.unwrap_or_default();
         Ok(meta)
-    }
-
-    /// What can be understood of it.
-    fn of_newer(value: &Value) -> Self {
-        fn field<T: DeserializeOwned>(value: &Value, name: &str) -> Option<T> {
-            T::deserialize(value.get(name)?).ok()
-        }
-        let uploads = value.get("uploads").and_then(Value::as_array);
-        let uploads = uploads.into_iter().flatten();
-        let trim = value.get("trim").filter(|trim| !trim.is_null());
-        Self {
-            format: FORMAT + 1,
-            captured_at: field(value, "uploadedAt"),
-            updated_at: field(value, "updatedAt"),
-            rev: field(value, "rev").unwrap_or_default(),
-            output_rev: field(value, "outputRev").unwrap_or_default(),
-            uploads: uploads
-                .filter_map(|upload| Upload::deserialize(upload).ok())
-                .collect(),
-            // It says where the output is.
-            trim: trim.map(|trim| Range::deserialize(trim).unwrap_or(Range { start: 0, end: 0 })),
-            keep: field(value, "keep").unwrap_or_default(),
-            name: field(value, "name"),
-            ..Self::new(0, field(value, "size").unwrap_or_default())
-        }
     }
 
     /// The earliest date known.
@@ -133,19 +85,7 @@ impl Meta {
         self.captured_at.unwrap_or(self.created_at)
     }
 
-    pub fn is_newer(&self) -> bool {
-        self.format > FORMAT
-    }
-
-    fn may_change(&self) -> io::Result<()> {
-        if self.is_newer() {
-            return Err(io::Error::other(NEWER));
-        }
-        Ok(())
-    }
-
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        self.may_change()?;
         write_atomic(path, &serde_json::to_vec(self)?)
     }
 }
@@ -155,18 +95,12 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const SAFE_MS: u64 = 7 * DAY_MS;
 /// Of `meta.json`.
 const FORMAT: u32 = 1;
-pub(crate) const NEWER: &str = concat!(
-    "This capture was created by a newer version of ",
-    env!("APP_NAME"),
-    ". Update ",
-    env!("APP_NAME"),
-    " to edit it."
-);
 const META: &str = "meta.json";
-const ORIGINAL: &str = "original.png";
-/// Of what a recovery sets aside.
-const KEPT: &str = "kept";
+/// What an edited item shows, for other applications.
+const SHARED: &str = "shared";
 pub(crate) const DELETED: &str = ".deleted-";
+/// A render on its way to `SHARED`.
+const MADE: &str = ".made.tmp";
 const MEDIA: [&str; 3] = ["png", "mp4", "gif"];
 const NAME_LETTERS: usize = 80;
 /// Linux takes 255, with the extension and what a copy adds.
@@ -186,7 +120,7 @@ pub(crate) fn safe_stem(name: &str) -> String {
     let letters = name.trim_matches(EDGES).chars().take(NAME_LETTERS);
     let mut stem: String = letters.take_while(fits).collect();
     stem.truncate(stem.trim_end_matches(EDGES).len());
-    // The history has a file of this name.
+    // `convert` looks for a file of this name.
     if stem.eq_ignore_ascii_case("original") || is_device(&stem) {
         stem = "Capture".into();
     }
@@ -205,129 +139,85 @@ fn is_device(stem: &str) -> bool {
         })
 }
 
-/// The name on the screen when an output was asked for: it goes out under this one or not at all.
-#[derive(Clone, Debug, Default)]
-pub struct Label {
-    pub name: String,
-    refused: Arc<AtomicBool>,
-}
-
-impl Label {
-    pub fn new(name: String) -> Self {
-        Self {
-            name,
-            ..Self::default()
-        }
-    }
-
-    /// It was not stored.
-    pub fn refuse(&self) {
-        self.refused.store(true, Ordering::Release);
-    }
-
-    pub fn is_refused(&self) -> bool {
-        self.refused.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn hand_out(&self, item: &Item) -> io::Result<Option<PathBuf>> {
-        let given = (!self.is_refused()).then(|| item.snapshot_as(&self.name));
-        given.transpose()
-    }
-}
-
-impl PartialEq for Label {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
-    /// The current output. Stale while `meta.rev != meta.output_rev`: not to be copied, dragged or
-    /// uploaded.
-    pub output: PathBuf,
+    /// As it was captured, never written again. Its name is that of the capture.
+    pub file: PathBuf,
     pub meta: Meta,
 }
 
 impl Item {
     /// The last edit, never an upload; without one the creation.
     pub fn updated(&self) -> u64 {
-        // Edited by a version that did not store when.
-        let written = || {
-            let file = fs::metadata(&self.output).ok()?;
-            let at = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-            Some(at.as_millis() as u64)
-        };
-        let edited = || (self.meta.rev > 0).then(written).flatten();
-        let updated = self.meta.updated_at.or_else(edited);
-        updated.unwrap_or_else(|| self.meta.captured())
+        self.meta.updated_at.unwrap_or(self.meta.captured())
     }
 
-    /// What the user calls it: the name of every file it gives away, without the extension.
+    /// Without the extension.
     pub fn name(&self) -> String {
-        self.name_for(self.meta.name.as_deref().unwrap_or_default())
+        let name = self.file.file_stem().unwrap_or_default();
+        name.to_string_lossy().into_owned()
     }
 
     /// Of `typed`. Nothing: that of its file.
     pub(crate) fn name_for(&self, typed: &str) -> String {
         let given = safe_stem(typed);
-        if given.is_empty() {
-            let own = self.output.file_stem().unwrap_or_default();
-            return own.to_string_lossy().into_owned();
-        }
-        given
+        if given.is_empty() { self.name() } else { given }
     }
 
     pub(crate) fn kind(&self) -> Cow<'_, str> {
-        self.output
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
+        self.file.extension().unwrap_or_default().to_string_lossy()
     }
 
-    pub(crate) fn directory(&self) -> Option<&Path> {
-        let parent = self.output.parent()?;
-        if self.meta.trim.is_some() {
-            parent.parent()
+    pub(crate) fn directory(&self) -> &Path {
+        self.file.parent().unwrap_or(&self.file)
+    }
+
+    pub(crate) fn is_edited(&self) -> bool {
+        self.meta.trim.is_some() || self.meta.document != Document::default()
+    }
+
+    /// The marks or the cut in a file. One that exists is of this revision.
+    fn render(&self) -> Option<PathBuf> {
+        let name = self.file.file_name()?;
+        let file = self.directory().join(SHARED).join(name);
+        file.exists().then_some(file)
+    }
+
+    /// `None`: it is to be made again, and the original is not for others.
+    pub fn shown(&self) -> Option<PathBuf> {
+        if self.is_edited() {
+            self.render()
         } else {
-            Some(parent)
+            Some(self.file.clone())
         }
+    }
+
+    /// `shown`, for another application: from now it stays for a day.
+    pub(crate) fn hand_out(&self) -> Option<PathBuf> {
+        let file = self.shown()?;
+        if self.is_edited() {
+            // Windows needs a writable handle for it.
+            let open = File::options().write(true).open(&file);
+            let _ = open.and_then(|file| file.set_modified(SystemTime::now()));
+        }
+        Some(file)
     }
 
     pub fn reusable_upload(&self, account: &str, server: &str, now: u64) -> Option<&Upload> {
-        if self.meta.rev != self.meta.output_rev {
-            return None;
-        }
         self.meta.uploads.iter().rev().find(|upload| {
             upload.account == account
                 && upload.server == server
-                && upload.output_rev == self.meta.output_rev
+                && upload.output_rev == self.meta.rev
                 && upload.expires_at > now
         })
     }
 
-    /// The original has more pixels, and nothing else.
-    fn is_only_smaller(&self) -> bool {
-        let Meta { document, size, .. } = &self.meta;
-        document.output_size.is_some_and(|output| {
-            let resized = Document {
-                output_size: document.output_size,
-                ..Document::default()
-            };
-            *document == resized && output.width <= size.width && output.height <= size.height
-        })
-    }
-
-    /// The links of what it shows now that end after `until`, by the clock of the server; none if
-    /// there is something here that never got there.
+    /// The links of an unedited capture that end after `until`, by the clock of the server: of
+    /// another one there is something here that never got there.
     pub(crate) fn online(&self, until: u64) -> impl Iterator<Item = &Upload> {
-        let whole = !self.meta.is_newer()
-            && self.meta.rev == self.meta.output_rev
-            && self.meta.trim.is_none()
-            && (!self.original().exists() || self.is_only_smaller())
-            && !self.original().with_extension(KEPT).exists();
+        let whole = !self.is_edited();
         self.meta.uploads.iter().filter(move |link| {
-            whole && link.output_rev == self.meta.output_rev && link.expires_at > until
+            whole && link.output_rev == self.meta.rev && link.expires_at > until
         })
     }
 
@@ -341,90 +231,46 @@ impl Item {
             let row = rows.find(|row| row.public_id == link.public_id);
             list.owns(link)
                 && row.is_some_and(|row| {
-                    row.expires_at > until && hash(&self.output).is_ok_and(|own| own == row.sha256)
+                    row.expires_at > until && hash(&self.file).is_ok_and(|own| own == row.sha256)
                 })
         })
     }
 
-    /// The capture before edits; exists once it was edited.
-    fn original(&self) -> PathBuf {
-        self.output.with_file_name(ORIGINAL)
-    }
-
-    /// Of the output, and of what it was made from when that is another file.
+    /// Of what it shows, and of what that was made from when that is another file.
     pub fn bytes(&self) -> (u64, u64) {
         let size = |file: &Path| fs::metadata(file).map_or(0, |file| file.len());
-        let source = self.source();
-        let undo = if source == self.output {
-            0
-        } else {
-            size(&source)
-        };
-        (size(&self.output), undo)
-    }
-
-    /// What `meta.document` was drawn on.
-    pub fn source(&self) -> PathBuf {
-        if self.meta.trim.is_some()
-            && let Some(dir) = self.directory()
-        {
-            return dir.join(self.output.file_name().unwrap_or_default());
-        }
-        let original = self.original();
-        if original.exists() {
-            original
-        } else {
-            self.output.clone()
+        match self.is_edited().then(|| self.render()).flatten() {
+            Some(render) => (size(&render), size(&self.file)),
+            None => (size(&self.file), 0),
         }
     }
 
-    /// A file for other applications, which may read it long after later edits have replaced
-    /// `output`: this revision of it, `<item>/<rev>/<name>`. Never the only one: they may move it.
-    pub fn snapshot(&self) -> io::Result<PathBuf> {
-        self.snapshot_as(&self.name())
-    }
-
-    fn snapshot_as(&self, name: &str) -> io::Result<PathBuf> {
-        let rev = self.meta.output_rev;
-        let dir = if self.meta.trim.is_some() {
-            // The cut itself is in the one without.
-            format!("{rev}-shared")
-        } else {
-            rev.to_string()
-        };
-        let item = self.directory().ok_or(io::ErrorKind::InvalidInput)?;
-        let dir = item.join(dir);
-        let file = dir.join(format!("{name}.{}", self.kind()));
-        if !file.exists() {
-            fs::create_dir_all(&dir)?;
-            fs::hard_link(&self.output, &file)?;
+    /// The old render goes first: one left behind could lack a redaction. `made`: in the folder of
+    /// the item, synced.
+    fn revise(&mut self, meta: Meta, made: Option<&Path>) -> io::Result<()> {
+        // One under an older name too: renamed back, the capture would give it out.
+        let old = fs::read_dir(self.directory().join(SHARED)).into_iter();
+        for old in old.flatten() {
+            fs::remove_file(old?.path())?;
+            #[cfg(test)]
+            tests::written();
         }
-        Ok(file)
+        self.change(meta)?;
+        made.map_or(Ok(()), |made| self.publish(made))
     }
 
-    /// The document goes first: from then on a start renders the output again, so a redaction is
-    /// never lost while the old output stays.
-    fn replace(&mut self, document: Document, contents: &[u8], at: u64) -> io::Result<()> {
-        let path = self.output.with_file_name(META);
-        let mut meta = Meta {
-            document,
-            rev: self.meta.rev + 1,
-            updated_at: Some(at),
-            ..self.meta.clone()
-        };
-        meta.save(&path)?;
-        self.meta = meta.clone();
-        write_atomic(&self.output, contents)?;
-        meta.output_rev = meta.rev;
-        meta.save(&path)?;
-        self.meta = meta;
-        Ok(())
+    fn publish(&self, made: &Path) -> io::Result<()> {
+        let shared = self.directory().join(SHARED);
+        fs::create_dir_all(&shared)?;
+        put(
+            made,
+            &shared.join(self.file.file_name().unwrap_or_default()),
+        )
     }
 
     /// Of the metadata alone.
     fn change(&mut self, meta: Meta) -> io::Result<()> {
-        let dir = self.directory().ok_or(io::ErrorKind::InvalidInput)?;
-        meta.save(&dir.join(META))?;
+        meta.save(&self.file.with_file_name(META))?;
         self.meta = meta;
         Ok(())
     }
@@ -440,7 +286,7 @@ impl From<&Item> for Revision {
     fn from(item: &Item) -> Self {
         Self {
             item: item.meta.created_at,
-            output: item.meta.output_rev,
+            output: item.meta.rev,
         }
     }
 }
@@ -456,7 +302,8 @@ pub type Hold = Arc<()>;
 pub struct UploadItem {
     pub item: Item,
     pub hold: Hold,
-    pub snapshot: PathBuf,
+    /// For other applications and the server.
+    pub file: PathBuf,
 }
 
 fn hash(file: &Path) -> io::Result<String> {
@@ -466,27 +313,29 @@ fn hash(file: &Path) -> io::Result<String> {
 }
 
 type Trash = fn(&Path) -> io::Result<()>;
+/// Paints a document over the original and returns the contents of the file.
+type Render = Box<dyn Fn(&Path, &Document) -> io::Result<Vec<u8>> + Send>;
 
 /// The `history` directory. Only the encode/write worker has one.
 pub struct History {
     root: PathBuf,
     retention_days: u16,
     trash: Trash,
+    render: Render,
     held: Vec<(u64, Weak<()>)>,
     /// Oldest first.
     items: Vec<Item>,
 }
 
 impl History {
-    /// Finishes what a killed process left. `render` paints the output of a document over its
-    /// original and returns the file contents. `recover` makes the file of an interrupted
-    /// recording whole and returns its size; `InvalidData`: it has nothing to play, and goes.
+    /// Finishes what a killed process left. `recover` makes the file of an interrupted recording
+    /// whole and returns its size; `InvalidData`: it has nothing to play, and goes.
     pub fn open(
         root: PathBuf,
         now: u64,
         retention_days: u16,
         trash: Trash,
-        render: impl Fn(&Path, &Document) -> io::Result<Vec<u8>>,
+        render: Render,
         recover: impl Fn(&Path) -> io::Result<PixelSize>,
     ) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
@@ -504,7 +353,7 @@ impl History {
                 .is_some_and(|id| id.parse::<u64>().is_ok())
             {
                 let _ = fs::remove_dir_all(dir);
-            } else if let Ok(Some(item)) = load(&dir, &render, &recover) {
+            } else if let Ok(Some(item)) = convert(&dir).and_then(|()| load(&dir, &recover)) {
                 items.push(item);
             }
         }
@@ -513,27 +362,12 @@ impl History {
             root,
             retention_days,
             trash,
+            render,
             held: Vec::new(),
             items,
         };
         history.expire(now, None);
         Ok(history)
-    }
-
-    /// Takes in what came back from the Trash. `false`: nothing. Only whole ones, and nothing is
-    /// repaired: a recording under way has a folder here too, without `meta.json`.
-    pub fn look_again(&mut self) -> io::Result<bool> {
-        let known: HashSet<_> = self.items.iter().map(|item| item.meta.created_at).collect();
-        let before = self.items.len();
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let id = entry.file_name().to_str().map(str::parse::<u64>);
-            if matches!(id, Some(Ok(id)) if !known.contains(&id)) {
-                self.items.extend(whole(&entry.path()));
-            }
-        }
-        self.items.sort_by_key(|item| item.meta.created_at);
-        Ok(self.items.len() > before)
     }
 
     pub fn items(&self) -> &[Item] {
@@ -566,7 +400,7 @@ impl History {
         };
         let before = item.meta.clone();
         let (links, others): (Vec<_>, _) = before.uploads.iter().cloned().partition(mine);
-        if !links.is_empty() && !before.is_newer() {
+        if !links.is_empty() {
             // Put back from the Trash, the capture must not give out a dead link.
             let _ = item.change(Meta {
                 uploads: others,
@@ -586,65 +420,60 @@ impl History {
         deleted.map(|()| links)
     }
 
+    pub(crate) fn find(&self, id: u64) -> Option<&Item> {
+        self.items.iter().find(|item| item.meta.created_at == id)
+    }
+
+    fn change_of(&mut self, id: u64) -> io::Result<&mut Item> {
+        let mut items = self.items.iter_mut();
+        let gone = "This capture is no longer in the Library.";
+        items
+            .find(|item| item.meta.created_at == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, gone))
+    }
+
     pub fn upload_item(&mut self, id: u64) -> io::Result<Option<UploadItem>> {
-        self.snapshot(id, None)
-    }
-
-    pub fn snapshot_revision(&mut self, revision: Revision) -> io::Result<Option<UploadItem>> {
-        self.snapshot(revision.item, Some(revision.output))
-    }
-
-    fn snapshot(&mut self, id: u64, revision: Option<u64>) -> io::Result<Option<UploadItem>> {
-        let found = self
-            .items
-            .iter()
-            .find(|item| id == item.meta.created_at)
-            .filter(|item| {
-                item.meta.rev == item.meta.output_rev
-                    && revision.is_none_or(|rev| rev == item.meta.output_rev)
-            });
-        let Some(item) = found.cloned() else {
+        let Some(mut item) = self.find(id).cloned() else {
             return Ok(None);
         };
-        let snapshot = item.snapshot()?;
-        let hold = self.hold(item.meta.created_at);
-        Ok(Some(UploadItem {
-            item,
-            hold,
-            snapshot,
-        }))
+        if item.shown().is_none() && item.meta.trim.is_none() {
+            let contents = (self.render)(&item.file, &item.meta.document)?;
+            item = self.edit(id, item.meta.document, &contents)?.clone();
+        }
+        let file = item.hand_out().ok_or(io::ErrorKind::NotFound)?;
+        let hold = self.hold(id);
+        Ok(Some(UploadItem { item, hold, file }))
+    }
+
+    pub fn item_of(&mut self, revision: Revision) -> io::Result<Option<UploadItem>> {
+        match self.find(revision.item) {
+            Some(item) if Revision::from(item) == revision => self.upload_item(revision.item),
+            _ => Ok(None),
+        }
+    }
+
+    /// The cuts among `revisions` whose export is to be made again.
+    pub fn unmade(&mut self, revisions: &[Revision]) -> Vec<(Item, Hold)> {
+        let items = revisions.iter().filter_map(|one| self.find(one.item));
+        let cuts = items.filter(|item| item.meta.trim.is_some() && item.shown().is_none());
+        let mut cuts: Vec<_> = cuts.map(|item| (item.clone(), Hold::default())).collect();
+        for (item, hold) in &mut cuts {
+            *hold = self.hold(item.meta.created_at);
+        }
+        cuts
     }
 
     pub fn save_upload(&mut self, save: Save) -> io::Result<bool> {
-        let Some(directory) = save.output.parent().and_then(Path::parent) else {
+        let mut items = self.items.iter_mut();
+        let Some(item) = items.find(|item| save.output.starts_with(item.directory())) else {
             return Ok(false);
         };
-        let Some(item) = self
-            .items
-            .iter_mut()
-            .find(|item| item.directory() == Some(directory))
-        else {
-            return Ok(false);
-        };
-        let metadata = directory.join(META);
         let mut meta = item.meta.clone();
         if !save.apply(&mut meta) {
             return Ok(false);
         }
-        meta.save(&metadata)?;
-        item.meta = meta;
+        item.change(meta)?;
         Ok(true)
-    }
-
-    /// `None` for `label`: nobody asked for a file.
-    pub(crate) fn hand_out(
-        &mut self,
-        item: &Item,
-        label: Option<&Label>,
-    ) -> io::Result<Option<(PathBuf, Hold)>> {
-        let file = label.map(|label| label.hand_out(item)).transpose()?;
-        let held = |file| (file, self.hold(item.meta.created_at));
-        Ok(file.flatten().map(held))
     }
 
     /// The items that had one of `gone`.
@@ -654,7 +483,7 @@ impl History {
             let mut meta = item.meta.clone();
             meta.uploads
                 .retain(|link| !gone.iter().any(|one| one.is(link)));
-            if meta.is_newer() || meta.uploads.len() == item.meta.uploads.len() {
+            if meta.uploads.len() == item.meta.uploads.len() {
                 continue;
             }
             item.change(meta)?;
@@ -684,7 +513,7 @@ impl History {
                 }
                 link.expires_at <= list.time(now)
             });
-            if uploads != item.meta.uploads && !item.meta.is_newer() {
+            if uploads != item.meta.uploads {
                 let meta = item.meta.clone();
                 item.change(Meta { uploads, ..meta })?;
             }
@@ -706,7 +535,7 @@ impl History {
         let taken = |id: &u64| self.root.join(id.to_string()).exists();
         let created_at = (now..).find(|id| !taken(id)).expect("endless");
         let dir = self.root.join(created_at.to_string());
-        let output = dir.join(name);
+        let to = dir.join(name);
         let meta = Meta {
             captured_at: Some(row.captured()),
             updated_at: Some(row.updated()),
@@ -716,19 +545,18 @@ impl History {
         fs::create_dir(&dir)?;
         // First what it is: without its link it would be uploaded or downloaded a second time.
         let written = meta.save(&dir.join(META));
-        if let Err(error) = written.and_then(|()| fs::rename(file, &output)) {
+        if let Err(error) = written.and_then(|()| fs::rename(file, &to)) {
             let _ = fs::remove_dir_all(&dir);
             return Err(error);
         }
-        self.items.push(Item { output, meta });
+        self.items.push(Item { file: to, meta });
         Ok(())
     }
 
     /// When its time here ends. `None`: never.
     pub fn due(&self, item: &Item) -> Option<u64> {
         let time = u64::from(self.retention_days) * DAY_MS;
-        (!item.meta.keep && !item.meta.is_newer())
-            .then(|| item.meta.created_at.saturating_add(time))
+        (!item.meta.keep).then(|| item.meta.created_at.saturating_add(time))
     }
 
     /// Takes `chosen` off this computer; those in use or kept stay. `list`: read for this.
@@ -741,13 +569,8 @@ impl History {
                 return true;
             };
             let list = list.filter(|_| Revision::from(&*item) == *revision);
-            let (output, source) = (&item.output, item.source());
-            let source = Some(&source).filter(|source| *source != output);
-            let files = [output].into_iter().chain(source);
-            let bytes: u64 = files
-                .filter_map(|file| fs::metadata(file).ok())
-                .map(|file| file.len())
-                .sum();
+            let (shown, undo) = item.bytes();
+            let bytes = shown + undo;
             let held = self.held.iter().any(|(held, _)| *held == id);
             let gone = (!held && !item.meta.keep).then(|| remove(item, list, self.trash, now));
             match gone {
@@ -773,21 +596,20 @@ impl History {
         Ok(())
     }
 
-    /// Not an edit: links and dates stay.
+    /// Not an edit: links and dates stay. A file given away before goes with its old name.
     pub fn rename(&mut self, id: u64, name: &str) -> io::Result<&Item> {
-        let mut items = self.items.iter_mut();
-        let item = items
-            .find(|item| item.meta.created_at == id)
-            .ok_or(io::ErrorKind::NotFound)?;
-        let meta = Meta {
-            name: (name != item.name_for("")).then(|| name.into()),
-            ..item.meta.clone()
-        };
-        item.change(meta)?;
+        let item = self.change_of(id)?;
+        let name = format!("{}.{}", item.name_for(name), item.kind());
+        let (file, render) = (item.file.with_file_name(&name), item.render());
+        put(&item.file, &file)?;
+        item.file = file;
+        if let Some(render) = render {
+            let _ = put(&render, &render.with_file_name(name));
+        }
         Ok(item)
     }
 
-    /// `name` is the file name of the output, `created_at` is epoch ms.
+    /// `name` is that of the file, `created_at` is epoch ms.
     pub fn add(
         &mut self,
         created_at: u64,
@@ -798,28 +620,23 @@ impl History {
         self.expire(created_at, None);
         let dir = self.root.join(created_at.to_string());
         fs::create_dir(&dir)?;
-        let output = dir.join(name);
-        write_atomic(&output, contents)?;
+        let file = dir.join(name);
+        write_atomic(&file, contents)?;
         let meta = Meta::new(created_at, size);
         meta.save(&dir.join(META))?;
-        self.items.push(Item { output, meta });
+        self.items.push(Item { file, meta });
         Ok(())
     }
 
-    /// A recording: `output` is already in the directory named after `created_at`.
-    pub fn adopt(
-        &mut self,
-        created_at: u64,
-        output: PathBuf,
-        size: PixelSize,
-    ) -> io::Result<&Item> {
+    /// A recording: `file` is already in the directory named after `created_at`.
+    pub fn adopt(&mut self, created_at: u64, file: PathBuf, size: PixelSize) -> io::Result<&Item> {
         self.expire(created_at, None);
         let meta = Meta::new(created_at, size);
-        meta.save(&output.with_file_name(META))?;
+        meta.save(&file.with_file_name(META))?;
         // Screenshots taken during the recording are newer.
         let newer = |item: &Item| item.meta.created_at <= created_at;
         let at = self.items.partition_point(newer);
-        self.items.insert(at, Item { output, meta });
+        self.items.insert(at, Item { file, meta });
         Ok(&self.items[at])
     }
 
@@ -837,111 +654,92 @@ impl History {
         self.expire(created_at, None);
         let dir = self.root.join(created_at.to_string());
         fs::create_dir(&dir)?;
-        write_atomic(&dir.join(ORIGINAL), original)?;
-        let mut item = Item {
-            output: dir.join(name),
-            meta: Meta::new(created_at, size),
+        let meta = Meta {
+            document,
+            rev: 1,
+            updated_at: Some(created_at),
+            ..Meta::new(created_at, size)
         };
-        item.replace(document, contents, created_at)?;
+        // First what it hides.
+        meta.save(&dir.join(META))?;
+        let file = dir.join(name);
+        write_atomic(&file, original)?;
+        let item = Item { file, meta };
+        let made = dir.join(MADE);
+        write_synced(&made, contents)?;
+        item.publish(&made)?;
         self.items.push(item);
         Ok(())
     }
 
+    /// With the document it has: its render is made again.
     pub fn edit(
         &mut self,
         created_at: u64,
         document: Document,
         contents: &[u8],
     ) -> io::Result<&Item> {
-        let mut items = self.items.iter_mut();
-        let item = items
-            .find(|item| item.meta.created_at == created_at)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "This capture is no longer in the Library.",
-                )
-            })?;
-        item.meta.may_change()?;
-        let original = item.original();
-        if !original.exists() {
-            write_atomic(&original, &fs::read(&item.output)?)?;
+        let item = self.change_of(created_at)?;
+        let mut meta = item.meta.clone();
+        if meta.document != document {
+            meta.document = document;
+            meta.rev += 1;
+            meta.updated_at = Some(now());
         }
-        item.replace(document, contents, now())?;
+        let made = item.directory().join(MADE);
+        let made = (meta.document != Document::default()).then_some(&*made);
+        if let Some(made) = made {
+            write_synced(made, contents)?;
+        }
+        item.revise(meta, made)?;
         Ok(item)
     }
 
-    /// The item when its output already shows `document`.
+    /// The item when it shows `document` already, and there is a file of it.
     pub fn unchanged(&self, created_at: u64, document: &Document) -> Option<&Item> {
-        let mut items = self.items.iter();
-        let item = items.find(|item| item.meta.created_at == created_at)?;
-        let current = item.meta.rev == item.meta.output_rev && item.meta.document == *document;
-        current.then_some(item)
+        let item = self.find(created_at)?;
+        (item.meta.document == *document && item.shown().is_some()).then_some(item)
     }
 
+    /// With the range it has: `rendered` is its export made again.
     pub fn trim(
         &mut self,
         id: u64,
         range: Option<Range>,
         rendered: Option<&Path>,
     ) -> io::Result<&Item> {
-        let item = self
-            .items
-            .iter_mut()
-            .find(|item| item.meta.created_at == id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The recording expired."))?;
-        item.meta.may_change()?;
-        let original = item.source();
-        let kind = original.extension().and_then(|kind| kind.to_str());
-        if !matches!(kind, Some("gif" | "mp4")) {
+        let item = self.change_of(id)?;
+        if !matches!(&*item.kind(), "gif" | "mp4") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "This item is not a recording.",
             ));
         }
-        if item.meta.trim == range {
+        let mut meta = item.meta.clone();
+        if meta.trim != range {
+            meta.trim = range;
+            meta.rev += 1;
+            meta.updated_at = Some(now());
+        } else if item.shown().is_some() {
             return Ok(item);
         }
-        let mut meta = item.meta.clone();
-        meta.rev += 1;
-        meta.output_rev = meta.rev;
-        meta.trim = range;
-        meta.updated_at = Some(now());
-        let dir = original.with_file_name(meta.rev.to_string());
-        // An interrupted export may have used this revision before metadata selected it.
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let commit = || -> io::Result<PathBuf> {
-            let output = if let Some(range) = range {
-                let staged = rendered
-                    .filter(|_| range.start < range.end)
-                    .ok_or_else(|| io::Error::other("The trim export is missing."))?;
-                fs::create_dir(&dir)?;
-                let output = dir.join(original.file_name().unwrap_or_default());
-                fs::rename(staged, &output)?;
-                #[cfg(test)]
-                tests::written();
-                output
-            } else {
-                original.clone()
-            };
-            meta.save(&original.with_file_name(META))?;
-            Ok(output)
+        let made = match range {
+            Some(range) => {
+                let made = rendered.filter(|_| range.start < range.end);
+                Some(made.ok_or_else(|| io::Error::other("The trim export is missing."))?)
+            }
+            None => None,
         };
-        let output = commit().inspect_err(|_| {
-            let _ = fs::remove_dir_all(&dir);
-        })?;
-        let before = std::mem::replace(item, Item { output, meta });
-        // What was given away of it has a link of its own.
-        if before.meta.trim.is_some()
-            && let Some(dir) = before.output.parent()
-        {
-            let _ = fs::remove_dir_all(dir);
-        }
+        item.revise(meta, made)?;
         Ok(item)
+    }
+
+    /// `rendered` is of `range`: nothing if that is no longer the cut.
+    pub fn remake(&mut self, id: u64, range: Option<Range>, rendered: &Path) -> io::Result<()> {
+        match self.find(id) {
+            Some(item) if item.meta.trim == range => self.trim(id, range, Some(rendered)).map(drop),
+            _ => Ok(()),
+        }
     }
 
     pub fn hold(&mut self, created_at: u64) -> Hold {
@@ -963,12 +761,36 @@ impl History {
             let created_at = item.meta.created_at;
             let held = self.held.iter().any(|(item, _)| *item == created_at);
             let due = created_at.saturating_add(retention) < now;
-            if !due || held || item.meta.keep || item.meta.is_newer() {
+            if !due || held || item.meta.keep {
                 return true;
             }
             // What is refused is tried again.
             remove(item, list, self.trash, now).is_err()
         });
+        let used = |item: &&Item| self.held.iter().any(|(id, _)| *id == item.meta.created_at);
+        for item in self.items.iter().filter(|item| !used(item)) {
+            sweep(item, now);
+        }
+    }
+}
+
+/// Its render goes a day after it was made or given away, anything else in that folder at once.
+fn sweep(item: &Item, now: u64) {
+    let is_young = |file: &Path| {
+        let made = fs::metadata(file).and_then(|file| file.modified());
+        let at = made.map_or(0, |at| {
+            at.duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        });
+        at as u64 + DAY_MS >= now
+    };
+    let files = fs::read_dir(item.directory().join(SHARED)).into_iter();
+    let render = item.render().filter(|_| item.is_edited());
+    for file in files.flatten().flatten().map(|entry| entry.path()) {
+        if Some(&file) != render.as_ref() || !is_young(&file) {
+            let _ = fs::remove_file(file);
+        }
     }
 }
 
@@ -1012,7 +834,7 @@ fn remove(item: &Item, list: Option<&List>, trash: Trash, now: u64) -> io::Resul
 }
 
 fn erase(item: &Item) -> io::Result<()> {
-    let dir = item.directory().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = item.directory();
     // Half erased, a start would take what is left for a capture: it sweeps this name.
     let deleted = dir.with_file_name(format!("{DELETED}{}", item.meta.created_at));
     match fs::rename(dir, &deleted) {
@@ -1025,169 +847,110 @@ fn erase(item: &Item) -> io::Result<()> {
 
 /// To the Trash: whoever misses it finds it there.
 fn discard(item: &Item, trash: Trash) -> io::Result<()> {
-    match trash(item.directory().ok_or(io::ErrorKind::InvalidInput)?) {
+    match trash(item.directory()) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
 }
 
-/// `None`: the next start has something to do here, or it is still being written.
-fn whole(dir: &Path) -> Option<Item> {
-    let meta = Meta::load(&dir.join(META)).ok()?;
-    let mut files = fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path());
-    let mut output = files.find(|path| {
-        let kind = path.extension().and_then(|kind| kind.to_str());
-        kind.is_some_and(|kind| MEDIA.contains(&kind))
-            && path.file_stem().is_some_and(|stem| stem != "original")
-    })?;
-    if meta.trim.is_some() {
-        output = dir
-            .join(meta.output_rev.to_string())
-            .join(output.file_name()?);
-    }
-    (meta.rev == meta.output_rev && output.is_file()).then_some(Item { output, meta })
+fn is_media(file: &Path) -> bool {
+    let kind = file.extension().and_then(|kind| kind.to_str());
+    kind.is_some_and(|kind| MEDIA.contains(&kind))
 }
 
-/// `None`: nothing to show in this directory.
-fn load(
-    dir: &Path,
-    render: impl Fn(&Path, &Document) -> io::Result<Vec<u8>>,
-    recover: impl Fn(&Path) -> io::Result<PixelSize>,
-) -> io::Result<Option<Item>> {
-    let mut output = None;
-    let mut original = None;
+/// Of 0.8.2 and older, to go with them: the capture in `original.png` beside its render, the name in
+/// `meta.json`, files for others in folders of revisions. Every step can come again. Without a
+/// readable `meta.json` nothing is touched: the marks are lost.
+fn convert(dir: &Path) -> io::Result<()> {
+    let original = dir.join("original.png");
+    let (mut file, mut old) = (None, Vec::new());
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        let extension = path.extension().and_then(|extension| extension.to_str());
-        if extension == Some("tmp") {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let name = name.unwrap_or_default();
+        let rev = name.strip_suffix("-shared").unwrap_or(name);
+        if rev.parse::<u64>().is_ok() && path.is_dir() || name == "export.json" {
+            old.push(path);
+        } else if is_media(&path) && path != original {
+            file = Some(path);
+        }
+    }
+    let meta = Meta::load(&dir.join(META));
+    if original.exists() {
+        let id = meta.as_ref().map_err(|error| error.kind())?.created_at;
+        let to = file.unwrap_or_else(|| dir.join(format!("{id}.png")));
+        put(&original, &to)?;
+        file = Some(to);
+    }
+    let (Ok(mut meta), Some(file)) = (meta, file) else {
+        return Ok(());
+    };
+    if let Some(name) = meta.name.take() {
+        let item = Item { file, meta };
+        let name = format!("{}.{}", item.name_for(&name), item.kind());
+        put(&item.file, &item.file.with_file_name(name))?;
+        item.meta.save(&dir.join(META))?;
+    }
+    for path in old {
+        if path.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+        #[cfg(test)]
+        tests::written();
+    }
+    Ok(())
+}
+
+/// `None`: nothing to show in this directory. An error: not shown, and left alone.
+fn load(dir: &Path, recover: impl Fn(&Path) -> io::Result<PixelSize>) -> io::Result<Option<Item>> {
+    let mut file = None;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|kind| kind == "tmp") {
             fs::remove_file(&path)?;
-        } else if extension.is_some_and(|extension| MEDIA.contains(&extension)) {
-            let is_original = path.file_stem().is_some_and(|stem| stem == "original");
-            *(if is_original {
-                &mut original
-            } else {
-                &mut output
-            }) = Some(path);
+        } else if is_media(&path) {
+            file = Some(path);
         }
     }
     let path = dir.join(META);
-    // Unreadable is like absent: made again from the files.
-    let known = match Meta::load(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound || is_damaged(&error) => None,
+    let meta = match Meta::load(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        // Its marks are lost, and one of them can have hidden something.
         known => Some(known?),
     };
-    let output = match (output, &original) {
-        (Some(output), _) => output,
-        // Killed before the first output of a capture annotated at once.
-        (None, Some(_)) if known.is_some() => {
-            let id = dir.file_name().unwrap_or_default().to_string_lossy();
-            dir.join(format!("{id}.png"))
+    let Some(file) = file else {
+        // Killed before the file was there.
+        if fs::read_dir(dir)?.count() == 1 && meta.is_some() {
+            fs::remove_file(&path)?;
         }
-        (None, Some(_)) if path.exists() => {
-            // Its marks are lost, and one of them can have hidden something.
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        (None, Some(original)) => {
-            fs::remove_file(original)?;
-            let _ = fs::remove_dir(dir);
-            return Ok(None);
-        }
-        (None, None) => {
-            // A download that did not come to its file.
-            if fs::read_dir(dir)?.count() == 1 && known.is_some_and(|meta| !meta.is_newer()) {
-                fs::remove_file(&path)?;
-            }
-            let _ = fs::remove_dir(dir);
-            return Ok(None);
-        }
+        let _ = fs::remove_dir(dir);
+        return Ok(None);
     };
-    let mut meta = if let Some(meta) = known {
-        meta
+    if let Some(meta) = meta {
+        return Ok(Some(Item { file, meta }));
+    }
+    let size = if file.extension().is_some_and(|kind| kind == "png") {
+        let Some(size) = png_size(&file)? else {
+            return Ok(None);
+        };
+        size
     } else {
-        // A folder of a revision can hold what a redaction has hidden since.
-        let rev = first_free(dir)?;
-        let is_png = output.extension().is_some_and(|kind| kind == "png");
-        if !is_png && rev > 1 {
-            // It was trimmed, and which cut was the last is lost: the whole take is not for others.
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        if path.exists() {
-            fs::rename(&path, path.with_extension(KEPT))?;
-        }
-        if let Some(original) = original.take() {
-            // The marks between it and the output are lost: it is no longer what the output shows,
-            // and can have what a redaction hides. It stays in the folder, under a name nobody opens.
-            fs::rename(&original, original.with_extension(KEPT))?;
-        }
-        // Before the recovery: it writes the file again.
-        let modified = fs::metadata(&output)?.modified()?;
-        let modified = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
-        let id = dir.file_name().and_then(|name| name.to_str()?.parse().ok());
-        let size = if is_png {
-            let Some(size) = png_size(&output)? else {
+        match recover(&file) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                // Killed before the first picture was in the file.
+                fs::remove_file(&file)?;
+                let _ = fs::remove_dir(dir);
                 return Ok(None);
-            };
-            size
-        } else {
-            match recover(&output) {
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    // Killed before the first picture was in the file.
-                    fs::remove_file(&output)?;
-                    let _ = fs::remove_dir(dir);
-                    return Ok(None);
-                }
-                size => size?,
             }
-        };
-        let created_at = id.unwrap_or(modified.as_millis() as u64);
-        let meta = Meta {
-            rev,
-            output_rev: rev,
-            ..Meta::new(created_at, size)
-        };
-        meta.save(&path)?;
-        meta
-    };
-    if meta.trim.is_some() {
-        let output = dir
-            .join(meta.output_rev.to_string())
-            .join(output.file_name().unwrap_or_default());
-        if !output.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "The trimmed recording is missing.",
-            ));
+            size => size?,
         }
-        return Ok(Some(Item { output, meta }));
-    }
-    if meta.rev != meta.output_rev
-        && !meta.is_newer()
-        && let Some(original) = original
-        && let Ok(contents) = render(&original, &meta.document)
-    {
-        write_atomic(&output, &contents)?;
-        meta.output_rev = meta.rev;
-        meta.save(&path)?;
-    }
-    Ok(Some(Item { output, meta }))
-}
-
-/// Above every revision with a folder in `dir`.
-fn first_free(dir: &Path) -> io::Result<u64> {
-    let mut free = 0;
-    for entry in fs::read_dir(dir)? {
-        let name = entry?.file_name();
-        let name = name.to_str().unwrap_or_default();
-        let rev = name.strip_suffix("-shared").unwrap_or(name).parse::<u64>();
-        free = free.max(rev.map_or(0, |rev| rev.saturating_add(1)));
-    }
-    Ok(free)
-}
-
-/// What serde says of text that is not the format.
-fn is_damaged(error: &io::Error) -> bool {
-    let kinds = [io::ErrorKind::InvalidData, io::ErrorKind::UnexpectedEof];
-    kinds.contains(&error.kind())
+    };
+    let id = dir.file_name().and_then(|name| name.to_str()?.parse().ok());
+    let meta = Meta::new(id.unwrap_or_default(), size);
+    meta.save(&path)?;
+    Ok(Some(Item { file, meta }))
 }
 
 /// `None`: not a PNG.
@@ -1208,12 +971,19 @@ pub(crate) fn png_size(file: &Path) -> io::Result<Option<PixelSize>> {
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
-    let mut file = File::create(&temp)?;
+    write_synced(temp.as_ref(), bytes)?;
+    put(temp.as_ref(), path)
+}
+
+/// Without the sync a power loss can keep a later rename and lose the bytes.
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
     file.write_all(bytes)?;
-    // Without the sync a power loss can keep the rename and lose the bytes.
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temp, path)?;
+    file.sync_all()
+}
+
+fn put(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)?;
     #[cfg(test)]
     tests::written();
     Ok(())
@@ -1222,6 +992,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::time::Duration;
 
     use serde_json::Value;
 
@@ -1314,11 +1085,8 @@ mod tests {
         }
 
         fn open(&self, now: u64) -> History {
-            let render = |original: &Path, _: &Document| {
-                let mut contents = fs::read(original)?;
-                contents.extend_from_slice(b" rendered");
-                Ok(contents)
-            };
+            let render =
+                Box::new(|_: &Path, document: &Document| Ok(rendered(document.annotations.len())));
             let recover = |file: &Path| {
                 if fs::read(file)? == b"playable" {
                     fs::write(file, "whole")?;
@@ -1386,7 +1154,7 @@ mod tests {
         fs::write(&finished, "whole").unwrap();
         history.add(3, "b.png", SIZE, &png()).unwrap();
         history.adopt(2, finished.clone(), SIZE).unwrap();
-        assert_eq!(history.items()[0].output, finished);
+        assert_eq!(history.items()[0].file, finished);
         assert_eq!(root.open(3).items(), history.items());
 
         let (killed, broken, empty) = (dir("4"), dir("5"), dir("6"));
@@ -1396,7 +1164,7 @@ mod tests {
         fs::write(&broken, "in doubt").unwrap();
         let history = root.open(3);
         assert_eq!(history.items().len(), 3);
-        assert_eq!(history.items()[2].output, killed);
+        assert_eq!(history.items()[2].file, killed);
         // The time of the recording, not of the recovery.
         assert_eq!(history.items()[2].meta.created_at, 4);
         assert!(!root.0.join("6").exists());
@@ -1405,68 +1173,22 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_of_a_newer_version_is_shown_and_never_written_or_expired() {
-        let root = Root::new("newer");
-        root.open(1).add(1, "a.png", SIZE, &png()).unwrap();
-        let file = root.0.join("1").join(META);
-        let newer = br#"{"format":2,"size":{"width":2,"height":1},"rev":1,"outputRev":1,
-            "document":{"annotations":[{"shape":{"kind":"hologram"}}]},"uploads":[{"serverKey":"s",
-            "accountId":"a","publicId":"gone1234","url":"","outputRev":1,"expiresAt":9,
-            "more":1},{"form":"unknown"}],"unknown":{}}"#;
-        fs::write(&file, newer).unwrap();
-        let late = 400 * DAY_MS;
-        let mut history = root.open(late);
-        assert_eq!(history.items()[0].meta.uploads.len(), 1);
-        assert!(history.keep(&[1], true).is_err());
-        assert!(history.edit(1, document(1), &png()).is_err());
-        let known = history.public_ids();
-        history.sync(&cloud(late, &[]), &known, late).unwrap();
-        let link = history.items()[0].meta.uploads.clone();
-        history.forget_links(&link).unwrap();
-        assert_eq!(history.items().len(), 1);
-        assert_eq!(fs::read(&file).unwrap(), newer);
-        assert!(!root.0.join("1").join(ORIGINAL).exists());
-    }
+    fn a_capture_with_damaged_metadata_is_not_shown_and_stays() {
+        let root = Root::new("damaged");
+        let mut history = root.open(1);
+        history.add(1, "a.png", SIZE, &png()).unwrap();
+        history.edit(1, document(1), b"redacted").unwrap();
+        let dir = root.0.join("1");
+        fs::write(dir.join(META), "{\"format\":1}").unwrap();
+        assert!(root.open(1).items().is_empty());
+        assert_eq!(fs::read(dir.join("a.png")).unwrap(), png());
+        assert!(dir.join("shared/a.png").exists());
 
-    #[test]
-    fn damaged_metadata_is_made_again_and_what_a_mark_hid_is_not_shown() {
-        for damaged in ["", "{\"format\":1,", "{\"format\":1}"] {
-            let root = Root::new("damaged");
-            let mut history = root.open(1);
-            history.add(1, "a.png", SIZE, &png()).unwrap();
-            history.edit(1, document(1), &png()).unwrap();
-            let dir = root.0.join("1");
-            fs::write(dir.join(META), damaged).unwrap();
-            let history = root.open(1);
-            let item = &history.items()[0];
-            assert_eq!(item.source(), dir.join("a.png"));
-            assert!(!dir.join(ORIGINAL).exists() && dir.join("original.kept").exists());
-            assert_eq!(Meta::load(&dir.join(META)).unwrap(), item.meta);
-            assert_eq!(fs::read_to_string(dir.join("meta.kept")).unwrap(), damaged);
-        }
         // A download that was killed before its file was there.
-        let root = Root::new("unfinished");
         let dir = root.0.join("5");
         fs::create_dir_all(&dir).unwrap();
         Meta::new(5, SIZE).save(&dir.join(META)).unwrap();
         assert!(root.open(1).items().is_empty() && !dir.exists());
-    }
-
-    #[test]
-    fn an_output_older_than_its_document_is_rendered_again() {
-        let root = Root::new("rerender");
-        root.open(1).add(1, "a.png", SIZE, &png()).unwrap();
-        let dir = root.0.join("1");
-        fs::write(dir.join("original.png"), "original").unwrap();
-        let mut meta = Meta::load(&dir.join(META)).unwrap();
-        meta.rev = 2;
-        meta.save(&dir.join(META)).unwrap();
-
-        let history = root.open(1);
-        assert_eq!(history.items()[0].output, dir.join("a.png"));
-        assert_eq!(fs::read(dir.join("a.png")).unwrap(), b"original rendered");
-        assert_eq!(fs::read(dir.join("original.png")).unwrap(), b"original");
-        assert_eq!(Meta::load(&dir.join(META)).unwrap().output_rev, 2);
     }
 
     fn document(steps: usize) -> Document {
@@ -1493,99 +1215,202 @@ mod tests {
         WRITES.with(|writes| writes.replace(Some((root.0.clone(), Vec::new()))));
         write();
         let (_, copies) = WRITES.with(|writes| writes.take()).unwrap();
-        assert!(copies.len() > 2);
+        assert!(copies.len() > 1);
         for (index, copy) in copies.into_iter().enumerate() {
             check(&Root(copy), index);
         }
     }
 
+    fn rendered(steps: usize) -> Vec<u8> {
+        format!("rendered {steps}").into()
+    }
+
+    /// The render there is, if any, and what is handed out are of the document there is.
+    fn check(history: &mut History, index: usize) -> Document {
+        let [item] = history.items() else {
+            panic!("one item after write {index}");
+        };
+        let document = item.meta.document.clone();
+        let (file, steps) = (item.file.clone(), document.annotations.len());
+        let render = item.render().map(|file| fs::read(file).unwrap());
+        assert!(
+            render.is_none_or(|render| render == rendered(steps)),
+            "{index}"
+        );
+        let given = history.upload_item(1).unwrap().unwrap().file;
+        let expected = if steps == 0 { png() } else { rendered(steps) };
+        assert_eq!(fs::read(given).unwrap(), expected, "write {index}");
+        assert_eq!(fs::read(file).unwrap(), png());
+        document
+    }
+
     #[test]
-    fn a_kill_between_any_two_writes_of_an_edit_leaves_the_old_item_or_the_new_one() {
+    fn a_kill_between_any_two_writes_of_an_edit_never_leaves_an_older_render() {
         let root = Root::new("kill-edit");
         let mut history = root.open(1);
-        history.add(1, "a.png", SIZE, &png()).unwrap();
-        let rendered = [&png()[..], b" rendered"].concat();
-        for steps in 1..3 {
-            let write = || {
-                history.edit(1, document(steps), &rendered).unwrap();
-            };
-            after_every_write(&root, write, |copy, index| {
-                let history = copy.open(1);
-                let [Item { output, meta }] = history.items() else {
-                    panic!("one item after write {index}");
-                };
-                assert_eq!(meta.rev, meta.output_rev);
-                let expected = if meta.document == Document::default() {
-                    png()
-                } else {
-                    rendered.clone()
-                };
-                assert_eq!(fs::read(output).unwrap(), expected, "write {index}");
-                let old_or_new = [steps - 1, steps].map(document);
-                assert!(old_or_new.contains(&meta.document), "write {index}");
-            });
-        }
-        let dir = root.0.join("1");
-        assert_eq!(fs::read(dir.join(ORIGINAL)).unwrap(), png());
-        assert_eq!(root.open(1).items(), history.items());
-    }
-
-    #[test]
-    fn a_kill_while_an_annotated_capture_is_saved_never_leaves_its_original_as_the_output() {
-        let root = Root::new("kill-annotated");
-        let mut history = root.open(1);
-        let rendered = [&png()[..], b" rendered"].concat();
         let write = || {
-            history
-                .add_edited(1, "a.png", SIZE, &png(), document(1), &rendered)
-                .unwrap();
+            let first = history.add_edited(1, "a.png", SIZE, &png(), document(1), &rendered(1));
+            first.unwrap();
         };
         after_every_write(&root, write, |copy, index| {
-            let history = copy.open(1);
-            // Nothing says yet what to hide in the original.
+            let mut history = copy.open(1);
+            // First comes what is to be hidden, then the capture.
             assert_eq!(history.items().len(), usize::from(index > 0));
-            assert_eq!(copy.0.join("1").exists(), index > 0);
-            for Item { output, meta } in history.items() {
-                assert_eq!(meta.document, document(1), "write {index}");
-                assert_eq!(fs::read(output).unwrap(), rendered, "write {index}");
+            if index > 0 {
+                assert_eq!(check(&mut history, index), document(1));
             }
         });
+        for (before, after) in [(1, 2), (2, 1), (1, 0)] {
+            let write = || {
+                let edited = history.edit(1, document(after), &rendered(after));
+                edited.unwrap();
+            };
+            after_every_write(&root, write, |copy, index| {
+                let now = check(&mut copy.open(1), index);
+                assert!([before, after].map(document).contains(&now));
+            });
+            assert_eq!(check(&mut root.open(1), 99), document(after));
+        }
+        assert_eq!(root.open(1).items(), history.items());
     }
 
     #[test]
-    fn a_file_given_away_keeps_its_revision_until_the_item_expires() {
-        let root = Root::new("snapshot");
+    fn a_library_of_0_8_2_is_converted_whatever_step_it_is_killed_at() {
+        let root = Root::new("convert");
+        let write = |file: &str, contents: &[u8]| {
+            let file = root.0.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, contents).unwrap();
+        };
+        let meta = |id: u64, name: &str, document: Document, trim: Option<Range>| {
+            let meta = Meta {
+                document,
+                rev: 2,
+                trim,
+                ..Meta::new(id, SIZE)
+            };
+            let mut meta = serde_json::to_value(meta).unwrap();
+            meta["outputRev"] = 1.into();
+            if !name.is_empty() {
+                meta["name"] = name.into();
+            }
+            write(&format!("{id}/{META}"), meta.to_string().as_bytes());
+        };
+        let png = &png()[..];
+        let range = Range { start: 5, end: 15 };
+        // Edited, named, with a render that was still to come.
+        meta(1, "Orders", document(1), None);
+        write("1/a.png", b"old render");
+        write("1/original.png", png);
+        write("1/0/a.png", png);
+        write("1/export.json", b"{}");
+        meta(2, "", Document::default(), Some(range));
+        write("2/a.mp4", b"movie");
+        write("2/2/a.mp4", b"cut");
+        write("2/2-shared/Film.mp4", b"cut");
+        meta(3, "a: b", Document::default(), None);
+        write("3/a.png", png);
+        // Killed before the first render.
+        meta(4, "", document(1), None);
+        write("4/original.png", png);
+        for id in [5, 6] {
+            write(&format!("{id}/a.png"), b"render");
+            write(&format!("{id}/original.png"), png);
+        }
+        write(&format!("5/{META}"), b"{");
+
+        let state = |root: &Root| -> Vec<_> {
+            let mut history = root.open(1);
+            let ids: Vec<_> = history
+                .items()
+                .iter()
+                .map(|one| one.meta.created_at)
+                .collect();
+            let files = history.items().iter().map(|one| {
+                let inside = fs::read_dir(one.directory()).unwrap();
+                let file = one.file.strip_prefix(&root.0).unwrap().to_owned();
+                (file, one.meta.trim, inside.count())
+            });
+            let files: Vec<_> = files.collect();
+            let given = ids.iter().map(|id| {
+                let given = history.upload_item(*id).ok().flatten();
+                given.map(|one| fs::read(one.file).unwrap())
+            });
+            files.into_iter().zip(given).collect()
+        };
+        let file = |file: &str, trim| (PathBuf::from(file), trim, 2);
+        let expected = vec![
+            (file("1/Orders.png", None), Some(rendered(1))),
+            (file("2/a.mp4", Some(range)), None),
+            (file("3/a- b.png", None), Some(png.to_vec())),
+            (file("4/4.png", None), Some(rendered(1))),
+        ];
+        let convert = || {
+            root.open(1);
+        };
+        after_every_write(&root, convert, |copy, index| {
+            assert_eq!(state(copy), expected, "after write {index}");
+        });
+        assert_eq!(state(&root), expected);
+        for id in [5, 6] {
+            let original = root.0.join(format!("{id}/original.png"));
+            assert_eq!(fs::read(original).unwrap(), png, "left alone");
+        }
+    }
+
+    #[test]
+    fn a_render_goes_a_day_after_it_was_given_away_but_not_while_it_is_used() {
+        let root = Root::new("sweep");
         let mut history = root.open(1);
         history.add(1, "a.png", SIZE, &png()).unwrap();
-        let redacted = [&png()[..], b" redacted"].concat();
-        let item = history.edit(1, document(1), &redacted).unwrap();
-        let file = item.snapshot().unwrap();
-        assert_eq!(file.file_name(), item.output.file_name());
-        history.edit(1, Document::default(), &png()).unwrap();
-        assert_eq!(fs::read(&file).unwrap(), redacted);
-        assert_eq!(root.open(1).items(), history.items());
-        root.open(30 * DAY_MS + 2);
-        assert!(!file.exists());
+        history.keep(&[1], true).unwrap();
+        history.edit(1, document(1), &rendered(1)).unwrap();
+        let render = root.0.join("1/shared/a.png");
+        let old = SystemTime::now() - Duration::from_millis(2 * DAY_MS);
+        let age = || {
+            let file = File::options().write(true).open(&render).unwrap();
+            file.set_modified(old).unwrap();
+        };
+        age();
+        let given = history.upload_item(1).unwrap().unwrap();
+        history.expire(now(), None);
+        assert!(render.exists(), "given away just now");
+        age();
+        history.expire(now(), None);
+        assert!(render.exists(), "in use");
+        drop(given);
+        history.expire(now(), None);
+        assert!(!render.exists());
+        let given = history.upload_item(1).unwrap().unwrap();
+        assert_eq!(fs::read(given.file).unwrap(), rendered(1));
+        assert_eq!(given.item.meta.rev, 1, "its links stay");
     }
 
     #[test]
-    fn a_name_survives_edits_and_a_restart_and_leaves_links_and_dates() {
+    fn a_new_name_is_that_of_the_files_and_leaves_links_and_dates() {
         let root = Root::new("rename");
         let mut history = root.open(1);
         history.add(1, "a.png", SIZE, &png()).unwrap();
-        let handed_out = history.items()[0].snapshot().unwrap();
+        history.edit(1, document(1), &rendered(1)).unwrap();
         let before = history.items()[0].clone();
-        let renamed = history.rename(1, "Orders").unwrap().clone();
-        assert_eq!((&renamed.output, renamed.meta.rev), (&before.output, 0));
-        assert_eq!(renamed.updated(), before.updated());
-        assert!(renamed.snapshot().unwrap().ends_with("1/0/Orders.png"));
-        assert!(handed_out.exists());
-
-        history.edit(1, document(1), &png()).unwrap();
-        let history = root.open(1);
-        assert_eq!(history.items()[0].name(), "Orders");
-        let mut history = history;
-        assert_eq!(history.rename(1, "a").unwrap().name(), "a");
+        let stale = root.0.join("1/shared/old name.png");
+        fs::write(&stale, "older").unwrap();
+        history.edit(1, document(1), &rendered(1)).unwrap();
+        assert!(!stale.exists());
+        let rename = || {
+            history.rename(1, "Orders").unwrap();
+        };
+        after_every_write(&root, rename, |copy, index| {
+            let given = copy.open(1).upload_item(1).unwrap().unwrap();
+            assert!(given.file.ends_with("1/shared/Orders.png"), "{index}");
+            assert_eq!(fs::read(&given.file).unwrap(), rendered(1));
+            let shared = fs::read_dir(copy.0.join("1/shared")).unwrap();
+            assert_eq!(shared.count(), 1, "the old one is gone");
+        });
+        let renamed = &history.items()[0];
+        assert_eq!(renamed.meta, before.meta);
+        assert!(renamed.render().is_some() && !before.file.exists());
+        assert_eq!(root.open(1).items(), history.items());
     }
 
     #[test]
@@ -1600,65 +1425,14 @@ mod tests {
             ("original", "Capture.png"),
             ("nul.txt", "Capture.png"),
             ("com10", "com10.png"),
-            (" .. ", "a.png"),
+            (" .. ", "com10.png"),
             (&long, &format!("{}.png", &long[..240])),
         ] {
             let item = history.rename(1, name).unwrap();
-            let expected = root.0.join("1/0").join(file);
-            assert_eq!(item.snapshot().unwrap(), expected);
+            let expected = root.0.join("1").join(file);
+            assert_eq!(item.file, expected);
             assert!(expected.is_file());
         }
-    }
-
-    #[test]
-    fn a_rebuilt_capture_never_gives_out_what_was_there_before_a_redaction() {
-        let root = Root::new("rebuilt");
-        let mut history = root.open(1);
-        history.add(1, "a.png", SIZE, &png()).unwrap();
-        let before = history.items()[0].snapshot().unwrap();
-        let redacted = [&png()[..], b" redacted"].concat();
-        history.edit(1, document(1), &redacted).unwrap();
-        let meta = root.0.join("1").join(META);
-        let mut value: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
-        value["name"] = 5.into();
-        fs::write(&meta, value.to_string()).unwrap();
-        assert_eq!(
-            root.open(1).items(),
-            history.items(),
-            "only the name is lost"
-        );
-
-        fs::write(&meta, "{").unwrap();
-        let mut history = root.open(1);
-        let given = history.upload_item(1).unwrap().unwrap().snapshot;
-        assert_eq!(fs::read(given).unwrap(), redacted);
-        assert_eq!(fs::read(before).unwrap(), png());
-    }
-
-    #[test]
-    fn a_trimmed_recording_without_its_metadata_is_not_offered_whole() {
-        let root = Root::new("rebuilt-trim");
-        let mut history = root.open(1);
-        for id in [1, 2] {
-            history.add(id, "a.mp4", SIZE, b"playable").unwrap();
-            history.upload_item(id).unwrap();
-        }
-        let temp = root.0.join("1/.trim-export.tmp");
-        fs::write(&temp, b"trimmed").unwrap();
-        let range = Range { start: 5, end: 15 };
-        history.trim(1, Some(range), Some(&temp)).unwrap();
-        for id in ["1", "2"] {
-            fs::write(root.0.join(id).join(META), "{").unwrap();
-        }
-        let history = root.open(1);
-        let ids: Vec<_> = history
-            .items()
-            .iter()
-            .map(|item| item.meta.created_at)
-            .collect();
-        assert_eq!(ids, [2], "never trimmed");
-        assert_eq!(fs::read(root.0.join("1/a.mp4")).unwrap(), b"playable");
-        assert_eq!(fs::read(root.0.join("1/1/a.mp4")).unwrap(), b"trimmed");
     }
 
     #[test]
@@ -1673,14 +1447,17 @@ mod tests {
             .trim(1, Some(Range { start: 5, end: 15 }), Some(&temp))
             .unwrap();
         let revision = Revision::from(item);
-        let snapshot = history.snapshot_revision(revision).unwrap().unwrap();
+        let given = history.item_of(revision).unwrap().unwrap();
         let destination = root.trash().join("1");
         history.delete(1).unwrap();
         history.delete(1).unwrap();
-        assert!(!snapshot.snapshot.exists());
-        assert!(history.snapshot_revision(revision).unwrap().is_none());
+        assert!(!given.file.exists());
+        assert!(history.item_of(revision).unwrap().is_none());
         assert_eq!(fs::read(destination.join("a.mp4")).unwrap(), b"untrimmed");
-        assert_eq!(fs::read(destination.join("1/a.mp4")).unwrap(), b"trimmed");
+        assert_eq!(
+            fs::read(destination.join("shared/a.mp4")).unwrap(),
+            b"trimmed"
+        );
         assert_eq!(root.open(3).items(), history.items());
         assert_eq!(history.items()[0].meta.created_at, 2);
     }
@@ -1698,113 +1475,63 @@ mod tests {
     }
 
     #[test]
-    fn a_trim_switches_the_output_as_one_revision_and_keeps_its_snapshot() {
+    fn a_cut_and_its_export_come_together_and_an_older_export_never_replaces_it() {
         let root = Root::new("kill-trim");
         let mut history = root.open(1);
         history.add(1, "a.mp4", SIZE, b"untrimmed").unwrap();
-        let range = Range { start: 5, end: 15 };
-        WRITES.with(|writes| writes.replace(Some((root.0.clone(), Vec::new()))));
         let temp = root.0.join("1/.trim-export.tmp");
-        fs::write(&temp, b"partial").unwrap();
-        written();
-        fs::write(&temp, b"trimmed").unwrap();
-        let item = history.trim(1, Some(range), Some(&temp)).unwrap();
-        let (_, copies) = WRITES.with(|writes| writes.take()).unwrap();
-        assert_eq!(copies.len(), 3);
-        for (index, copy) in copies.into_iter().enumerate() {
-            let copy = Root(copy);
+        let cut = |start| Some(Range { start, end: 15 });
+        fs::write(&temp, b"5").unwrap();
+        history.trim(1, cut(5), Some(&temp)).unwrap();
+        let write = || {
+            fs::write(&temp, b"6").unwrap();
+            written();
+            history.trim(1, cut(6), Some(&temp)).unwrap();
+        };
+        after_every_write(&root, write, |copy, index| {
             let history = copy.open(1);
-            let [item] = history.items() else {
-                panic!("one item after write {index}")
-            };
-            let committed = index == 2;
-            assert_eq!(item.meta.trim, committed.then_some(range));
-            assert_eq!(item.meta.rev, u64::from(committed));
-            assert_eq!(item.meta.output_rev, item.meta.rev);
-            let expected: &[u8] = if committed { b"trimmed" } else { b"untrimmed" };
-            assert_eq!(fs::read(&item.output).unwrap(), expected);
-        }
-        let file = item.snapshot().unwrap();
-        let original = item.source();
-        // As the Finder does with a file it was shown.
-        fs::rename(&file, root.0.join("1/moved")).unwrap();
-        assert_eq!(
-            fs::read(&root.open(1).items()[0].output).unwrap(),
-            b"trimmed"
-        );
-        assert_eq!(item.snapshot().unwrap(), file);
-        let trimmed_rev = item.meta.output_rev;
-        let save = || Save {
-            output: file.clone(),
+            let item = &history.items()[0];
+            let render = item.render().map(|file| fs::read(file).unwrap());
+            let start = item.meta.trim.unwrap().start;
+            let own = start.to_string().into_bytes();
+            assert!(render.is_none_or(|render| render == own), "write {index}");
+            assert_eq!(fs::read(&item.file).unwrap(), b"untrimmed");
+        });
+
+        fs::write(&temp, b"5").unwrap();
+        history.remake(1, cut(5), &temp).unwrap();
+        let given = history.items()[0].hand_out().unwrap();
+        assert_eq!(fs::read(&given).unwrap(), b"6");
+        assert!(history.trim(1, cut(7), None).is_err());
+        assert_eq!(history.items()[0].meta.trim, cut(6));
+
+        fs::remove_file(given).unwrap();
+        let revision = Revision::from(&history.items()[0]);
+        assert_eq!(history.unmade(&[revision]).len(), 1);
+        assert!(history.item_of(revision).is_err(), "the original is not it");
+        fs::write(&temp, b"6").unwrap();
+        history.remake(1, cut(6), &temp).unwrap();
+        let given = history.item_of(revision).unwrap().unwrap();
+        assert_eq!(fs::read(&given.file).unwrap(), b"6");
+
+        let save = |output_rev| Save {
+            output: given.file.clone(),
             upload: Upload {
                 account: "test@example.test".into(),
                 server: "https://example.test".into(),
                 public_id: "trimmed".into(),
                 url: "https://example.test/trimmed".into(),
-                output_rev: trimmed_rev,
+                output_rev,
                 expires_at: 0,
             },
         };
-        assert!(history.save_upload(save()).unwrap());
-        assert_eq!(root.open(1).items(), history.items());
-        let failed_dir = root.0.join("1/2");
-        let failed_output = failed_dir.join("a.mp4");
-        let metadata_temp = root.0.join("1/meta.json.tmp");
-        fs::create_dir(&metadata_temp).unwrap();
-        let next = Range { start: 5, end: 10 };
-        fs::write(&temp, b"failed").unwrap();
-        assert!(history.trim(1, Some(next), Some(&temp)).is_err());
-        fs::remove_dir(&metadata_temp).unwrap();
-        assert!(!failed_output.exists());
-        fs::create_dir_all(&failed_dir).unwrap();
-        fs::write(&failed_output, b"killed").unwrap();
-        let mut history = root.open(1);
-        let hold = history.hold(1);
+        assert!(history.save_upload(save(revision.output)).unwrap());
+        assert!(!history.save_upload(save(revision.output - 1)).unwrap());
         history.trim(1, None, None).unwrap();
-        assert!(!history.save_upload(save()).unwrap());
-        assert_eq!(history.items()[0].output, original);
-        assert_eq!(
-            fs::read(history.items()[0].snapshot().unwrap()).unwrap(),
-            b"untrimmed"
-        );
+        assert!(!given.file.exists());
+        let item = &history.items()[0];
+        assert_eq!(item.hand_out(), Some(item.file.clone()));
         assert_eq!(root.open(1).items(), history.items());
-        assert_eq!(fs::read(&original).unwrap(), b"untrimmed");
-        assert_eq!(fs::read(&file).unwrap(), b"trimmed");
-        let late = 30 * DAY_MS + 2;
-        history.set_retention(30, late);
-        assert!(file.exists() && original.exists());
-        drop(hold);
-        history.set_retention(30, late);
-        assert!(!file.exists() && !original.exists());
-    }
-
-    #[test]
-    fn only_a_whole_capture_that_came_back_is_taken_in_and_nothing_else_is_touched() {
-        let root = Root::new("again");
-        let mut history = root.open(3);
-        for id in [1, 3] {
-            history.add(id, "a.png", SIZE, b"picture").unwrap();
-        }
-        let item = history.items()[0].clone();
-        history.delete(1).unwrap();
-        assert!(!history.look_again().unwrap());
-
-        // A recording under way, and one that is still on its way back.
-        let running = root.0.join("2");
-        fs::create_dir(&running).unwrap();
-        fs::write(running.join("a.mp4"), "playable").unwrap();
-        let coming = root.0.join("4");
-        fs::create_dir(&coming).unwrap();
-        item.meta.save(&coming.join(META)).unwrap();
-        assert!(!history.look_again().unwrap());
-        assert_eq!(fs::read(running.join("a.mp4")).unwrap(), b"playable");
-        assert!(coming.join(META).exists());
-
-        fs::rename(root.trash().join("1"), root.0.join("1")).unwrap();
-        assert!(history.look_again().unwrap());
-        assert_eq!(history.items()[0], item);
-        assert_eq!(history.items().len(), 2);
-        assert!(!history.look_again().unwrap());
     }
 
     #[test]
@@ -1859,21 +1586,12 @@ mod tests {
         let late = 30 * DAY_MS + 9;
         let safe = late + SAFE_MS + 1;
         let png = &png()[..];
-        // The same, another file, ends soon, deleted on the web, with an original, not asked about,
-        // and the same in fewer pixels than its original.
-        for id in 1..=7 {
+        // The same, another file, ends soon, deleted on the web, edited, not asked about.
+        for id in 1..=6 {
             history.add(id, "a.png", SIZE, png).unwrap();
         }
-        let smaller = Document {
-            output_size: Some(PixelSize {
-                width: 1,
-                height: 1,
-            }),
-            ..Document::default()
-        };
-        history.edit(7, smaller, png).unwrap();
         history.edit(5, document(1), png).unwrap();
-        let known: HashSet<_> = (1..=5).chain([7]).map(|id| id.to_string()).collect();
+        let known: HashSet<_> = (1..=5).map(|id| id.to_string()).collect();
         let list = cloud(
             late,
             &[
@@ -1881,7 +1599,6 @@ mod tests {
                 ("2", b"other", safe),
                 ("3", png, safe - 2),
                 ("5", png, safe),
-                ("7", png, safe),
             ],
         );
         for item in &mut history.items {
@@ -1891,7 +1608,7 @@ mod tests {
                 server: "s".into(),
                 public_id: id,
                 url: String::new(),
-                output_rev: item.meta.output_rev,
+                output_rev: item.meta.rev,
                 expires_at: safe,
             };
             item.meta.uploads.push(link);
@@ -1909,60 +1626,7 @@ mod tests {
             .collect();
         trash.sort();
         assert_eq!(trash, ["2", "3", "4", "5", "6"]);
-        assert!(!root.0.join("1").exists() && !root.0.join("7").exists());
-    }
-
-    #[test]
-    fn what_a_recovery_set_aside_is_never_erased_edited_since_or_not() {
-        let png = &png()[..];
-        let (late, safe) = (30 * DAY_MS + 9, 31 * DAY_MS + 9 + SAFE_MS);
-        let smaller = || Document {
-            output_size: Some(PixelSize {
-                width: 1,
-                height: 1,
-            }),
-            ..Document::default()
-        };
-        for by_retention in [false, true] {
-            let root = Root::new("aside");
-            let mut history = root.open(1);
-            for id in 1..=3 {
-                history.add(id, "a.png", SIZE, png).unwrap();
-            }
-            for id in 1..=2 {
-                history.edit(id, document(1), png).unwrap();
-                fs::write(root.0.join(format!("{id}/{META}")), "").unwrap();
-            }
-            let mut history = root.open(1);
-            for id in 2..=3 {
-                history.edit(id, smaller(), png).unwrap();
-            }
-            for item in &mut history.items {
-                item.meta.uploads.push(Upload {
-                    account: "a".into(),
-                    server: "s".into(),
-                    public_id: item.meta.created_at.to_string(),
-                    url: String::new(),
-                    output_rev: item.meta.output_rev,
-                    expires_at: safe,
-                });
-            }
-            let rows = ["1", "2", "3"].map(|id| (id, png, safe));
-            let list = cloud(late, &rows);
-            if by_retention {
-                history.expire(late, Some(&list));
-            } else {
-                let chosen: Vec<_> = history.items().iter().map(Revision::from).collect();
-                let freed = history.free(&chosen, Some(&list), late);
-                // The original too, as the question says.
-                let erased = 2 * png.len() as u64;
-                assert_eq!((freed.erased, freed.trashed), (erased, 2));
-            }
-            for id in ["1", "2"] {
-                assert!(root.trash().join(id).join("original.kept").exists());
-            }
-            assert!(!root.trash().join("3").exists() && !root.0.join("3").exists());
-        }
+        assert!(!root.0.join("1").exists());
     }
 
     #[test]
@@ -2065,7 +1729,7 @@ mod tests {
         let holds = [history.hold(1), history.hold(1)];
         let late = 30 * DAY_MS + 2;
         history.add(late, "b.png", SIZE, &png()).unwrap();
-        assert!(history.items()[0].output.exists());
+        assert!(history.items()[0].file.exists());
         assert_eq!(history.items().len(), 2);
         let [first, second] = holds;
         drop(first);

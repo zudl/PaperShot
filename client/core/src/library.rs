@@ -14,11 +14,14 @@ use std::thread;
 use crate::canvas::Image;
 use crate::captures::{Answer, Asker, Captures, Question, Shell};
 use crate::cloud::{List, Row, Space, fetch};
-use crate::editor::trim::Trim;
+use crate::document::Document;
+use crate::editor::trim::{self, Range, SECOND, Stop, Trim};
 use crate::geometry::PixelSize;
 use crate::history::writer::Mine;
-use crate::history::writer::{Change, Order, local_bytes, weigh};
-use crate::history::{Freed, History, Item, Revision, SAFE_MS, UploadItem, now, write_atomic};
+use crate::history::writer::{Change, Order, local_bytes, small as small_of, weigh};
+use crate::history::{
+    Freed, History, Hold, Item, Revision, SAFE_MS, UploadItem, now, write_atomic,
+};
 use crate::keymap::Platform;
 use crate::surface::{Clip, Window};
 use crate::upload::flow::Owner;
@@ -70,8 +73,8 @@ pub struct Entry {
     pub bytes: u64,
     /// More of it here, to undo edits.
     pub undo: u64,
-    /// `None`: only on the server, or not written yet.
-    pub file: Option<PathBuf>,
+    /// `None`: only on the server.
+    pub item: Option<Item>,
     /// The live link of what is shown, and its last day.
     pub link: Option<(Upload, String)>,
     /// Live links of earlier versions.
@@ -170,9 +173,8 @@ pub fn entries(
             let own = || item.meta.uploads.iter().filter(|link| list.owns(link));
             known.extend(own().map(|link| link.public_id.as_str()));
             let is_live = |link: &&Upload| link.expires_at > online;
-            let is_current = |link: &&Upload| link.output_rev == item.meta.output_rev;
+            let is_current = |link: &&Upload| link.output_rev == item.meta.rev;
             let link = own().rev().filter(is_live).find(is_current);
-            let written = item.meta.rev == item.meta.output_rev;
             let (bytes, undo) = item.bytes();
             let (at, updated) = (item.meta.captured(), item.updated());
             let (day, time) = date(at);
@@ -182,17 +184,17 @@ pub fn entries(
                 safe: item.online(online + SAFE_MS).any(listed),
                 same: item.online(online).any(listed),
                 key: Key::Local(item.meta.created_at),
-                output: item.meta.output_rev,
+                output: item.meta.rev,
                 at,
                 day,
                 time,
                 date: short(at),
                 updated,
                 updated_date: recent(updated),
-                kind: kind_of(item.output.extension().and_then(|kind| kind.to_str())),
+                kind: kind_of(item.file.extension().and_then(|kind| kind.to_str())),
                 bytes,
                 undo,
-                file: written.then(|| item.output.clone()),
+                item: Some(item.clone()),
                 older: own()
                     .filter(is_live)
                     .filter(|one| link.is_none_or(|link| link.public_id != one.public_id))
@@ -223,7 +225,7 @@ pub fn entries(
             kind: kind_of(row.extension()),
             bytes: row.size_bytes,
             undo: 0,
-            file: None,
+            item: None,
             link: Some((list.link(row, 0), short(row.expires_at))),
             older: Vec::new(),
             ended: false,
@@ -239,12 +241,12 @@ pub fn entries(
     entries
 }
 
-pub fn snapshots(history: &mut History, revisions: Vec<Revision>) -> io::Result<Vec<UploadItem>> {
+pub fn items(history: &mut History, revisions: Vec<Revision>) -> io::Result<Vec<UploadItem>> {
     revisions
         .into_iter()
         .map(|revision| {
             history
-                .snapshot_revision(revision)?
+                .item_of(revision)?
                 .ok_or_else(|| io::Error::other("A capture changed. Try again."))
         })
         .collect()
@@ -314,13 +316,14 @@ pub type Picture = (Key, u64);
 struct Request {
     size: PixelSize,
     /// `None`: of the server.
-    pictures: Vec<(Picture, Option<PathBuf>)>,
+    pictures: Vec<(Picture, Option<Item>)>,
     folder: Option<PathBuf>,
     credentials: Option<Credentials>,
 }
 
 /// Decodes on a thread of its own until the sender is dropped. A new request ends the last one.
 fn thumbnails<S: Shell>(
+    shell: S,
     done: impl Fn(PixelSize, Picture, Thumbnail) + Send + 'static,
 ) -> Sender<Request> {
     let (send, receive) = mpsc::channel::<Request>();
@@ -328,14 +331,14 @@ fn thumbnails<S: Shell>(
         let mut client: Option<Client> = None;
         let mut folder: Option<PathBuf> = None;
         let mut size = PixelSize::default();
-        let mut pictures = Vec::<(Picture, Option<PathBuf>)>::new().into_iter();
+        let mut pictures = Vec::<(Picture, Option<Item>)>::new().into_iter();
         loop {
             let request = match receive.try_recv() {
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => {
-                    if let Some((picture, file)) = pictures.next() {
-                        let thumbnail = match (&file, &picture.0, &folder) {
-                            (Some(file), ..) => S::thumbnail(file, size),
+                    if let Some((picture, item)) = pictures.next() {
+                        let thumbnail = match (&item, &picture.0, &folder) {
+                            (Some(item), ..) => local(&shell, item, size),
                             (None, Key::Cloud(id), Some(folder)) => {
                                 small::<S>(folder, id, client.as_ref(), size)
                             }
@@ -359,6 +362,22 @@ fn thumbnails<S: Shell>(
         }
     });
     send
+}
+
+/// From the original, as its render can be gone. Of a cut it has the first picture of the recording.
+fn local<S: Shell>(shell: &S, item: &Item, size: PixelSize) -> Thumbnail {
+    if item.meta.document != Document::default() {
+        let image = small_of(shell, &item.file, &item.meta.document, size);
+        return Thumbnail {
+            image,
+            duration: None,
+        };
+    }
+    let mut thumbnail = S::thumbnail(&item.file, size);
+    if let Some(Range { start, end }) = item.meta.trim {
+        thumbnail.duration = duration((end - start) as f64 / SECOND as f64);
+    }
+    thumbnail
 }
 
 /// The small picture of the server, from the disk once it was here.
@@ -533,7 +552,7 @@ impl<S: Shell> Captures<S> {
             return library.show();
         }
         let system = self.shell.clone();
-        let requests = thumbnails::<S>(move |size, picture, thumbnail| {
+        let requests = thumbnails(self.shell.clone(), move |size, picture, thumbnail| {
             system.post(move || {
                 S::with(|captures| {
                     if let Some(library) = captures.library() {
@@ -592,14 +611,11 @@ impl<S: Shell> Captures<S> {
         );
     }
 
-    /// What was put back from the Trash. `stale`: what the Library shows is known to be past.
+    /// `stale`: what the Library shows is known to be past.
     fn look_at_folder(&self, stale: bool) {
-        let stale = stale || *self.day.borrow() != S::day(now());
-        self.look_up(History::look_again, move |captures, found| {
-            if stale || matches!(found, Ok(true)) {
-                captures.refresh_library();
-            }
-        });
+        if stale || *self.day.borrow() != S::day(now()) {
+            self.refresh_library();
+        }
     }
 
     pub(crate) fn tell_library(&self, done: Done) {
@@ -725,8 +741,7 @@ impl<S: Shell> Captures<S> {
             Command::Copy(revisions) => self.copy_items(revisions),
             Command::Save(revisions) => {
                 self.hand_out("Could not save copies.", revisions, |captures, items| {
-                    let file =
-                        |one: UploadItem| (Revision::from(&one.item), one.snapshot, one.hold);
+                    let file = |one: UploadItem| (Revision::from(&one.item), one.file, one.hold);
                     captures.save(items.into_iter().map(file).collect(), Asker::Library);
                 });
             }
@@ -830,9 +845,16 @@ impl<S: Shell> Captures<S> {
         done: impl FnOnce(&Self, Vec<UploadItem>) + Send + 'static,
     ) {
         self.look_up(
-            move |history| snapshots(history, revisions),
-            move |captures, items| match items {
-                Ok(items) if items.iter().all(|one| captures.shows(&one.item)) => {
+            move |history| {
+                let cuts = history.unmade(&revisions);
+                if cuts.is_empty() {
+                    return items(history, revisions).map(Ok);
+                }
+                Ok(Err(cuts))
+            },
+            move |captures, found| match found {
+                Ok(Err(cuts)) => captures.make_again(cuts),
+                Ok(Ok(items)) if items.iter().all(|one| captures.shows(&one.item)) => {
                     done(captures, items);
                 }
                 Ok(_) => captures
@@ -841,6 +863,46 @@ impl<S: Shell> Captures<S> {
                 Err(error) => captures.shell.fail(what, error.to_string()),
             },
         );
+    }
+
+    /// Exports `cuts`, for the next time they are asked for. One in a window is under way already.
+    pub(crate) fn make_again(&self, cuts: Vec<(Item, Hold)>) {
+        if cuts.is_empty() {
+            return;
+        }
+        if let Some(library) = self.library() {
+            library.update(|library| library.say("Preparing…".into()));
+        }
+        for (item, hold) in cuts {
+            let (id, range) = (item.meta.created_at, item.meta.trim);
+            let idle = self.trimmers.get(id).is_none() && self.preparing.borrow_mut().insert(id);
+            let Some(cut) = range.filter(|_| idle) else {
+                continue;
+            };
+            let (system, writer) = (self.shell.clone(), self.writer.clone());
+            self.exports.run(move || {
+                let made = system.open_recording(item, hold);
+                let made = made.and_then(|one| trim::export::<S>(&one, cut, &Stop::default()));
+                let _ = writer.send(Order::Library(Box::new(move |history| {
+                    let made = made.and_then(|export| match history {
+                        Ok(history) => history.remake(id, range, &export.0),
+                        Err(error) => Err(io::Error::other(error.to_string())),
+                    });
+                    system.post(move || S::with(|captures| captures.made_again(id, made)));
+                })));
+            });
+        }
+    }
+
+    fn made_again(&self, id: u64, made: io::Result<()>) {
+        self.preparing.borrow_mut().remove(&id);
+        if let Err(error) = made {
+            let what = "Could not prepare the recording.";
+            return self.shell.fail(what, error.to_string());
+        }
+        if let Some(library) = self.library() {
+            library.update(|library| library.say("Ready".into()));
+        }
     }
 
     /// One picture as an image, everything else as files.
@@ -856,14 +918,14 @@ impl<S: Shell> Captures<S> {
         self.put_later(ids.clone(), change, copied.clone());
         self.hand_out(NOT_COPIED, revisions, move |captures, items| {
             let is_png = |one: &UploadItem| {
-                let kind = one.snapshot.extension();
+                let kind = one.file.extension();
                 kind.is_some_and(|kind| kind == "png")
             };
             if items.len() == 1 && is_png(&items[0]) {
                 let shell = captures.shell.clone();
                 let claim = shell.claim_at(change);
                 let copy = move |_: &mut History| {
-                    let png = fs::read(&items[0].snapshot)?;
+                    let png = fs::read(&items[0].file)?;
                     let (image, scale) = shell.decode(&png)?;
                     shell
                         .copy(claim, &image, scale, Arc::new(png), copied)
@@ -875,7 +937,7 @@ impl<S: Shell> Captures<S> {
                     }
                 });
             }
-            let files = items.iter().map(|one| one.snapshot.clone()).collect();
+            let files = items.iter().map(|one| one.file.clone()).collect();
             match captures.shell.replace(change, Clip::Files(files)) {
                 Ok(change) => captures.put(ids, change),
                 Err(why) => captures.shell.fail(NOT_COPIED, why),
@@ -994,7 +1056,7 @@ impl<S: Shell> Captures<S> {
             }
         };
         if let Some(library) = self.library() {
-            library.update(|library| library.cleaned(said));
+            library.update(|library| library.say(said));
         }
     }
 
@@ -1228,7 +1290,7 @@ pub enum Command {
         older: bool,
         stay: usize,
     },
-    Thumbnails(PixelSize, Vec<(Picture, Option<PathBuf>)>),
+    Thumbnails(PixelSize, Vec<(Picture, Option<Item>)>),
 }
 
 #[cfg(test)]

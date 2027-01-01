@@ -198,7 +198,7 @@ pub struct Save {
 impl Save {
     /// Run on the history writer against its latest metadata. A stale revision must be refused.
     pub fn apply(self, meta: &mut Meta) -> bool {
-        if self.upload.output_rev != meta.rev || self.upload.output_rev != meta.output_rev {
+        if self.upload.output_rev != meta.rev {
             return false;
         }
         meta.uploads.push(self.upload);

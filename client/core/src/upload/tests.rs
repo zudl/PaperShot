@@ -652,7 +652,6 @@ fn dropped_chunk_resumes_at_acknowledged_offset_and_only_current_output_gets_lin
         let mut meta: Meta =
             serde_json::from_str(include_str!("../../testdata/meta.json")).unwrap();
         meta.rev = 1;
-        meta.output_rev = 1;
         meta.uploads.clear();
         meta.save(&meta_path).unwrap();
         let queue = Queue::start({
@@ -663,7 +662,6 @@ fn dropped_chunk_resumes_at_acknowledged_offset_and_only_current_output_gets_lin
                 let mut meta = Meta::load(&meta_path)?;
                 if edited {
                     meta.rev = 2;
-                    meta.output_rev = 2;
                     meta.save(&meta_path)?;
                 }
                 if !change.apply(&mut meta) {

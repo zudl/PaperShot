@@ -86,7 +86,6 @@ impl Library {
     fn offered(&self, offer: usize) -> Vec<&Entry> {
         let fits = |entry: &&Entry| {
             entry.is_here()
-                && entry.file.is_some()
                 && !entry.kept
                 && !self.is_moving(entry)
                 && match offer {

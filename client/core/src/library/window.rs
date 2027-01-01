@@ -4,7 +4,6 @@ mod storage;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -20,7 +19,7 @@ use crate::event::{
     Button as PointerButton, DRAG_THRESHOLD, Event, Key as Pressed, Modifiers, View,
 };
 use crate::geometry::{PixelSize, Point, Rect, Size, Transform};
-use crate::history::{Hold, Revision, SAFE_MS, UploadItem, now};
+use crate::history::{Hold, Item as Captured, Revision, SAFE_MS, UploadItem, now};
 use crate::keymap::{Keymap, Platform, Scope};
 use crate::surface::{Effect, Menu, Surface};
 use crate::title::show_label;
@@ -403,7 +402,7 @@ impl Library {
             if self.pulled_files().map(|(files, _)| files) != Some(ready.collect()) {
                 return Vec::new();
             }
-            let files = items.into_iter().map(|item| (item.snapshot, item.hold));
+            let files = items.into_iter().map(|item| (item.file, item.hold));
             let (files, holds) = files.unzip();
             self.dragged = holds;
             return vec![Effect::StartDrag(files)];
@@ -467,8 +466,8 @@ impl Library {
         Vec::new()
     }
 
-    /// What a clean-up did.
-    pub fn cleaned(&mut self, said: String) -> Vec<Effect<Command>> {
+    /// In the line below the captures.
+    pub fn say(&mut self, said: String) -> Vec<Effect<Command>> {
         self.storage = None;
         (self.said, self.done) = (Some(said), None);
         self.update_controls();
@@ -738,17 +737,16 @@ impl Library {
             let fitting = chosen.iter().filter(|entry| fit(entry));
             fitting.filter_map(|entry| entry.revision()).collect()
         };
-        let is_written = |entry: &Entry| entry.file.is_some();
         // Files: all of the selection or none of it.
         let files = || {
-            let all = chosen.iter().all(|entry| is_written(entry));
+            let all = chosen.iter().all(|entry| entry.is_here());
             all.then(|| revisions(&|_| true))
                 .filter(|all| !all.is_empty())
         };
         let some = |count: usize, command| (count > 0).then_some((count, command));
         match act {
             Act::Copy => {
-                let written = revisions(&is_written);
+                let written = revisions(&Entry::is_here);
                 some(written.len(), Command::Copy(written))
             }
             Act::Save => files().map(|all| (all.len(), Command::Save(all))),
@@ -766,7 +764,7 @@ impl Library {
             }
             Act::Upload => {
                 let all = revisions(&|entry| {
-                    is_written(entry) && entry.link.is_none() && !self.is_moving(entry)
+                    entry.is_here() && entry.link.is_none() && !self.is_moving(entry)
                 });
                 some(all.len(), Command::Upload(all))
             }
@@ -1144,13 +1142,11 @@ impl Library {
     }
 
     /// What is in sight, with its file here.
-    fn wanted(&self) -> Vec<(Picture, Option<PathBuf>)> {
+    fn wanted(&self) -> Vec<(Picture, Option<Captured>)> {
         let rows = self.rows[self.visible_rows()].iter();
         let grid = rows.flat_map(|row| row.entries.clone());
         let all = grid.map(|index| self.entry(index)).chain(self.listed());
-        let has_picture = |entry: &&Entry| entry.file.is_some() || !entry.is_here();
-        all.filter(has_picture)
-            .map(|entry| ((entry.key.clone(), entry.output), entry.file.clone()))
+        all.map(|entry| ((entry.key.clone(), entry.output), entry.item.clone()))
             .collect()
     }
 
@@ -1349,8 +1345,8 @@ impl Library {
             vec![self.entry(self.index(key)?)]
         };
         let here = entries.iter().filter(|entry| entry.is_here());
-        let files = here.map(|entry| entry.file.as_ref().and(entry.revision()));
-        Some((files.collect::<Option<_>>()?, entries.len()))
+        let files = here.filter_map(|entry| entry.revision());
+        Some((files.collect(), entries.len()))
     }
 
     /// Asked again with the next movement until all are written.

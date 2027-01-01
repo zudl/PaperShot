@@ -19,7 +19,7 @@ struct Test(Editor, Item);
 
 impl Drop for Test {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.1.output.parent().unwrap());
+        let _ = std::fs::remove_dir_all(self.1.file.parent().unwrap());
     }
 }
 
@@ -30,10 +30,10 @@ impl Test {
         let name = format!("shot-editor-{}-{count}", std::process::id());
         let directory = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&directory).unwrap();
-        let output = directory.join("a.png");
-        std::fs::write(&output, "").unwrap();
+        let file = directory.join("a.png");
+        std::fs::write(&file, "").unwrap();
         let item = Item {
-            output,
+            file,
             meta: Meta::new(1, SIZE),
         };
         let image = Image::new(SIZE, vec![200; 400 * 200 * 4]);
@@ -149,10 +149,17 @@ impl Test {
         self.document().annotations[0].style.width
     }
 
+    fn render(&self) -> std::path::PathBuf {
+        self.1.file.with_file_name("shared").join("a.png")
+    }
+
     fn answer(&mut self, rev: u64) -> Vec<Effect<Command>> {
         let mut item = self.1.clone();
-        (item.meta.rev, item.meta.output_rev) = (rev, rev);
+        item.meta.rev = rev;
         item.meta.document = self.document().clone();
+        let render = self.render();
+        std::fs::create_dir_all(render.parent().unwrap()).unwrap();
+        std::fs::write(render, "").unwrap();
         self.0.stored(Ok(item))
     }
 
@@ -356,7 +363,7 @@ fn an_answer_nobody_waits_for_does_not_change_the_file_to_drag() {
     test.answer(7);
     test.pull(ear::Command::Pressed);
     let dragged = test.pull(ear::Command::Pulled);
-    let shown = test.1.snapshot().unwrap();
+    let shown = test.1.file.clone();
     assert!(dragged.contains(&Effect::Command(Command::Drag(shown))));
 }
 
@@ -399,7 +406,7 @@ fn a_drag_waits_for_the_file_with_the_last_edits() {
             test.0.stored(Err("Not saved"))
         };
         let starts = kept && !released;
-        let file = test.1.output.with_file_name("1").join("a.png");
+        let file = test.render();
         assert_eq!(dragged(&answer), starts.then_some(file));
         if starts {
             let hidden = Effect::Command(Command::Hide(true));
@@ -701,7 +708,7 @@ fn a_name_is_typed_after_a_click_and_given_away_only_once_stored() {
     let moves = |effects: &[Effect<Command>]| effects.contains(&Effect::MoveWindow);
     let renames = |effects: &[Effect<Command>]| {
         effects.iter().find_map(|effect| match effect {
-            Effect::Command(Command::Rename(label)) => Some(label.name.clone()),
+            Effect::Command(Command::Rename(name)) => Some(name.clone()),
             _ => None,
         })
     };
@@ -728,7 +735,7 @@ fn a_name_is_typed_after_a_click_and_given_away_only_once_stored() {
 
     open(&mut test);
     test.send(Event::Text("Orders.PNG".into()));
-    // An edit stored meanwhile comes back without the name.
+    // An edit stored meanwhile comes back with the old name.
     test.0.order(Document::default(), None, &mut Vec::new());
     test.0.stored(Ok(test.1.clone()));
     assert!(test.0.title.is_naming());
@@ -737,7 +744,7 @@ fn a_name_is_typed_after_a_click_and_given_away_only_once_stored() {
         let mut effects = copies.iter();
         effects.position(|effect| matches!(effect, Effect::Command(one) if wanted(one)))
     };
-    let named = at_of(|one| matches!(one, Command::Rename(label) if label.name == "Orders"));
+    let named = at_of(|one| matches!(one, Command::Rename(name) if name == "Orders"));
     let stored = at_of(|one| matches!(one, Command::Store { .. }));
     assert!(named.is_some() && named < stored, "a copy has the new name");
     test.0.stored(Ok(test.1.clone()));
@@ -750,14 +757,20 @@ fn a_name_is_typed_after_a_click_and_given_away_only_once_stored() {
     test.0.pull(ear::Command::Pressed, &text);
     assert!(!drags(&test.0.pull(ear::Command::Pulled, &text), "a.png"));
     let mut item = test.1.clone();
-    item.meta.name = Some("Orders".into());
+    item.file.set_file_name("Orders.png");
     assert!(drags(&test.0.renamed(Ok(item)), "Orders.png"));
 
     test.pass(5);
     test.0.paint(&mut RecordingCanvas::default());
     open(&mut test);
     test.send(Event::Text(String::new()));
-    assert_eq!(renames(&test.send(Event::Focus(false))), Some("a".into()));
+    assert_eq!(renames(&test.send(Event::Focus(false))), None);
+    open(&mut test);
+    test.send(Event::Text("Later".into()));
+    assert_eq!(
+        renames(&test.send(Event::Focus(false))),
+        Some("Later".into())
+    );
     let failed = test.0.renamed(Err("Rename failed"));
     assert!(failed.contains(&Effect::Title("Orders".into())));
     assert_eq!(
@@ -777,32 +790,4 @@ fn a_name_is_typed_after_a_click_and_given_away_only_once_stored() {
     }));
     // Hovered, and without room now.
     test.0.paint(&mut RecordingCanvas::default());
-}
-
-#[test]
-fn a_name_refused_under_a_press_on_the_tab_ends_that_drag_alone() {
-    let mut test = Test::new();
-    let text = RecordingCanvas::default();
-    let drags = |effects: &[Effect<Command>]| {
-        let drag = |effect: &_| matches!(effect, Effect::Command(Command::Drag(_)));
-        effects.iter().any(drag)
-    };
-    let at = Point::new(409.0, 17.0);
-    test.press(at);
-    test.release(at);
-    test.send(Event::Text("Public".into()));
-    let pressed = test.0.pull(ear::Command::Pressed, &text);
-    let asked = pressed.iter().find_map(|effect| match effect {
-        Effect::Command(Command::Rename(label)) => Some(label.clone()),
-        _ => None,
-    });
-    asked.expect("a new name").refuse();
-    test.0.renamed(Err(RENAME_FAILED));
-    assert!(!drags(&test.0.pull(ear::Command::Pulled, &text)));
-    test.0.pull(ear::Command::Released, &text);
-    let failed = Some(&Status::Failed(RENAME_FAILED));
-    assert_eq!(test.0.title.status(), failed);
-
-    test.0.pull(ear::Command::Pressed, &text);
-    assert!(drags(&test.0.pull(ear::Command::Pulled, &text)));
 }

@@ -1,14 +1,13 @@
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::thread;
 
 use glib::MainLoop;
 use papershot_core::canvas::TextMeasure;
 use papershot_core::captures::{Answer, Captures, Place, Question, Shell};
 use papershot_core::cloud::List;
-use papershot_core::editor::trim::{Command as TrimCommand, Stop, Store, Trim};
+use papershot_core::editor::trim::{Command as TrimCommand, Trim};
 use papershot_core::editor::{Command as EditorCommand, Editor};
 use papershot_core::history::History;
 use papershot_core::history::writer::Opened;
@@ -25,7 +24,7 @@ use super::{App, with};
 use crate::exchange::{self, Claim};
 use crate::host::{self, Display, Host, Monitor};
 use crate::writer::System;
-use crate::{bus, dialog, editor, library, media, save_dialog, trim};
+use crate::{bus, dialog, editor, library, save_dialog, trim};
 
 impl Shell for System {
     type Host<T: Surface + 'static> = Host<T>;
@@ -71,7 +70,7 @@ impl Shell for System {
         let mut window = None;
         with(|app| {
             let store = |recording: &trim::Opened, store| {
-                with(|app| app.store_trim(recording, store));
+                with(|app| app.captures.store_trim(recording, store));
             };
             let keys = app.settings.keymap();
             let quiet = display.is_some() && app.is_quiet();
@@ -120,9 +119,9 @@ impl Shell for System {
         cleared.ok()?
     }
 
-    fn reveal(&self, files: Vec<PathBuf>) {
+    fn reveal(&self, file: PathBuf) {
         thread::spawn(move || {
-            if let Err(error) = bus::show_files(&files) {
+            if let Err(error) = bus::show_file(&file) {
                 System.fail("Could not show the file.", error.to_string());
             }
         });
@@ -263,17 +262,5 @@ impl App {
         self.asking.set(false);
         self.present_waiting();
         answer
-    }
-
-    fn store_trim(&self, recording: &trim::Opened, store: Store) {
-        let id = recording.item.meta.created_at;
-        self.captures.trim(id, &store.clone(), |stored| {
-            let orders = self.captures.writer.clone();
-            let cut = |from: &Path, to: &Path, range, movie: &Arc<media::Movie>, stop: &Stop| {
-                media::trim(from, to, range, movie, stop)
-            };
-            let exports = &self.captures.exports;
-            exports.write(System, orders, recording, store, cut, stored);
-        });
     }
 }

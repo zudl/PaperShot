@@ -6,11 +6,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-use crate::history::{Item, write_atomic};
-
 /// Which folder of the system the first dialog begins in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Media {
@@ -74,32 +69,8 @@ impl Target {
     }
 }
 
-/// A file as we wrote it: with other contents it is of the person.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Saved {
-    path: PathBuf,
-    size: u64,
-    sha256: String,
-}
-
-impl Saved {
-    fn read(path: PathBuf, file: &Path) -> io::Result<Self> {
-        let mut hash = Sha256::new();
-        let size = io::copy(&mut File::open(file)?, &mut hash)?;
-        let sha256 = format!("{:x}", hash.finalize());
-        Ok(Self { path, size, sha256 })
-    }
-
-    /// `false`: changed, moved or deleted by the person, or its disk is away.
-    fn is_ours(&self) -> bool {
-        let there = fs::symlink_metadata(&self.path);
-        there.is_ok_and(|there| there.is_file() && there.len() == self.size)
-            && Self::read(self.path.clone(), &self.path).is_ok_and(|there| there == *self)
-    }
-}
-
 /// A new name in `folder`: nobody else has it.
-fn temporary(folder: &Path) -> io::Result<PathBuf> {
+pub(crate) fn temporary(folder: &Path) -> io::Result<PathBuf> {
     let id = getrandom::u64().map_err(io::Error::other)?;
     Ok(folder.join(format!(".{}-{id:016x}.tmp", env!("APP_FOLDER"))))
 }
@@ -139,27 +110,8 @@ fn numbered(file: &Path, number: u32) -> PathBuf {
     numbered.into()
 }
 
-/// `export.json` beside `meta.json`: for showing the file again.
-#[derive(Serialize, Deserialize)]
-struct Export {
-    /// The output revision in `file`.
-    rev: u64,
-    file: Saved,
-}
-
-const EXPORT: &str = "export.json";
-
-/// Of what `item` shows, unless the person has changed, moved or deleted it.
-pub(crate) fn current(item: &Item) -> Option<PathBuf> {
-    let bytes = fs::read(item.directory()?.join(EXPORT)).ok()?;
-    let last = serde_json::from_slice::<Export>(&bytes).ok()?;
-    (last.rev == item.meta.output_rev && last.file.is_ours()).then_some(last.file.path)
-}
-
-/// `snapshot` is `<item>/<folder>/<name>`, of the output revision `rev`. Their disk may be slow: not
-/// on the main thread.
-pub(crate) fn save(snapshot: &Path, rev: u64, target: &Target) -> io::Result<PathBuf> {
-    let item = snapshot.ancestors().nth(2).ok_or(ErrorKind::NotFound)?;
+/// Their disk may be slow: not on the main thread.
+pub(crate) fn save(file: &Path, target: &Target) -> io::Result<PathBuf> {
     let folder = match target {
         Target::File { path, .. } => path.parent().unwrap_or(path),
         Target::Folder(folder) => folder,
@@ -167,7 +119,7 @@ pub(crate) fn save(snapshot: &Path, rev: u64, target: &Target) -> io::Result<Pat
     let temp = temporary(folder)?;
     let write = || {
         // A clone on APFS.
-        fs::copy(snapshot, &temp)?;
+        fs::copy(file, &temp)?;
         // Windows flushes only a writable handle.
         File::options().write(true).open(&temp)?.sync_all()?;
         match target {
@@ -180,7 +132,7 @@ pub(crate) fn save(snapshot: &Path, rev: u64, target: &Target) -> io::Result<Pat
                 Ok(path.clone())
             }
             Target::Folder(folder) => {
-                let mut names = (1..).map(|number| folder.join(numbered(snapshot, number)));
+                let mut names = (1..).map(|number| folder.join(numbered(file, number)));
                 loop {
                     let path = names.next().expect("endless");
                     match publish(&temp, &path) {
@@ -191,16 +143,9 @@ pub(crate) fn save(snapshot: &Path, rev: u64, target: &Target) -> io::Result<Pat
             }
         }
     };
-    let path = write().inspect_err(|_: &io::Error| {
+    write().inspect_err(|_: &io::Error| {
         let _ = fs::remove_file(&temp);
-    })?;
-    // Not noted, it is only not found again.
-    if let Ok(file) = Saved::read(path.clone(), snapshot)
-        && let Ok(note) = serde_json::to_vec(&Export { rev, file })
-    {
-        let _ = write_atomic(&item.join(EXPORT), &note);
-    }
-    Ok(path)
+    })
 }
 
 /// Never over a file: the name is taken first, by an empty one of ours. A rename that replaces

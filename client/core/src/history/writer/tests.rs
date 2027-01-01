@@ -11,6 +11,7 @@ const PIXEL: PixelSize = PixelSize {
 const PNG: &[u8] = b"image";
 
 /// Every image is one pixel, its file `PNG`; what is posted runs at once.
+#[derive(Clone)]
 pub(crate) struct Fake;
 
 thread_local! {
@@ -23,7 +24,7 @@ fn pixel() -> Image {
 
 impl Shell for Fake {
     type Claim = ();
-    type Recording = ();
+    type Movie = &'static str;
 
     fn decode(&self, file: &[u8]) -> io::Result<(Image, f64)> {
         if file != PNG {
@@ -50,8 +51,22 @@ impl Shell for Fake {
     fn recover(&self, _: &Path) -> io::Result<PixelSize> {
         Err(io::ErrorKind::Unsupported.into())
     }
-    fn open_recording(&self, _: Item, _: Hold) -> io::Result<()> {
+    fn open_recording(&self, _: Item, _: Hold) -> io::Result<Film<Self::Movie>> {
         unreachable!()
+    }
+    fn cut(
+        recording: &Film<Self::Movie>,
+        movie: &Self::Movie,
+        to: &Path,
+        range: Range,
+        _: &Stop,
+    ) -> io::Result<()> {
+        assert_eq!(fs::read(&recording.item.file)?, b"movie");
+        fs::write(to, format!("cut {} {}", range.start, range.end))?;
+        match *movie {
+            "broken" => Err(io::ErrorKind::StorageFull.into()),
+            _ => Ok(()),
+        }
     }
     fn local_time(&self) -> String {
         "a".into()
@@ -109,7 +124,7 @@ fn a_failed_write_still_in_the_queue_is_told() {
         },
         copy: None,
         copied: Default::default(),
-        hand_out: None,
+        hand_out: false,
         stored: Box::new(|_| {}),
     };
     orders.send(Order::Edit(lost)).unwrap();
@@ -126,7 +141,7 @@ fn a_trim_of_a_recording_deleted_during_its_export_is_not_a_loss() {
         id: 1,
         range: None,
         export: Ok(None),
-        hand_out: None,
+        hand_out: false,
         hold: Hold::default(),
         stored: Box::new(move |stored| answer.send(stored.is_err()).unwrap()),
     }));

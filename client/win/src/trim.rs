@@ -1,6 +1,6 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
@@ -52,7 +52,6 @@ pub(crate) fn open(
     ),
     closed: impl Fn() + 'static,
 ) -> Result<Host<Trim>> {
-    let path = opened.item.source();
     let id = opened.item.meta.created_at;
     let size = opened.item.meta.size;
     let title = opened.item.name();
@@ -99,9 +98,14 @@ pub(crate) fn open(
     )?;
     let window = host.window().ok_or_else(windows::core::Error::empty)?;
     let load = {
-        let (system, opened) = (system.clone(), opened.clone());
+        let (system, opened, host) = (system.clone(), opened.clone(), host.clone());
         let stop = stop.clone();
         move || {
+            let mut path = PathBuf::new();
+            host.update(|surface| {
+                path = surface.file();
+                Vec::new()
+            });
             if opened.movie.is_some() {
                 return Video::open(window, &path, size, system.clone(), id).map(Media::Video);
             }
@@ -124,7 +128,7 @@ pub(crate) fn open(
                 });
             };
             let (timeline, hold) = (opened.timeline.clone(), opened.hold.clone());
-            let player = Player::start(path.clone(), timeline, hold, show)?;
+            let player = Player::start(path, timeline, hold, show)?;
             Ok(Media::Gif(player))
         }
     };
@@ -218,11 +222,11 @@ fn show_strip(system: System, opened: Opened, id: u64, stop: Stop) -> Result<()>
         let Ok(_thread) = host::UiThread::new() else {
             return;
         };
-        let path = opened.item.source();
+        let path = &opened.item.file;
         let shrink = |image: &Image| canvas::shrink(image, THUMB).ok();
         let strip = match &opened.movie {
-            Some(movie) => file::strip(&path, &opened.timeline, movie, &stop, shrink),
-            None => gif::strip(&path, &opened.timeline, Some(&stop), shrink),
+            Some(movie) => file::strip(path, &opened.timeline, movie, &stop, shrink),
+            None => gif::strip(path, &opened.timeline, Some(&stop), shrink),
         };
         if !stop.is_asked() {
             let strip = strip.unwrap_or_default();

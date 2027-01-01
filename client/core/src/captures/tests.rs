@@ -64,7 +64,7 @@ fn device() -> Device {
 
 impl writer::Shell for System {
     type Claim = isize;
-    type Recording = Item;
+    type Movie = ();
 
     fn decode(&self, file: &[u8]) -> io::Result<(Image, f64)> {
         let [width, height] = [file[0], file[1]].map(u32::from);
@@ -92,8 +92,16 @@ impl writer::Shell for System {
     fn recover(&self, _: &Path) -> io::Result<PixelSize> {
         unreachable!()
     }
-    fn open_recording(&self, item: Item, _: Hold) -> io::Result<Item> {
-        Ok(item)
+    fn open_recording(&self, item: Item, hold: Hold) -> io::Result<trim::Opened<()>> {
+        Ok(trim::Opened {
+            item,
+            hold,
+            timeline: Timeline::new(vec![0, 1, 2]).unwrap(),
+            movie: Some(()),
+        })
+    }
+    fn cut(_: &trim::Opened<()>, (): &(), to: &Path, _: Range, _: &trim::Stop) -> io::Result<()> {
+        fs::write(to, "cut")
     }
     fn local_time(&self) -> String {
         "a".into()
@@ -270,13 +278,12 @@ impl Shell for System {
     fn open_trim(
         &self,
         _: Option<u8>,
-        item: Item,
+        opened: trim::Opened<()>,
         _: impl Fn(&Host<Trim>, trim::Command) + 'static,
         closed: impl Fn() + 'static,
     ) -> Option<Host<Trim>> {
-        let timeline = Timeline::new(vec![0, 1, 2]).unwrap();
         let keys = Rc::new(Keymap::new(Platform::Mac));
-        let trim = Trim::new(Platform::Mac, keys, timeline, item);
+        let trim = Trim::new(Platform::Mac, keys, opened.timeline, opened.item);
         Some(Host::closing(trim, closed))
     }
     fn change(&self) -> isize {
@@ -308,8 +315,8 @@ impl Shell for System {
         put(at, Board::Empty)
     }
 
-    fn reveal(&self, files: Vec<PathBuf>) {
-        REVEALED.replace(files);
+    fn reveal(&self, file: PathBuf) {
+        REVEALED.with_borrow_mut(|files| files.push(file));
     }
     fn show_general(&self) {}
     fn ask_where(&self, _: Option<&Place<Self>>, wanted: &Wanted) -> Option<PathBuf> {
@@ -457,14 +464,7 @@ impl Test {
             editor.event(&Event::Perform("edit.upload"), &RecordingCanvas::default())
         });
         EDIT.with_borrow(|edit| {
-            edit[&id](
-                &host,
-                EditorCommand::Store {
-                    document,
-                    output,
-                    label: Label::new("a".into()),
-                },
-            );
+            edit[&id](&host, EditorCommand::Store { document, output });
         });
     }
 }
@@ -666,26 +666,19 @@ fn only_a_copy_puts_edits_on_the_clipboard() {
     test.finish(job);
     let taken = (System.change(), paste());
     let id = test.recording().0.borrow().revision().item;
-    let store = trim::Store {
+    let asked = test.captures.asked(id, None);
+    let export = test.root.path().join("export");
+    fs::write(&export, "cut").unwrap();
+    test.captures.send(Order::Trim(TrimOrder {
+        id,
         range: Some(Range { start: 1, end: 2 }),
-        changed: true,
-        output: None,
-        label: Label::default(),
-        press: trim::Press::default(),
-        stop: trim::Stop::default(),
-    };
-    test.captures.trim(id, &store.clone(), |stored| {
-        let export = test.root.path().join("export");
-        fs::write(&export, "cut").unwrap();
-        test.captures.send(Order::Trim(TrimOrder {
-            id,
-            range: store.range,
-            export: Ok(Some(Export(export))),
-            hand_out: None,
-            hold: Hold::default(),
-            stored,
-        }));
-    });
+        export: Ok(Some(Export(export))),
+        hand_out: false,
+        hold: Hold::default(),
+        stored: Box::new(move |stored| {
+            System::with(|captures| captures.stored(id, asked, stored));
+        }),
+    }));
     test.write();
     assert_eq!((System.change(), paste()), taken);
 }
@@ -703,10 +696,12 @@ fn the_window_of_a_recording_that_ends_under_save_as_opens_after_it() {
         .find(|item| item.meta.created_at == id)
         .unwrap()
         .clone();
+    let hold = Hold::default();
+    let opened = writer::Shell::open_recording(&System, film.clone(), hold).unwrap();
     let open = |captures: &Captures<System>| captures.trimmers.items().len();
     PENDING.replace(Some(Box::new(move || {
         System::with(|captures| {
-            captures.recorded(film.clone(), None, Some((film.clone(), None)));
+            captures.recorded(film.clone(), None, Some((opened.clone(), None)));
             assert_eq!(open(captures), 0);
         });
     })));
@@ -741,7 +736,7 @@ fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
-fn save_as_writes_the_revision_of_the_press_where_the_person_says_and_nothing_when_canceled() {
+fn save_as_writes_where_the_person_says_and_nothing_when_canceled() {
     let folder = tempfile::tempdir().unwrap();
     let contents = || files(folder.path());
     let mut test = Test::new();
@@ -767,7 +762,7 @@ fn save_as_writes_the_revision_of_the_press_where_the_person_says_and_nothing_wh
     let item = test.writer.history().unwrap().items()[0].clone();
     let press = vec![(
         Revision::from(&item),
-        item.snapshot().unwrap(),
+        item.hand_out().unwrap(),
         Hold::default(),
     )];
     test.edit(5, None);
@@ -783,7 +778,7 @@ fn save_as_writes_the_revision_of_the_press_where_the_person_says_and_nothing_wh
     test.captures.save(press, Asker::Capture);
     test.write();
     assert_eq!(DIALOGS.take(), 2);
-    assert_eq!(fs::read(&theirs).unwrap(), [4, 1], "the dialog has asked");
+    assert_eq!(fs::read(&theirs).unwrap(), [5, 1], "the newest edit");
     assert_eq!(contents().len(), 1);
 
     // Without its extension it has another name, and that one was not asked about.
@@ -795,7 +790,7 @@ fn save_as_writes_the_revision_of_the_press_where_the_person_says_and_nothing_wh
     let late = saved::Target::file(folder.path().join("c.png"), Path::new("a.png"));
     fs::write(folder.path().join("c.png"), "theirs").unwrap();
     let item = test.writer.history().unwrap().items()[0].clone();
-    let refused = saved::save(&item.snapshot().unwrap(), 9, &late).unwrap_err();
+    let refused = saved::save(&item.hand_out().unwrap(), &late).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(contents()["c.png"], b"theirs");
     SAVE_TO.replace(Some(folder.path().join("d.png")));
@@ -838,22 +833,38 @@ fn several_are_saved_with_one_question_and_never_over_a_file() {
 }
 
 #[test]
-fn a_saved_file_is_shown_only_while_it_is_of_the_present_version() {
-    let folder = tempfile::tempdir().unwrap();
-    SAVE_TO.replace(Some(folder.path().into()));
+fn show_in_finder_opens_the_original() {
     let mut test = Test::new();
-    test.capture();
-    let mut shown = |width, output| {
-        test.edit(width, output);
-        let item = test.writer.history().unwrap().items()[0].clone();
-        saved::current(&item)
-    };
-    assert_eq!(shown(2, None), None);
-    let file = shown(3, Some(Output::Save)).unwrap();
-    assert_eq!(fs::read(&file).unwrap(), [3, 1]);
-    fs::write(&file, [9, 9]).unwrap();
-    assert_eq!(shown(3, None), None, "changed by the person");
-    assert_eq!(shown(4, None), None);
+    let id = test.capture();
+    test.edit(2, None);
+    test.captures.show_files(vec![id]);
+    test.write();
+    let original = test.root.path().join(format!("{id}/a.png"));
+    assert_eq!(REVEALED.take(), [original]);
+}
+
+#[test]
+fn a_cut_without_its_export_is_made_again_for_the_library_and_given_the_next_time() {
+    let mut test = Test::new();
+    let job = test.record();
+    test.finish(job);
+    let id = test.recording().0.borrow().revision().item;
+    test.captures.trimmers.forget(id);
+    test.captures.open_library();
+    test.write();
+    let export = test.root.path().join("export");
+    fs::write(&export, "cut").unwrap();
+    let history = test.writer.history().unwrap();
+    let range = Range { start: 1, end: 2 };
+    let item = history.trim(id, Some(range), Some(&export)).unwrap();
+    let (revision, file) = (Revision::from(item), item.hand_out().unwrap());
+    fs::remove_file(&file).unwrap();
+    test.library(LibraryCommand::Copy(vec![revision]));
+    assert_eq!(paste(), Board::Empty);
+    test.write();
+    test.library(LibraryCommand::Copy(vec![revision]));
+    assert_eq!(paste(), Board::File(file.clone()));
+    assert_eq!(fs::read(file).unwrap(), b"cut");
 }
 
 #[test]
@@ -895,7 +906,7 @@ fn quitting_waits_for_the_writer_and_stops_after_a_loss() {
         document: Document::default(),
         copy: None,
         copied: Default::default(),
-        hand_out: None,
+        hand_out: false,
         stored: Box::new(|_| {}),
     }));
     assert!(!captures.saved_all(QUIT_TIMEOUT));
@@ -966,7 +977,7 @@ fn an_offered_link_is_not_given_out_after_its_capture_was_edited() {
                 },
                 copy: None,
                 copied: Default::default(),
-                hand_out: None,
+                hand_out: false,
                 stored: Box::new(|_| {}),
             }));
         });
@@ -1389,7 +1400,11 @@ fn an_edited_old_capture_is_uploaded_with_the_date_of_its_creation() {
     let old = now() - 9 * 24 * 60 * 60 * 1000;
     let history = test.writer.history().unwrap();
     history.add(old, "a.png", FRAME, &[40, 30]).unwrap();
-    history.edit(old, Document::default(), &[3, 1]).unwrap();
+    let edit = Document {
+        output_size: Some(FRAME),
+        ..Document::default()
+    };
+    history.edit(old, edit, &[3, 1]).unwrap();
     test.captures.open_library();
     test.write();
     let revision = Revision {
@@ -1472,7 +1487,7 @@ fn the_files_of_an_account_are_seen_and_brought_here_only_while_it_is_connected(
     bring(&mut test, "first123");
     assert_eq!(places(&mut test), [Where::Local, Where::Both, Where::Cloud]);
     let brought = entries(&mut test).remove(1);
-    let file = brought.file.unwrap();
+    let file = brought.item.unwrap().file;
     assert_eq!(file.file_name().unwrap(), "a-b.png");
     assert!(file.starts_with(test.root.path()));
     // It came now, whenever it was made: its time here begins.
@@ -1780,18 +1795,10 @@ fn an_upload_asked_for_during_an_export_is_not_for_the_account_that_came_since()
     test.captures
         .heard(flow::Event::Connected(1, Ok((other, SERVER_A.into()))));
     assert!(test.captures.uploads.borrow().live().is_some());
-    let answered = trim.0.borrow_mut().stored(Ok((item, Ok(false))));
+    let answered = trim.0.borrow_mut().stored(Ok((item.clone(), false)));
     let store = asks(answered).unwrap();
-    test.captures.trim(id, &store, |stored| {
-        test.captures.send(Order::Trim(TrimOrder {
-            id,
-            range: store.range,
-            export: Ok(None),
-            hand_out: Some(store.label.clone()),
-            hold: Hold::default(),
-            stored,
-        }));
-    });
+    let recording = writer::Shell::open_recording(&System, item, Hold::default());
+    test.captures.store_trim(&recording.unwrap(), store);
     assert!(test.uploads().is_empty());
     assert!(said(&trim, "Account changed"));
 }
@@ -1999,7 +2006,7 @@ fn a_redaction_just_drawn_is_in_the_history_when_its_window_closes() {
         panic!("one mark");
     };
     assert!(matches!(mark.shape, Shape::Redact { .. }));
-    assert_eq!((meta.rev, meta.output_rev), (1, 1));
+    assert_eq!(meta.rev, 1);
 }
 
 #[test]
@@ -2281,72 +2288,34 @@ fn a_copy_still_being_made_does_not_land_after_the_deletion() {
 }
 
 #[test]
-fn an_output_has_the_name_it_was_asked_for_with_or_stays_here() {
+fn an_output_has_the_name_given_before_it() {
     let mut test = Test::new();
     let id = test.capture();
     let (_, host) = test.captures.editors.0.borrow()[0].clone();
     let ask = |asked| EDIT.with_borrow(|edit| edit[&id](&host, asked));
-    let store = |output, label: &Label| {
+    let store = |output| {
         ask(EditorCommand::Store {
             document: Document::default(),
             output: Some(output),
-            label: label.clone(),
         });
     };
-    let label = |name: &str| Label::new(name.into());
     SAVE_TO.replace(Some(test.root.path().into()));
-    let saved = |test: &Test, name: &str| test.root.path().join(name).exists();
-
-    let orders = label("Orders");
-    ask(EditorCommand::Rename(orders.clone()));
-    store(Output::Save, &orders);
-    store(Output::Upload, &orders);
-    ask(EditorCommand::Rename(label("Later")));
+    ask(EditorCommand::Rename("Orders".into()));
+    store(Output::Save);
+    store(Output::Upload);
     let [target] = &test.uploads()[..] else {
         panic!("one upload");
     };
-    assert!(target.output.ends_with("0/Orders.png") && saved(&test, "Orders.png"));
-    assert!(!saved(&test, "Later.png"));
-    assert_eq!(test.writer.history().unwrap().items()[0].name(), "Later");
-}
+    assert!(target.output.ends_with("Orders.png"));
+    assert!(test.root.path().join("Orders.png").exists());
 
-#[test]
-fn a_name_that_was_not_stored_stops_its_outputs_and_no_edit() {
-    for output in [Output::Save, Output::Upload] {
-        let mut test = Test::new();
-        let id = test.capture();
-        let (_, host) = test.captures.editors.0.borrow()[0].clone();
-        let ask = |asked| EDIT.with_borrow(|edit| edit[&id](&host, asked));
-        SAVE_TO.replace(Some(test.root.path().into()));
-        let public = Label::new("Public".into());
-        ask(EditorCommand::Rename(public.clone()));
-        let blocked = test.root.path().join(format!("{id}/meta.json.tmp"));
-        fs::create_dir(&blocked).unwrap();
-        test.writer.run(test.orders.try_recv().unwrap());
-        fs::remove_dir(&blocked).unwrap();
-        assert!(test.says("Rename failed"));
-
-        let store = |output_size, output, label| {
-            let document = Document {
-                output_size,
-                ..Document::default()
-            };
-            ask(EditorCommand::Store {
-                document,
-                output,
-                label,
-            });
-        };
-        store(None, Some(output), public.clone());
-        assert!(test.uploads().is_empty());
-        let names = fs::read_dir(test.root.path()).unwrap();
-        assert_eq!(names.count(), 1, "nothing is saved beside the capture");
-        store(None, Some(Output::Upload), Label::new("a".into()));
-        assert_eq!(test.uploads().len(), 1, "asked again, under the old name");
-        store(Some(FRAME), Some(Output::Save), public);
-        test.write();
-        assert_eq!(test.writer.history().unwrap().items()[0].meta.rev, 1);
-    }
+    // Refused by the system.
+    let file = test.root.path().join(format!("{id}/Taken.png"));
+    fs::create_dir(&file).unwrap();
+    ask(EditorCommand::Rename("Taken".into()));
+    test.write();
+    assert!(test.says("Rename failed"));
+    assert_eq!(test.writer.history().unwrap().items()[0].name(), "Orders");
 }
 
 /// For the `attempt`th time.

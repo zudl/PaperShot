@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use crate::canvas::{Canvas, Color, Font, Path, Stroke, TextMeasure};
 use crate::event::{Button as Pointer, Event, Key, View};
 use crate::geometry::{Point, Rect};
+use crate::history::Item;
 use crate::history::writer::RENAME_FAILED;
-use crate::history::{Item, Label};
 use crate::keymap::{Keymap, Platform};
 use crate::slip::{Hit, Slip, soft};
 use crate::surface::{Cursor, Effect, TextField};
@@ -71,7 +71,7 @@ pub struct Title {
     status: Option<Status>,
     offered: Option<Offer>,
     rest: Option<Rest>,
-    label: Label,
+    name: String,
     naming: Option<Naming>,
     /// The name, until the release or the movement that tells a click from a drag.
     pressed: Option<Point>,
@@ -230,7 +230,7 @@ impl Title {
             status: None,
             offered: None,
             rest: None,
-            label: Label::new(name),
+            name,
             naming: None,
             pressed: None,
             renaming: 0,
@@ -513,16 +513,12 @@ impl Title {
         self.renaming > 0
     }
 
-    pub fn label(&self) -> Label {
-        self.label.clone()
-    }
-
     /// While a name is typed. `true`: `event` was for it alone; of the keys a chord is left.
     pub fn name_event<C>(
         &mut self,
         event: &Event,
         item: &Item,
-        rename: fn(Label) -> C,
+        rename: fn(String) -> C,
         out: &mut Vec<Effect<C>>,
     ) -> bool {
         let Some(naming) = &mut self.naming else {
@@ -554,7 +550,7 @@ impl Title {
             return;
         };
         self.naming = Some(Naming {
-            text: self.label.name.clone(),
+            text: self.name.clone(),
             width: (area.width / self.theme.scale).max(NAME_FIELD),
         });
         self.rest = self.lay_out_rest(measure);
@@ -596,26 +592,26 @@ impl Title {
     }
 
     /// Ends the typing; the order is answered by `renamed`.
-    pub fn keep_name<C>(&mut self, item: &Item, rename: fn(Label) -> C, out: &mut Vec<Effect<C>>) {
+    pub fn keep_name<C>(&mut self, item: &Item, rename: fn(String) -> C, out: &mut Vec<Effect<C>>) {
         let Some(typed) = self.drop_name(out) else {
             return;
         };
-        if typed == self.label.name {
+        if typed == self.name {
             return;
         }
         // Whoever types it does not see that it is added.
         let stem = typed.trim_end().rsplit_once('.');
         let stem = stem.filter(|(_, kind)| kind.eq_ignore_ascii_case(&item.kind()));
         let name = item.name_for(stem.map_or(&*typed, |(stem, _)| stem));
-        if name != self.label.name {
+        if name != self.name {
             self.renaming += 1;
-            self.call(name, out);
-            out.push(Effect::Command(rename(self.label())));
+            self.call(name.clone(), out);
+            out.push(Effect::Command(rename(name)));
         }
     }
 
     fn call<C>(&mut self, name: String, out: &mut Vec<Effect<C>>) {
-        self.label = Label::new(name.clone());
+        self.name.clone_from(&name);
         out.extend([Effect::Title(name), Effect::Redraw(self.row)]);
     }
 
@@ -628,10 +624,10 @@ impl Title {
         self.renaming = self.renaming.saturating_sub(1);
         match renamed {
             // Of edits it can know less than the window.
-            Ok(renamed) => item.meta.name = renamed.meta.name,
+            Ok(renamed) => item.file = renamed.file,
             Err(why) => self.tell(Some(Status::Failed(why)), out),
         }
-        if self.renaming == 0 && (self.label.is_refused() || self.label.name != item.name()) {
+        if self.renaming == 0 && self.name != item.name() {
             self.call(item.name(), out);
         }
     }
@@ -827,7 +823,7 @@ impl Title {
         let beside = room - side - gap;
         let named = match &self.naming {
             Some(naming) => Some((theme.px(naming.width).min(beside), String::new())),
-            None => cut(theme, measure, &self.label.name, beside),
+            None => cut(theme, measure, &self.name, beside),
         };
         let width = side + named.as_ref().map_or(0.0, |(width, _)| gap + width);
         (width <= room).then(|| {

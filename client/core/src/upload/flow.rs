@@ -17,7 +17,7 @@ use super::{Credentials, Failure, Live, Notice, Order, Request, Status, Target, 
 use crate::captures::{self, Captures, Place, Question};
 use crate::geometry::PixelSize;
 use crate::history::writer::{self, HandedOut, Showing};
-use crate::history::{Item, NEWER, Revision, UploadItem, now};
+use crate::history::{Item, Revision, UploadItem, now};
 use crate::keymap::Platform;
 use crate::library::{size_text, urls};
 use crate::settings::window::{self, Account};
@@ -529,9 +529,6 @@ impl<S: captures::Shell> Flow<S> {
     }
 
     fn request(&mut self, job: Job<S>) {
-        if job.capture.item.meta.is_newer() {
-            return self.lost(&job, NEWER);
-        }
         let id = job.capture.item.meta.created_at;
         self.tracks.borrow_mut().insert(id, Track::Waiting);
         if self.session.is_some() {
@@ -551,8 +548,8 @@ impl<S: captures::Shell> Flow<S> {
         let session = self.session.as_ref().expect("signed in");
         let live = session.credentials.live.clone();
         let target = Target {
-            output: job.capture.snapshot.clone(),
-            output_rev: item.meta.output_rev,
+            output: job.capture.file.clone(),
+            output_rev: item.meta.rev,
             account: session.credentials.account.clone(),
         };
         let order = Order::Upload(Request {
@@ -743,7 +740,7 @@ impl<S: captures::Shell> Flow<S> {
 impl<S: captures::Shell> Captures<S> {
     /// The link takes the place of what is on the clipboard at `change`. `expected`: only this
     /// revision. `reuse`: an old link will do.
-    /// `file`: of `expected`, under the name it was asked for. `live`: of the sign-in at the press.
+    /// `file`: of `expected`. `live`: of the sign-in at the press.
     pub(crate) fn upload(
         &self,
         expected: Revision,
@@ -768,7 +765,7 @@ impl<S: captures::Shell> Captures<S> {
                         captures.uploads.borrow().failed(place.as_ref(), why);
                     }
                     Ok(Some((mut capture, showing))) => {
-                        capture.snapshot = file.map_or(capture.snapshot, |(file, _)| file);
+                        capture.file = file.map_or(capture.file, |(file, _)| file);
                         captures.request_upload(expected, capture, showing, change, reuse);
                     }
                     Ok(None) | Err(_) => captures
@@ -806,7 +803,7 @@ impl<S: captures::Shell> Captures<S> {
             let display = self.shell.display()?;
             Some(match showing? {
                 Showing::Recording(opened) => {
-                    Place::Trim(self.show_recording(display, id, opened)?)
+                    Place::Trim(self.show_recording(display, id, *opened)?)
                 }
                 Showing::Window(opened) => Place::Editor(self.show(display, *opened)?),
             })
@@ -860,16 +857,19 @@ impl<S: captures::Shell> Captures<S> {
         let promise = self.promise();
         self.look_up(
             move |history| {
-                let one = |revision: Revision| (revision, history.snapshot_revision(revision));
-                Ok(revisions.into_iter().map(one).collect::<Vec<_>>())
+                let cuts = history.unmade(&revisions);
+                let one = |revision: Revision| (revision, history.item_of(revision));
+                Ok((cuts, revisions.into_iter().map(one).collect::<Vec<_>>()))
             },
             move |captures, found| {
                 let _promise = promise;
+                let (cuts, found) = found.unwrap_or_default();
+                captures.make_again(cuts);
                 let over = is_over(live.as_ref());
                 if !over {
                     captures.sign_in();
                 }
-                for (revision, capture) in found.unwrap_or_default() {
+                for (revision, capture) in found {
                     let mut uploads = captures.uploads.borrow_mut();
                     match capture {
                         _ if over => {
@@ -886,6 +886,10 @@ impl<S: captures::Shell> Captures<S> {
                                 expiry_days: captures.shell.expiry_days(),
                                 listed: true,
                             });
+                        }
+                        // A cut that is made again first.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            uploads.settle(revision.item, None);
                         }
                         _ => uploads.settle(revision.item, Some(Err(CHANGED))),
                     }
@@ -940,10 +944,10 @@ impl<S: captures::Shell> Captures<S> {
                     let Some(revision) = revision else {
                         return Some((None, link));
                     };
-                    let current = |item: &&Item| {
-                        item.meta.rev == item.meta.output_rev && Revision::from(*item) == revision
-                    };
-                    let item = history.items().iter().find(current)?;
+                    let item = history.find(revision.item)?;
+                    if Revision::from(item) != revision {
+                        return None;
+                    }
                     let same = |one: &&Upload| one.output_rev == link.output_rev && one.is(&link);
                     let link = item.meta.uploads.iter().find(same)?;
                     Some((Some(item.clone()), link.clone()))
@@ -1138,7 +1142,7 @@ impl<S: captures::Shell> Captures<S> {
         };
         match result {
             Ok(link) => {
-                self.sent(&job.capture.snapshot);
+                self.sent(&job.capture.file);
                 self.refresh_library();
                 self.uploaded(&job, link);
                 self.read_cloud();
@@ -1191,7 +1195,7 @@ impl<S: captures::Shell> Captures<S> {
         if let Some(place) = self.place(revision.item) {
             place.tell(Status::Linked { link, receipt });
         } else if receipt.is_none() {
-            let file = job.capture.snapshot.clone();
+            let file = job.capture.file.clone();
             self.shell
                 .present(move |captures| captures.offer_link(&file, revision, &link));
         }

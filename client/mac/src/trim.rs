@@ -46,7 +46,7 @@ pub fn open(
     command: impl Fn(&Host<Trim>, Command) + 'static,
     closed: impl Fn() + 'static,
 ) -> io::Result<Host<Trim>> {
-    let path = opened.item.source();
+    let path = opened.item.file.clone();
     let size = opened.item.meta.size;
     let surface = Trim::new(
         Platform::Mac,
@@ -209,11 +209,11 @@ impl Picture {
 fn show_strip(host: &Host<Trim>, mtm: MainThreadMarker, opened: Opened) -> io::Result<()> {
     let host = MainThreadBound::new(host.clone(), mtm);
     let work = move || {
-        let path = opened.item.source();
+        let path = &opened.item.file;
         let shrink = |image: &Image| resize(image, trim::thumb(image.size));
         let strip = match &opened.movie {
-            Some(_) => video::strip(&path, &opened.timeline, THUMB),
-            None => gif::strip(&path, &opened.timeline, None, shrink).unwrap_or_default(),
+            Some(_) => video::strip(path, &opened.timeline, THUMB),
+            None => gif::strip(path, &opened.timeline, None, shrink).unwrap_or_default(),
         };
         DispatchQueue::main().exec_async(move || {
             let window = host.get(MainThreadMarker::new().unwrap());

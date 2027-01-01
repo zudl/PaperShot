@@ -1,9 +1,8 @@
 //! The session bus and the requests of the portals. On the main thread.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -144,33 +143,26 @@ pub fn request(
 
 /// In the file manager, the first one of each folder chosen: that of GNOME opens a window for every
 /// file. Blocks while it starts.
-pub fn show_files(files: &[PathBuf]) -> io::Result<()> {
+pub fn show_file(file: &Path) -> io::Result<()> {
     const START: i32 = 20_000;
     let uri = |file: &Path| glib::filename_to_uri(file, None).map_err(io::Error::other);
-    let folders: BTreeMap<_, _> = files
-        .iter()
-        .rev()
-        .map(|file| (file.parent(), file))
-        .collect();
-    let uris: io::Result<Vec<_>> = folders.values().map(|file| uri(file)).collect();
-    let uris = uris?;
-    let uris: Vec<&str> = uris.iter().map(|uri| uri.as_str()).collect();
+    let item = uri(file)?;
     let name = "org.freedesktop.FileManager1";
     let shown = session()?.call_sync(
         Some(name),
         "/org/freedesktop/FileManager1",
         name,
         "ShowItems",
-        Some(&(uris, "").to_variant()),
+        Some(&(vec![item.as_str()], "").to_variant()),
         None,
         DBusCallFlags::NONE,
         START,
         Cancellable::NONE,
     );
-    let (Err(_), Some(first)) = (shown, files.first()) else {
+    if shown.is_ok() {
         return Ok(());
-    };
-    let folder = uri(first.parent().unwrap_or(first))?;
+    }
+    let folder = uri(file.parent().unwrap_or(file))?;
     gio::AppInfo::launch_default_for_uri(&folder, gio::AppLaunchContext::NONE)
         .map_err(io::Error::other)
 }

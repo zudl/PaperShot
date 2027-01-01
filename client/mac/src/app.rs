@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
-use objc2::rc::{Retained, autoreleasepool};
+use objc2::rc::Retained;
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::NSWorkspace;
@@ -30,7 +30,7 @@ use papershot_core::canvas::{Image, TextMeasure};
 use papershot_core::captures::{self, Answer, Busy, Captures, Place, QUIT_TIMEOUT, Question};
 use papershot_core::cloud::List;
 use papershot_core::document::{cut, whole};
-use papershot_core::editor::trim::{Command as TrimCommand, Store, Trim};
+use papershot_core::editor::trim::{Command as TrimCommand, Trim};
 use papershot_core::editor::{Command as EditorCommand, Editor, Output};
 use papershot_core::event::{Key, Modifiers};
 use papershot_core::geometry::PixelRect;
@@ -900,23 +900,6 @@ impl App {
             .keep(display, frame, scale, area, drawn, output);
     }
 
-    fn store_trim(&self, recording: &trim::Opened, store: Store) {
-        let id = recording.item.meta.created_at;
-        let writer = self.captures.writer.clone();
-        self.captures.trim(id, &store.clone(), |stored| {
-            self.captures.exports.write(
-                System,
-                writer,
-                recording,
-                store,
-                |from, to, range, samples, stop| {
-                    autoreleasepool(|_| trim::video::trim(from, to, range, samples, stop))
-                },
-                stored,
-            );
-        });
-    }
-
     fn toggle_recording(&self) {
         if self.captures.recording.borrow_mut().toggle() {
             return;
@@ -1156,7 +1139,7 @@ impl captures::Shell for System {
         let mut window = None;
         with(|app| {
             let store = |recording: &trim::Opened, store| {
-                with(|app| app.store_trim(recording, store));
+                with(|app| app.captures.store_trim(recording, store));
             };
             let keys = app.settings.keymap();
             window = trim::open(app.mtm, display, opened, keys, store, command, closed)
@@ -1194,14 +1177,12 @@ impl captures::Shell for System {
         host::clear(&NSPasteboard::generalPasteboard(), change)
     }
 
-    fn reveal(&self, files: Vec<PathBuf>) {
-        // Known as files: else the disk is asked for each.
-        let url = |file: &PathBuf| {
-            NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&file.to_string_lossy()), false)
-        };
-        let files: Vec<_> = files.iter().map(url).collect();
+    fn reveal(&self, file: PathBuf) {
+        // Known as a file: else the disk is asked.
+        let path = NSString::from_str(&file.to_string_lossy());
+        let url = NSURL::fileURLWithPath_isDirectory(&path, false);
         NSWorkspace::sharedWorkspace()
-            .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&files));
+            .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
     }
 
     fn ask_where(&self, _: Option<&Place<Self>>, wanted: &Wanted) -> Option<PathBuf> {

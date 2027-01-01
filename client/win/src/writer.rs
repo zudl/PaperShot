@@ -5,6 +5,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
 use papershot_core::canvas::{Canvas, Image};
+use papershot_core::editor::trim::{Range, Stop};
 use papershot_core::geometry::PixelSize;
 use papershot_core::history::writer::{self, Change, Shell, Writer};
 use papershot_core::history::{Hold, Item};
@@ -49,7 +50,7 @@ impl System {
 
 impl Shell for System {
     type Claim = Claim;
-    type Recording = trim::Opened;
+    type Movie = Arc<file::Movie>;
 
     /// The PNGs of `encode` do not carry the scale.
     fn decode(&self, file: &[u8]) -> io::Result<(Image, f64)> {
@@ -101,6 +102,18 @@ impl Shell for System {
 
     fn open_recording(&self, item: Item, hold: Hold) -> io::Result<trim::Opened> {
         trim::Opened::read(item, hold, file::index)
+    }
+
+    fn cut(
+        recording: &trim::Opened,
+        movie: &Arc<file::Movie>,
+        to: &Path,
+        range: Range,
+        stop: &Stop,
+    ) -> io::Result<()> {
+        let timeline = &recording.timeline;
+        let pictures = timeline.frame_at(range.end - 1) + 1 - timeline.frame_at(range.start);
+        file::trim(&recording.item.file, to, range, movie, pictures, stop)
     }
 
     fn activity() {

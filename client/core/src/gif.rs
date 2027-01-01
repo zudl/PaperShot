@@ -29,7 +29,7 @@ const MIN_DELAY_CS: u128 = 2;
 const TICK_NS: u64 = SECOND / 100;
 
 pub fn timeline(path: &Path) -> io::Result<Timeline> {
-    let mut decoder = decoder(path, true)?;
+    let mut decoder = decoder(File::open(path)?, true)?;
     let mut boundaries = vec![0];
     while let Some(frame) = decoder.next_frame_info().map_err(io::Error::other)? {
         boundaries.push(boundaries.last().unwrap() + u64::from(frame.delay) * TICK_NS);
@@ -37,12 +37,12 @@ pub fn timeline(path: &Path) -> io::Result<Timeline> {
     Timeline::new(boundaries)
 }
 
-fn decoder(path: &Path, skip: bool) -> io::Result<::gif::Decoder<BufReader<File>>> {
+fn decoder(file: File, skip: bool) -> io::Result<::gif::Decoder<BufReader<File>>> {
     let mut options = ::gif::DecodeOptions::new();
     options.check_frame_consistency(true);
     options.skip_frame_decoding(skip);
     options
-        .read_info(BufReader::new(File::open(path)?))
+        .read_info(BufReader::new(file))
         .map_err(io::Error::other)
 }
 
@@ -54,7 +54,12 @@ pub struct Preview {
 
 impl Preview {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let decoder = decoder(path, false)?;
+        Self::new(File::open(path)?)
+    }
+
+    fn new(mut file: File) -> io::Result<Self> {
+        file.rewind()?;
+        let decoder = decoder(file, false)?;
         let size = PixelSize {
             width: decoder.width().into(),
             height: decoder.height().into(),
@@ -140,6 +145,8 @@ impl Player {
         hold: Hold,
         post: impl Fn(io::Result<Image>) + Send + 'static,
     ) -> io::Result<Self> {
+        // A new name does not reach `path`.
+        let file = File::open(path)?;
         let (wake, requests) = mpsc::sync_channel(1);
         let requested = Arc::new(AtomicUsize::new(usize::MAX));
         let latest = requested.clone();
@@ -155,7 +162,7 @@ impl Player {
                     let frame = latest.load(Ordering::Relaxed);
                     let picture = (|| {
                         if decoder.is_none() || frame < previous {
-                            decoder = Some(Preview::open(&path)?);
+                            decoder = Some(Preview::new(file.try_clone()?)?);
                         }
                         decoder
                             .as_mut()
@@ -247,7 +254,7 @@ pub fn trim(
     }
     let mut preview = Preview::open(from)?;
     let picture = preview.picture_until(first, Some(stop))?;
-    let mut frames = decoder(from, true)?;
+    let mut frames = decoder(File::open(from)?, true)?;
     let palette = frames.global_palette().unwrap_or_default();
     let mut writer = ::gif::Encoder::new(
         File::create_new(to)?,

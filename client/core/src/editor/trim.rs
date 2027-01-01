@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::{Path as FilePath, PathBuf};
 use std::rc::Rc;
@@ -20,8 +20,9 @@ use crate::event::{Button as Pointer, Event, Key, Modifiers, View};
 use crate::geometry::{PixelSize, Point, Rect, Size};
 use crate::gif;
 use crate::history::writer::{self, Export, Order, Shell, Stored};
-use crate::history::{Hold, Item, Label, Revision};
+use crate::history::{Hold, Item, Revision};
 use crate::keymap::{Keymap, Platform, Scope};
+use crate::saved::temporary;
 use crate::surface::{Cursor, Effect, Surface, Window};
 use crate::title::{Clicked, Offer, Title};
 use crate::toolbar::icon;
@@ -97,11 +98,11 @@ impl<M> Opened<M> {
         hold: Hold,
         index: impl FnOnce(&FilePath) -> io::Result<(Timeline, M)>,
     ) -> io::Result<Self> {
-        let path = item.source();
+        let path = &item.file;
         let (timeline, movie) = if path.extension().is_some_and(|kind| kind == "gif") {
-            (gif::timeline(&path)?, None)
+            (gif::timeline(path)?, None)
         } else {
-            let (timeline, movie) = index(&path)?;
+            let (timeline, movie) = index(path)?;
             (timeline, Some(movie))
         };
         Ok(Self {
@@ -161,7 +162,6 @@ pub struct Store {
     /// Else the file of `range` is there already.
     pub changed: bool,
     pub output: Option<Output>,
-    pub label: Label,
     pub press: Press,
     pub stop: Stop,
 }
@@ -191,38 +191,33 @@ impl Exports {
         })
     }
 
-    /// Orders the trim, after its export when the range has changed. `cut` writes that of an MP4.
-    pub fn write<S: Shell + Send, M: Clone + Send + 'static>(
+    /// Orders the trim, after its export when the range has changed.
+    pub fn write<S: Shell>(
         &self,
         shell: S,
         orders: Sender<Order<S>>,
-        recording: &Opened<M>,
+        recording: &Opened<S::Movie>,
         store: Store,
-        cut: impl FnOnce(&FilePath, &FilePath, Range, &M, &Stop) -> io::Result<()> + Send + 'static,
         stored: Stored,
     ) {
         let Store {
             range,
             output,
             changed,
-            label,
             stop,
             ..
         } = store;
-        let hand_out = output.is_some_and(Output::hands_out).then_some(label);
         let (id, hold) = (recording.item.meta.created_at, recording.hold.clone());
-        let stopped = stop.clone();
+        let (writer, stopped) = (orders.clone(), stop.clone());
         let order = move |export: io::Result<Option<Export>>| {
             if stopped.is_asked() {
-                // Before the answer: the next export has the same temporary file.
-                drop(export);
                 return shell.post(move || stored(Err("The cut has changed.")));
             }
             let trim = writer::Trim {
                 id,
                 range,
                 export,
-                hand_out,
+                hand_out: output.is_some_and(Output::hands_out),
                 hold,
                 stored,
             };
@@ -237,20 +232,37 @@ impl Exports {
         let Some(range) = range.filter(|_| changed) else {
             return order(Ok(None));
         };
-        let (source, movie) = (recording.item.source(), recording.movie.clone());
-        let timeline = recording.timeline.clone();
+        let mut recording = recording.clone();
         self.run(move || {
-            let export = Export(source.with_file_name(".trim-export.tmp"));
-            let written = match &movie {
-                Some(movie) => cut(&source, &export.0, range, movie, &stop),
-                None => gif::trim(&source, &export.0, range, &timeline, &stop),
-            };
-            // Windows flushes only a writable handle.
-            let file = || File::options().write(true).open(&export.0);
-            let synced = written.and_then(|()| file()?.sync_all());
-            order(synced.map(|()| Some(export)));
+            // A new name ordered before this can still be on its way.
+            let (send, file) = mpsc::channel();
+            let _ = writer.send(Order::Library(Box::new(move |history| {
+                let item = history.as_ref().ok().and_then(|history| history.find(id));
+                let _ = send.send(item.map(|item| item.file.clone()));
+            })));
+            if let Ok(Some(file)) = file.recv() {
+                recording.item.file = file;
+            }
+            order(export::<S>(&recording, range, &stop).map(Some));
         });
     }
+}
+
+/// The cut in a new file beside the recording.
+pub(crate) fn export<S: Shell>(
+    recording: &Opened<S::Movie>,
+    range: Range,
+    stop: &Stop,
+) -> io::Result<Export> {
+    let source = &recording.item.file;
+    let export = Export(temporary(recording.item.directory())?);
+    match &recording.movie {
+        Some(movie) => S::cut(recording, movie, &export.0, range, stop)?,
+        None => gif::trim(source, &export.0, range, &recording.timeline, stop)?,
+    }
+    // Windows flushes only a writable handle.
+    File::options().write(true).open(&export.0)?.sync_all()?;
+    Ok(export)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -278,7 +290,7 @@ pub enum Command {
     Cover(Option<(Rect, f64)>),
     Reveal(PathBuf),
     /// Answered by `Trim::renamed`.
-    Rename(Label),
+    Rename(String),
     Library,
     /// The capture and its files on the server.
     Delete,
@@ -332,10 +344,6 @@ pub const THUMB: PixelSize = PixelSize {
     width: 192,
     height: 108,
 };
-fn bytes(item: &Item) -> u64 {
-    fs::metadata(&item.output).map_or(0, |file| file.len())
-}
-
 pub fn thumb(size: PixelSize) -> PixelSize {
     let fit = |to: u32, from: u32| f64::from(to) / f64::from(from);
     let zoom = fit(THUMB.width, size.width).min(fit(THUMB.height, size.height));
@@ -346,7 +354,7 @@ pub fn thumb(size: PixelSize) -> PixelSize {
     }
 }
 
-const SAVING: Status = Status::Said("Saving…");
+const PREPARING: Status = Status::Said("Preparing…");
 
 /// Logical.
 const ROW: f64 = 56.0;
@@ -371,7 +379,6 @@ enum Grab {
 struct Wanted {
     range: Option<Range>,
     output: Option<Output>,
-    label: Label,
     press: Press,
 }
 
@@ -390,8 +397,9 @@ pub struct Trim {
     before: [usize; 2],
     at: u64,
     playing: bool,
-    saved: Option<Range>,
-    /// One export at a time: they share a temporary file.
+    /// What the history has; `None`: not known after a failure, or its export is to be made again.
+    saved: Option<Option<Range>>,
+    /// One export at a time.
     busy: Option<Wanted>,
     /// Of `busy`.
     stop: Stop,
@@ -408,8 +416,6 @@ pub struct Trim {
     /// As the player was told.
     cover: Option<(Rect, f64)>,
     pulled: bool,
-    /// That of the last press on the tab.
-    dragged: Label,
     /// Else the next capture takes the place of the window.
     touched: bool,
     /// The user has closed the window; it goes when the cut is kept.
@@ -458,9 +464,9 @@ impl Trim {
     }
 
     pub fn new(platform: Platform, keys: Rc<Keymap>, timeline: Timeline, item: Item) -> Self {
-        let saved = item.meta.trim;
+        let saved = item.shown().map(|_| item.meta.trim);
         let whole = [0, timeline.0.len() - 1];
-        let handles = saved.map_or(whole, |range| {
+        let handles = item.meta.trim.map_or(whole, |range| {
             [timeline.nearest(range.start), timeline.nearest(range.end)]
         });
         let handles = if handles[0] < handles[1] {
@@ -476,7 +482,7 @@ impl Trim {
             timeline,
             title,
             keys,
-            bytes: bytes(&item),
+            bytes: item.bytes().0,
             item,
             handles,
             undo: if handles == whole {
@@ -492,14 +498,13 @@ impl Trim {
             busy: None,
             stop: Stop::default(),
             queue: VecDeque::new(),
-            waiting: None,
+            waiting: saved.is_none().then(Instant::now),
             exporting: false,
             copied: None,
             cursor: Cursor::Arrow,
             until: None,
             cover: None,
             pulled: false,
-            dragged: Label::default(),
             touched: false,
             closing: false,
             theme: Theme::new(View::default()),
@@ -509,6 +514,10 @@ impl Trim {
             strip: Vec::new(),
             picture: None,
         }
+    }
+
+    pub fn file(&self) -> PathBuf {
+        self.item.file.clone()
     }
 
     pub fn current(&self) -> u64 {
@@ -592,7 +601,6 @@ impl Trim {
                 self.touched = true;
                 self.stop(&mut out);
                 self.store(None, &mut out);
-                self.dragged = self.title.label();
             }
             ear::Command::Pulled => {
                 self.pulled = true;
@@ -613,23 +621,21 @@ impl Trim {
 
     /// A file without the cut on the screen is not dragged: then `stored` starts it.
     fn start_drag(&mut self, out: &mut Vec<Effect<Command>>) {
-        self.pulled &= !self.dragged.is_refused();
         if !self.pulled || !self.is_kept() {
             return;
         }
         self.pulled = false;
-        match self.dragged.hand_out(&self.item) {
-            Ok(None) => {}
-            Ok(Some(file)) => out.extend([
+        match self.item.hand_out() {
+            Some(file) => out.extend([
                 Effect::Command(Command::Hide(true)),
                 Effect::Command(Command::Drag(file)),
             ]),
-            Err(_) => self.say("Could not prepare file — drag again", out),
+            None => self.say("Could not prepare file — drag again", out),
         }
     }
 
     fn is_kept(&self) -> bool {
-        !self.is_answering() && self.saved == self.trim()
+        !self.is_answering() && self.saved == Some(self.trim())
     }
 
     /// Whether the history has `range` once all is answered.
@@ -638,55 +644,53 @@ impl Trim {
             (Some(last), _) => last.range == range,
             // Asked to stop, it can still have been kept.
             (None, Some(last)) => last.range == range && !self.stop.is_asked(),
-            (None, None) => self.saved == range,
+            (None, None) => self.saved == Some(range),
         }
     }
 
     fn is_on_disk(&self) -> bool {
         let trim = self.trim();
         let mut ordered = self.busy.iter().chain(&self.queue);
-        self.saved == trim && ordered.all(|one| one.range == trim)
+        self.saved == Some(trim) && ordered.all(|one| one.range == trim)
     }
 
-    /// The answer to `Command::Store`: the item, and whether it went to the clipboard or why there is
-    /// no file for the output; else why the cut was not kept.
-    pub fn stored(
-        &mut self,
-        cut: Result<(Item, Result<bool, &'static str>), &'static str>,
-    ) -> Vec<Effect<Command>> {
+    /// The answer to `Command::Store`: the item, and whether it went to the clipboard; else why the
+    /// cut was not kept.
+    pub fn stored(&mut self, cut: Result<(Item, bool), &'static str>) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
         let Some(Wanted { range, .. }) = self.busy.take() else {
             return out;
         };
-        if self.title.status() == Some(&SAVING) {
+        if self.title.status() == Some(&PREPARING) {
             self.title.tell(None, &mut out);
         }
         let written = cut.is_ok();
         let stands = written || self.stop.is_asked();
         let failed = match cut {
             Ok((item, copied)) => {
-                self.bytes = bytes(&item);
+                self.bytes = item.bytes().0;
                 self.item = item;
-                self.saved = range;
-                if copied == Ok(true) {
+                self.saved = Some(range);
+                if copied {
                     self.copied = range;
                     if !self.closing {
                         self.say("Copied", &mut out);
                     }
                 }
-                copied.err()
+                None
             }
             Err(why) => (!stands).then_some(why),
         };
         if let Some(why) = failed {
             self.queue.clear();
             self.pulled = false;
+            self.saved = None;
             out.extend(self.stay());
             self.title.tell(Some(Status::Failed(why)), &mut out);
         }
         self.store_next(&mut out);
         // An output was of another cut, or a stopped export of this one.
-        if stands && !self.saving() && self.saved != self.trim() {
+        if stands && !self.saving() && self.saved != Some(self.trim()) {
             if self.closing {
                 self.keep(None, &mut out);
             } else {
@@ -777,7 +781,6 @@ impl Trim {
             self.queue.push_back(Wanted {
                 range,
                 output,
-                label: self.title.label(),
                 press,
             });
             self.store_next(out);
@@ -786,16 +789,16 @@ impl Trim {
 
     fn store_next(&mut self, out: &mut Vec<Effect<Command>>) {
         // First what needs no export any more.
-        let ready = self.queue.iter().position(|next| next.range == self.saved);
+        let is_ready = |next: &Wanted| Some(next.range) == self.saved;
+        let ready = self.queue.iter().position(is_ready);
         if self.busy.is_none()
             && let Some(next) = self.queue.remove(ready.unwrap_or(0))
         {
             self.stop = Stop::default();
             out.push(Effect::Command(Command::Store(Store {
                 range: next.range,
-                changed: next.range != self.saved,
+                changed: Some(next.range) != self.saved,
                 output: next.output,
-                label: next.label.clone(),
                 press: next.press.clone(),
                 stop: self.stop.clone(),
             })));
@@ -810,8 +813,8 @@ impl Trim {
     /// While an output waits for an export.
     fn progress(&self) -> Option<Status> {
         let busy = self.busy.as_ref();
-        let exports = busy.is_some_and(|busy| busy.range != self.saved);
-        (exports && self.gives_out()).then_some(SAVING)
+        let exports = busy.is_some_and(|busy| Some(busy.range) != self.saved);
+        (exports && self.gives_out()).then_some(PREPARING)
     }
 
     /// An output waits, for an export or for the history.
@@ -944,7 +947,7 @@ impl Trim {
     }
 
     fn edited(&mut self, out: &mut Vec<Effect<Command>>) {
-        if self.title.status() != Some(&SAVING) {
+        if self.title.status() != Some(&PREPARING) {
             self.title.tell(None, out);
         }
         self.title.let_go(out);
@@ -1098,12 +1101,12 @@ impl Trim {
     }
 
     fn kind(&self, selected: Range) -> String {
-        let kind = self.item.output.extension().unwrap_or_default();
+        let kind = self.item.file.extension().unwrap_or_default();
         let kind = kind.to_string_lossy().to_uppercase();
         let PixelSize { width, height } = self.item.meta.size;
         let length = |range: Range| (range.end - range.start) as f64;
         let whole = self.timeline.range();
-        let file = self.saved.unwrap_or(whole);
+        let file = self.saved.flatten().unwrap_or(whole);
         let about = if selected == file { "" } else { "~" };
         let megabytes = self.bytes as f64 / (1024.0 * 1024.0) * length(selected) / length(file);
         format!("{kind}  {width} × {height}  {about}{megabytes:.1} MB")
@@ -1350,6 +1353,7 @@ impl Surface for Trim {
                 self.title.set_view(view, text);
                 self.title.place_field(&mut out);
                 self.lay_out(text);
+                self.arm(&mut out);
             }
             Event::Wake => {
                 let now = Instant::now();
@@ -1478,21 +1482,23 @@ mod tests {
     use crate::keymap::Platform;
 
     fn window(root: &FilePath) -> Trim {
-        let output = root.join("a.mp4");
-        fs::write(&output, "whole").unwrap();
-        let item = Item {
-            output,
-            meta: crate::history::Meta::new(
-                1,
-                PixelSize {
-                    width: 1,
-                    height: 1,
-                },
-            ),
-        };
+        let file = root.join("a.mp4");
+        fs::write(&file, "whole").unwrap();
+        let meta = crate::history::Meta::new(1, PixelSize::default());
+        let item = Item { file, meta };
         let timeline = Timeline::new(vec![0, 40, 100, 140]).unwrap();
         let keys = Rc::new(Keymap::new(Platform::Mac));
         Trim::new(Platform::Mac, keys, timeline, item)
+    }
+
+    /// The item with its cut, as the history answers.
+    fn stored(trim: &Trim) -> Result<(Item, bool), &'static str> {
+        let mut item = trim.item.clone();
+        item.meta.trim = trim.trim();
+        let shared = item.file.with_file_name("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("a.mp4"), "cut").unwrap();
+        Ok((item, false))
     }
 
     /// With ⌘.
@@ -1534,7 +1540,7 @@ mod tests {
         // One at a time; the second has its own cut however the handles move meanwhile.
         assert_eq!(asked(&press(&mut trim, Key::KeyC)), None);
         press(&mut trim, Key::KeyZ);
-        let next = asked(&trim.stored(Ok((trim.item.clone(), Ok(false)))));
+        let next = asked(&trim.stored(Ok((trim.item.clone(), false))));
         let cut = Some(Range {
             start: 40,
             end: 140,
@@ -1573,7 +1579,7 @@ mod tests {
         assert_eq!(second.range, from(100));
         assert_eq!(second.output, Some(Output::CopyFile));
         assert!(!trim.title.is_kept());
-        trim.stored(Ok((trim.item.clone(), Ok(false))));
+        trim.stored(Ok((trim.item.clone(), false)));
         assert!(trim.title.is_kept());
         assert_eq!(asked(&pause(&mut trim)), None);
     }
@@ -1587,10 +1593,10 @@ mod tests {
         press(&mut trim, Key::KeyC);
         cut(&mut trim, 0, 2);
         assert!(!export.stop.is_asked());
-        let copied = asked(&trim.stored(Ok((trim.item.clone(), Ok(false))))).unwrap();
+        let copied = asked(&trim.stored(Ok((trim.item.clone(), false)))).unwrap();
         assert_eq!(copied.output, Some(Output::CopyFile));
         assert_eq!((copied.range, copied.changed), (export.range, false));
-        trim.stored(Ok((trim.item.clone(), Ok(false))));
+        trim.stored(Ok((trim.item.clone(), false)));
         let last = asked(&pause(&mut trim)).unwrap();
         assert_eq!(last.range.unwrap().start, 100);
     }
@@ -1601,13 +1607,14 @@ mod tests {
         let mut trim = window(root.path());
         let text = RecordingCanvas::default();
         let dragged = |effects: &[Effect<Command>]| {
-            let drags = |effect: &_| matches!(effect, Effect::Command(Command::Drag(_)));
-            effects.iter().any(drags)
+            let cut = root.path().join("shared/a.mp4");
+            effects.contains(&Effect::Command(Command::Drag(cut)))
         };
         cut(&mut trim, 0, 1);
         assert!(asked(&trim.pull(ear::Command::Pressed, &text)).is_some());
         assert!(!dragged(&trim.pull(ear::Command::Pulled, &text)));
-        assert!(dragged(&trim.stored(Ok((trim.item.clone(), Ok(false))))));
+        let answer = stored(&trim);
+        assert!(dragged(&trim.stored(answer)));
 
         cut(&mut trim, 1, 2);
         trim.pull(ear::Command::Pressed, &text);
@@ -1616,6 +1623,9 @@ mod tests {
             !dragged(&trim.stored(Err("Not saved"))),
             "the export failed"
         );
+        press(&mut trim, Key::KeyZ);
+        assert!(!trim.title.is_kept(), "nobody knows what is there");
+        assert!(asked(&pause(&mut trim)).is_some());
     }
 
     #[test]
@@ -1649,40 +1659,40 @@ mod tests {
             range: Some(range),
             changed: true,
             output: None,
-            label: Label::default(),
             press: Press::default(),
             stop: Stop::default(),
         };
         let exports = Exports::default();
-        let mut trim = |store, fails: bool| {
+        let mut trim = |store: Store, fails: bool| {
             let (answer, answers) = mpsc::channel();
-            let cut = move |from: &FilePath, to: &FilePath, asked, movie: &&str, _: &Stop| {
-                assert_eq!((asked, *movie), (range, "samples"));
-                assert_eq!(fs::read(from)?, b"movie");
-                fs::write(to, "cut")?;
-                if fails {
-                    Err(io::ErrorKind::StorageFull.into())
-                } else {
-                    Ok(())
-                }
-            };
             let stored = Box::new(move |stored: Result<(Item, _), _>| {
                 answer.send(stored.ok().map(|(item, _)| item)).unwrap();
             });
-            exports.write(Fake, orders.clone(), &recording, store, cut, stored);
+            let movie = if fails { "broken" } else { "samples" };
+            let recording = Opened {
+                movie: Some(movie),
+                ..recording.clone()
+            };
+            let changed = store.changed;
+            exports.write(Fake, orders.clone(), &recording, store, stored);
+            if changed {
+                writer.run(ordered.recv().unwrap());
+            }
             assert!(exports.wait(Duration::from_secs(5)));
             writer.run(ordered.recv().unwrap());
             answers.recv().unwrap()
         };
         assert!(trim(store.clone(), true).is_none());
         assert_eq!(fs::read_dir(root.path().join("7")).unwrap().count(), 2);
+        let render = root.path().join("7/shared/a.mp4");
+        assert!(!render.exists());
         let item = trim(store.clone(), false).unwrap();
         assert_eq!(item.meta.trim, Some(range));
-        assert_eq!(fs::read(&item.output).unwrap(), b"cut");
+        assert_eq!(fs::read(&render).unwrap(), b"cut 40 100");
         let unchanged = Store {
             changed: false,
             ..store
         };
-        assert_eq!(trim(unchanged, true).unwrap().output, item.output);
+        assert_eq!(trim(unchanged, true).unwrap(), item);
     }
 }

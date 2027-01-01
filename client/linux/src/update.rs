@@ -45,7 +45,7 @@ impl update::System for System {
     }
 
     fn show(file: &Path) -> io::Result<()> {
-        bus::show_files(&[file.to_owned()])
+        bus::show_file(file)
     }
 
     fn exchange(_: &Path) -> io::Result<()> {

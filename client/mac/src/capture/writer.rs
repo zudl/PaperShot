@@ -11,6 +11,7 @@ use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSData, NSDate, NSDateFormatter, NSLocale, NSString, ns_string};
 use papershot_core::canvas::{Canvas, Image};
 use papershot_core::document::Document;
+use papershot_core::editor::trim::{Range, Stop};
 use papershot_core::geometry::PixelSize;
 use papershot_core::history::writer::{self, Change, Shell, Writer};
 use papershot_core::history::{Hold, Item, now};
@@ -32,7 +33,7 @@ pub fn resize(image: &Image, size: PixelSize) -> Option<Image> {
 
 impl Shell for System {
     type Claim = Claim;
-    type Recording = trim::Opened;
+    type Movie = trim::Samples;
 
     fn decode(&self, file: &[u8]) -> io::Result<(Image, f64)> {
         decode_image(&NSData::with_bytes(file)).ok_or_else(|| io::ErrorKind::InvalidData.into())
@@ -89,6 +90,16 @@ impl Shell for System {
 
     fn open_recording(&self, item: Item, hold: Hold) -> io::Result<trim::Opened> {
         trim::Opened::read(item, hold, trim::video::index)
+    }
+
+    fn cut(
+        recording: &trim::Opened,
+        samples: &trim::Samples,
+        to: &Path,
+        range: Range,
+        stop: &Stop,
+    ) -> io::Result<()> {
+        autoreleasepool(|_| trim::video::trim(&recording.item.file, to, range, samples, stop))
     }
 
     fn activity() {

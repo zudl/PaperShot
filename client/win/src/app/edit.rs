@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -6,7 +5,7 @@ use papershot_core::brand::NAME;
 use papershot_core::canvas::TextMeasure;
 use papershot_core::captures::{self, Answer, Captures, Place, Question};
 use papershot_core::cloud::List;
-use papershot_core::editor::trim::{Command as TrimCommand, Store, Trim};
+use papershot_core::editor::trim::{Command as TrimCommand, Trim};
 use papershot_core::editor::{Command as EditorCommand, Editor};
 use papershot_core::history::History;
 use papershot_core::history::writer::{self, Opened};
@@ -33,7 +32,6 @@ use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 use super::{App, current_monitor, fail, notify, with};
 use crate::exchange::{self, Claim};
 use crate::host::{self, Host};
-use crate::recorder::file;
 use crate::writer::System;
 use crate::{editor, library, trim};
 
@@ -92,7 +90,7 @@ impl captures::Shell for System {
         let mut window = None;
         with(|app| {
             let store = |recording: &trim::Opened, store| {
-                with(|app| app.store_trim(recording, store));
+                with(|app| app.captures.store_trim(recording, store));
             };
             let keys = app.settings.keymap();
             let quiet = display.is_some() && app.is_quiet();
@@ -144,10 +142,10 @@ impl captures::Shell for System {
         cleared.ok()?.map(|number| number as isize)
     }
 
-    fn reveal(&self, files: Vec<PathBuf>) {
+    fn reveal(&self, file: PathBuf) {
         let system = self.clone();
         std::thread::spawn(move || {
-            let shown = host::UiThread::new().and_then(|_thread| reveal(&files));
+            let shown = host::UiThread::new().and_then(|_thread| reveal(&file));
             if let Err(error) = shown {
                 writer::Shell::fail(&system, "Could not show the file.", error.message());
             }
@@ -286,35 +284,14 @@ fn id_list(path: &Path) -> windows::core::Result<*mut ITEMIDLIST> {
     Ok(id)
 }
 
-fn reveal(files: &[PathBuf]) -> windows::core::Result<()> {
-    let mut folders = BTreeMap::<&Path, Vec<&Path>>::new();
-    for file in files {
-        folders
-            .entry(file.parent().unwrap_or(file))
-            .or_default()
-            .push(file);
+fn reveal(file: &Path) -> windows::core::Result<()> {
+    let item = id_list(file)?;
+    unsafe {
+        // Without items it takes the file itself and opens its folder.
+        let shown = SHOpenFolderAndSelectItems(item, None, 0);
+        ILFree(Some(item));
+        shown
     }
-    let mut result = Ok(());
-    for (folder, files) in folders {
-        let shown = id_list(folder).and_then(|folder| unsafe {
-            // One that went meanwhile does not hide the others.
-            let items: Vec<_> = files
-                .into_iter()
-                .filter_map(|file| id_list(file).ok())
-                .collect();
-            let names: Vec<_> = items
-                .iter()
-                .map(|item| ILFindLastID(*item).cast_const())
-                .collect();
-            let shown = SHOpenFolderAndSelectItems(folder, Some(&names), 0);
-            for id in items.into_iter().chain([folder]) {
-                ILFree(Some(id));
-            }
-            shown
-        });
-        result = result.and(shown);
-    }
-    result
 }
 
 /// `act` shows a dialog over `over`, else over our active window: it takes no input meanwhile.
@@ -465,26 +442,6 @@ impl App {
             self.fail(&question.title, &error.message());
             Answer::Leave
         })
-    }
-
-    fn store_trim(&self, recording: &trim::Opened, store: Store) {
-        let id = recording.item.meta.created_at;
-        let timeline = &recording.timeline;
-        let pictures = store.range.map_or(0, |range| {
-            timeline.frame_at(range.end - 1) + 1 - timeline.frame_at(range.start)
-        });
-        self.captures.trim(id, &store.clone(), |stored| {
-            self.captures.exports.write(
-                self.system.clone(),
-                self.captures.writer.clone(),
-                recording,
-                store,
-                move |from, to, range, movie, stop| {
-                    file::trim(from, to, range, movie, pictures, stop)
-                },
-                stored,
-            );
-        });
     }
 
     /// `gone`: a window nobody can see but the pointer hits, now closed.

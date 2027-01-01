@@ -11,20 +11,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use std::{fs, io};
 
-use super::{History, Hold, Item, Label, UploadItem, now};
+use super::{History, Hold, Item, UploadItem, now};
 use crate::brand::NAME;
 use crate::canvas::{Canvas, Image};
 use crate::document::{Document, Source, cut};
-use crate::editor::trim::Range;
+use crate::editor::trim::{Opened as Film, Range, Stop};
 use crate::geometry::{PixelRect, PixelSize};
 use crate::library::Thumbnail;
 use crate::upload::Save;
 use crate::upload::Upload;
 
 /// What the writer asks of the system. `scale`: pixels per point.
-pub trait Shell: 'static {
+pub trait Shell: Clone + Send + 'static {
     type Claim: Send;
-    type Recording: Send;
+    /// What it needs to play and cut an MP4.
+    type Movie: Clone + Send + 'static;
 
     fn decode(&self, file: &[u8]) -> io::Result<(Image, f64)>;
     /// Inside `size`. On any thread.
@@ -48,7 +49,15 @@ pub trait Shell: 'static {
         change: Change,
     ) -> Option<()>;
     fn recover(&self, recording: &Path) -> io::Result<PixelSize>;
-    fn open_recording(&self, item: Item, hold: Hold) -> io::Result<Self::Recording>;
+    fn open_recording(&self, item: Item, hold: Hold) -> io::Result<Film<Self::Movie>>;
+    /// Writes `range` of `recording`, an MP4, to `to`.
+    fn cut(
+        recording: &Film<Self::Movie>,
+        movie: &Self::Movie,
+        to: &Path,
+        range: Range,
+        stop: &Stop,
+    ) -> io::Result<()>;
     fn local_time(&self) -> String;
     /// On the thread of the writer.
     fn trash(path: &Path) -> io::Result<()>;
@@ -59,11 +68,11 @@ pub trait Shell: 'static {
     fn activity() {}
 }
 
-/// Bytes of each capture here; `None`: not counted yet.
+/// Bytes of each capture here; `None`: not counted yet. Locked while the disk is asked.
 static SIZES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
 
 pub fn local_bytes() -> Option<u64> {
-    Some(SIZES.lock().ok()?.as_ref()?.values().sum())
+    Some(SIZES.try_lock().ok()?.as_ref()?.values().sum())
 }
 
 /// Looks only at the files of new items and of `changed`. Before the main thread hears of the change.
@@ -75,7 +84,10 @@ pub(crate) fn weigh(history: &History, changed: Option<u64>) {
     let size = |item: &Item| {
         let id = item.meta.created_at;
         let known = old.get(&id).filter(|_| changed != Some(id)).copied();
-        let count = || item.bytes().0 + item.bytes().1;
+        let count = || {
+            let (shown, undo) = item.bytes();
+            shown + undo
+        };
         (id, known.unwrap_or_else(count))
     };
     *sizes = Some(history.items().iter().map(size).collect());
@@ -109,7 +121,7 @@ pub struct Capture<S: Shell> {
 /// Gets the count of the clipboard after the copy.
 type Captured = Box<dyn FnOnce(Opened, HandedOut, Option<isize>) + Send>;
 
-/// A file that later edits and names leave alone, when `hand_out` asked for it.
+/// The file of it for other applications, when `hand_out` asked for it.
 pub type HandedOut = Option<(PathBuf, Hold)>;
 
 pub struct Edit<S: Shell> {
@@ -119,22 +131,18 @@ pub struct Edit<S: Shell> {
     pub document: Document,
     pub copy: Option<S::Claim>,
     pub copied: Change,
-    pub hand_out: Option<Label>,
+    pub hand_out: bool,
     pub stored: Stored,
 }
 
-/// `None`: the edits were not kept.
-/// What the window says instead, when it was not kept.
-pub type Stored = Box<dyn FnOnce(std::result::Result<(Item, Handed), &'static str>) + Send>;
-
-/// Of what was kept; an error: why there is no file for the output.
-pub type Handed = std::result::Result<HandedOut, &'static str>;
+/// The item and what was asked for, or why it was not kept.
+pub type Stored = Box<dyn FnOnce(std::result::Result<(Item, HandedOut), &'static str>) + Send>;
 
 pub enum Found<S: Shell> {
     Nothing,
     Open(u64),
     Closed(Box<Opened>),
-    Recording(u64, S::Recording),
+    Recording(u64, Box<Recording<S>>),
 }
 
 pub struct Opened {
@@ -162,18 +170,19 @@ const FIRST: PixelSize = PixelSize {
     height: 1200,
 };
 
+pub type Recording<S> = Film<<S as Shell>::Movie>;
 /// For the window of a recording; the first picture is there before the player.
-pub type Film<S> = (<S as Shell>::Recording, Option<Image>);
+pub type Shown<S> = (Recording<S>, Option<Image>);
 
 /// Gets the item, and the film unless that cannot be read.
-pub type Kept<S> = Box<dyn FnOnce(Item, HandedOut, Option<Film<S>>) + Send>;
+pub type Kept<S> = Box<dyn FnOnce(Item, HandedOut, Option<Shown<S>>) + Send>;
 
 pub struct Trim {
     pub id: u64,
     pub range: Option<Range>,
     /// `None`: `range` is the whole recording or already stored.
     pub export: io::Result<Option<Export>>,
-    pub hand_out: Option<Label>,
+    pub hand_out: bool,
     pub hold: Hold,
     pub stored: Stored,
 }
@@ -188,7 +197,7 @@ impl Drop for Export {
 
 /// What to show an item with that has no window yet.
 pub enum Showing<S: Shell> {
-    Recording(S::Recording),
+    Recording(Box<Recording<S>>),
     Window(Box<Opened>),
 }
 
@@ -218,10 +227,9 @@ pub enum Order<S: Shell> {
     Flush(Sender<bool>),
     Recorded(Recorded<S>),
     Trim(Trim),
-    /// To that of `label`, which is refused when it is not stored.
     Rename {
         id: u64,
-        label: Label,
+        name: String,
         stored: Stored,
     },
     Retention(u16),
@@ -252,6 +260,35 @@ pub fn drain<S: Shell>(orders: &Sender<Order<S>>, limit: Duration) -> Option<boo
 pub(crate) const RENAME_FAILED: &str = "Rename failed";
 const NOT_ENCODED: &str = "The image could not be encoded: nothing was copied or saved.";
 
+/// The output of `document` over the capture in `file`, with its scale.
+fn painted(shell: &impl Shell, file: &Path, document: &Document) -> io::Result<(Image, f64)> {
+    let (original, scale) = shell.decode(&fs::read(file)?)?;
+    let scale = shell.density(document, original.size, scale);
+    let image = draw(shell, original, document).ok_or(io::ErrorKind::InvalidData)?;
+    Ok((image, scale))
+}
+
+/// Inside `size`: a small picture from the capture in `file`, never of what `document` hides.
+pub(crate) fn small(
+    shell: &impl Shell,
+    file: &Path,
+    document: &Document,
+    size: PixelSize,
+) -> Option<Image> {
+    let (image, _) = painted(shell, file, document).ok()?;
+    let fit = |to: u32, from: u32| f64::from(to) / f64::from(from);
+    let zoom = fit(size.width, image.size.width).min(fit(size.height, image.size.height));
+    let side = |length: u32| (f64::from(length) * zoom.min(1.0)).round().max(1.0) as u32;
+    let small = Document {
+        output_size: Some(PixelSize {
+            width: side(image.size.width),
+            height: side(image.size.height),
+        }),
+        ..Document::default()
+    };
+    draw(shell, image, &small)
+}
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub struct Writer<S: Shell> {
@@ -262,15 +299,14 @@ pub struct Writer<S: Shell> {
 
 impl<S: Shell> Writer<S> {
     pub fn open(shell: S, root: PathBuf, retention_days: u16) -> Self {
-        let paint_again = |original: &Path, document: &Document| {
-            let (original, scale) = shell.decode(&fs::read(original)?)?;
-            let scale = shell.density(document, original.size, scale);
-            draw(&shell, original, document)
-                .and_then(|image| shell.encode(&image, scale))
-                .ok_or_else(|| io::ErrorKind::InvalidData.into())
-        };
+        let painter = shell.clone();
+        let render = Box::new(move |original: &Path, document: &Document| {
+            let (image, scale) = painted(&painter, original, document)?;
+            let contents = painter.encode(&image, scale);
+            contents.ok_or_else(|| io::ErrorKind::InvalidData.into())
+        });
         let recover = |file: &Path| shell.recover(file);
-        let history = History::open(root, now(), retention_days, S::trash, paint_again, recover);
+        let history = History::open(root, now(), retention_days, S::trash, render, recover);
         let writer = Self {
             shell,
             history,
@@ -333,14 +369,11 @@ impl<S: Shell> Writer<S> {
                 let (result, stored) = self.trim(trim);
                 self.answer(result, stored, "Could not save the trim.");
             }
-            Order::Rename { id, label, stored } => {
+            Order::Rename { id, name, stored } => {
                 let history = self.history();
-                let renamed = history.and_then(|all| all.rename(id, &label.name).cloned());
-                if renamed.is_err() {
-                    label.refuse();
-                    self.kept = false;
-                }
-                let renamed = renamed.map(|item| (item, Ok(None)));
+                let renamed = history.and_then(|all| all.rename(id, &name).cloned());
+                self.kept &= renamed.is_ok();
+                let renamed = renamed.map(|item| (item, None));
                 let renamed = renamed.map_err(|_| RENAME_FAILED);
                 self.shell.post(move || stored(renamed));
             }
@@ -367,10 +400,8 @@ impl<S: Shell> Writer<S> {
     }
 
     fn is_deleted(&self, id: u64) -> bool {
-        self.history.as_ref().is_ok_and(|history| {
-            let mut items = history.items().iter();
-            !items.any(|item| item.meta.created_at == id)
-        })
+        let history = self.history.as_ref();
+        history.is_ok_and(|history| history.find(id).is_none())
     }
 
     fn lost(&mut self, what: &'static str, error: Box<dyn Error>) {
@@ -378,7 +409,7 @@ impl<S: Shell> Writer<S> {
         self.shell.fail(what, error.to_string());
     }
 
-    fn answer(&mut self, result: Result<(Item, Handed)>, stored: Stored, what: &'static str) {
+    fn answer(&mut self, result: Result<(Item, HandedOut)>, stored: Stored, what: &'static str) {
         self.kept &= result.is_ok();
         if let Ok((item, _)) = &result {
             self.weigh(Some(item.meta.created_at));
@@ -442,7 +473,7 @@ impl<S: Shell> Writer<S> {
         let history = self.history()?;
         let item = history.items().last().expect("just added").clone();
         let hold = history.hold(item.meta.created_at);
-        let file = hand_out.then(|| item.snapshot()).transpose()?;
+        let file = hand_out.then(|| item.hand_out()).flatten();
         let file = file.map(|file| (file, hold.clone()));
         let opened = Opened {
             item,
@@ -467,20 +498,20 @@ impl<S: Shell> Writer<S> {
         let history = self.history()?;
         let item = history.adopt(created_at, file, size)?.clone();
         let hold = history.hold(created_at);
-        let file = Some((item.snapshot()?, hold.clone()));
+        let file = Some((item.file.clone(), hold.clone()));
         let recording = self.shell.open_recording(item.clone(), hold);
         let recording = recording.inspect_err(|error| {
             let what = "Could not show the recording. It is in the history.";
             self.shell.fail(what, error.to_string());
         });
-        let first = |recording| (recording, S::thumbnail(&item.source(), FIRST).image);
+        let first = |recording| (recording, S::thumbnail(&item.file, FIRST).image);
         let shown = recording.ok().map(first);
         self.weigh(None);
         self.shell.post(move || stored(item, file, shown));
         Ok(())
     }
 
-    fn store_edit(&mut self, edit: Edit<S>) -> (Result<(Item, Handed)>, Stored) {
+    fn store_edit(&mut self, edit: Edit<S>) -> (Result<(Item, HandedOut)>, Stored) {
         let Edit {
             id,
             original,
@@ -494,7 +525,7 @@ impl<S: Shell> Writer<S> {
         let store = || {
             let item = if let Some(item) = self.history()?.unchanged(id, &document).cloned() {
                 if let Some(claim) = copy {
-                    let png = Arc::new(fs::read(&item.output)?);
+                    let png = Arc::new(fs::read(item.shown().ok_or(NOT_ENCODED)?)?);
                     let (image, scale) = self.shell.decode(&png).map_err(|_| NOT_ENCODED)?;
                     self.shell
                         .copy(claim, &image, scale, png, copied)
@@ -514,13 +545,14 @@ impl<S: Shell> Writer<S> {
                 }
                 item
             };
-            let file = self.history()?.hand_out(&item, hand_out.as_ref());
-            Ok((item, file.map_err(|_| "Could not prepare the file.")))
+            let file = hand_out.then(|| item.hand_out()).flatten();
+            let history = self.history()?;
+            Ok((item, file.map(|file| (file, history.hold(id)))))
         };
         (store(), stored)
     }
 
-    fn trim(&mut self, trim: Trim) -> (Result<(Item, Handed)>, Stored) {
+    fn trim(&mut self, trim: Trim) -> (Result<(Item, HandedOut)>, Stored) {
         let Trim {
             id,
             range,
@@ -534,8 +566,8 @@ impl<S: Shell> Writer<S> {
             let rendered = export.as_ref().map(|file| file.0.as_path());
             let history = self.history()?;
             let item = history.trim(id, range, rendered)?.clone();
-            let file = history.hand_out(&item, hand_out.as_ref());
-            Ok((item, file.map_err(|_| "Could not prepare the file.")))
+            let file = hand_out.then(|| item.hand_out()).flatten();
+            Ok((item, file.map(|file| (file, history.hold(id)))))
         };
         (store(), stored)
     }
@@ -546,7 +578,6 @@ impl<S: Shell> Writer<S> {
         let Some(item) = history.items().iter().rev().find(wanted).cloned() else {
             return Ok(Found::Nothing);
         };
-        item.meta.may_change()?;
         let id = item.meta.created_at;
         if editors.contains(&id) {
             return Ok(Found::Open(id));
@@ -554,9 +585,9 @@ impl<S: Shell> Writer<S> {
         let hold = history.hold(id);
         if is_recording(&item) {
             let opened = self.shell.open_recording(item, hold)?;
-            return Ok(Found::Recording(id, opened));
+            return Ok(Found::Recording(id, opened.into()));
         }
-        let (original, scale) = self.shell.decode(&fs::read(item.source())?)?;
+        let (original, scale) = self.shell.decode(&fs::read(&item.file)?)?;
         Ok(Found::Closed(Box::new(Opened {
             item,
             hold,
@@ -569,7 +600,6 @@ impl<S: Shell> Writer<S> {
         let Some(capture) = self.history()?.upload_item(id)? else {
             return Ok(None);
         };
-        capture.item.meta.may_change()?;
         if shown {
             return Ok(Some((capture, None)));
         }
@@ -577,9 +607,9 @@ impl<S: Shell> Writer<S> {
         let (item, hold) = (capture.item.clone(), capture.hold.clone());
         let showing = if is_recording(&item) {
             let opened = self.shell.open_recording(item, hold);
-            opened.ok().map(Showing::Recording)
+            opened.ok().map(|opened| Showing::Recording(opened.into()))
         } else {
-            decode(&item.source()).ok().map(|(original, scale)| {
+            decode(&item.file).ok().map(|(original, scale)| {
                 Showing::Window(Box::new(Opened {
                     item,
                     hold,
@@ -617,5 +647,5 @@ fn draw(shell: &impl Shell, original: Image, document: &Document) -> Option<Imag
 }
 
 fn is_recording(item: &Item) -> bool {
-    item.output.extension().is_some_and(|kind| kind != "png")
+    item.file.extension().is_some_and(|kind| kind != "png")
 }

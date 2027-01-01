@@ -843,7 +843,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let open = || {
             let trash = |_: &FilePath| unreachable!();
-            let render = |_: &FilePath, _: &Document| unreachable!();
+            let render = Box::new(|_: &FilePath, _: &Document| unreachable!());
             History::open(root.path().into(), now(), 30, trash, render, gif::whole).unwrap()
         };
         let recorded = record(root.path(), |file, _| {

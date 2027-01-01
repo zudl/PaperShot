@@ -42,7 +42,7 @@ fn trim_drops_whole_frames_and_makes_the_first_retained_delta_complete() {
         &Stop::default(),
     )
     .unwrap();
-    let mut frames = decoder(&output, true).unwrap();
+    let mut frames = decoder(File::open(&output).unwrap(), true).unwrap();
     assert_eq!(frames.repeat(), Repeat::Infinite);
     for i in 0..4 {
         let next = frames.next_frame_info().unwrap().unwrap();

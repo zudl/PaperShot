@@ -32,7 +32,7 @@ pub fn open(
     command: impl Fn(&Host<Trim>, Command) + 'static,
     closed: impl Fn() + 'static,
 ) -> io::Result<Host<Trim>> {
-    let path = opened.item.source();
+    let path = opened.item.file.clone();
     let id = opened.item.meta.created_at;
     let size = opened.item.meta.size;
     let title = opened.item.name();
@@ -99,11 +99,11 @@ fn show(id: u64, picture: io::Result<Image>) {
 /// Without them the strip stays empty, and still cuts.
 fn show_strip(opened: Opened, id: u64) -> io::Result<()> {
     let work = move || {
-        let path = opened.item.source();
+        let path = &opened.item.file;
         let shrink = |image: &Image| canvas::shrink(image, THUMB).ok();
         let strip = match &opened.movie {
-            Some(_) => media::strip(&path, &opened.timeline),
-            None => gif::strip(&path, &opened.timeline, None, shrink),
+            Some(_) => media::strip(path, &opened.timeline),
+            None => gif::strip(path, &opened.timeline, None, shrink),
         };
         let strip = strip.unwrap_or_default();
         System.post(move || update(id, |surface| surface.show_strip(strip)));

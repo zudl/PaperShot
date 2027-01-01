@@ -6,7 +6,7 @@ use std::thread;
 
 use glib::{ControlFlow, Priority};
 use papershot_core::canvas::{Canvas, Image};
-use papershot_core::editor::trim;
+use papershot_core::editor::trim::{self, Range, Stop};
 use papershot_core::geometry::PixelSize;
 use papershot_core::history::writer::{self, Change, Shell, Writer};
 use papershot_core::history::{Hold, Item};
@@ -25,7 +25,7 @@ pub struct System;
 
 impl Shell for System {
     type Claim = Claim;
-    type Recording = trim::Opened<Arc<Movie>>;
+    type Movie = Arc<Movie>;
 
     fn decode(&self, file: &[u8]) -> io::Result<(Image, f64)> {
         canvas::decode(file)
@@ -71,8 +71,18 @@ impl Shell for System {
         media::whole(recording)
     }
 
-    fn open_recording(&self, item: Item, hold: Hold) -> io::Result<Self::Recording> {
+    fn open_recording(&self, item: Item, hold: Hold) -> io::Result<trim::Opened<Arc<Movie>>> {
         trim::Opened::read(item, hold, media::index)
+    }
+
+    fn cut(
+        recording: &trim::Opened<Arc<Movie>>,
+        movie: &Arc<Movie>,
+        to: &Path,
+        range: Range,
+        stop: &Stop,
+    ) -> io::Result<()> {
+        media::trim(&recording.item.file, to, range, movie, stop)
     }
 
     fn local_time(&self) -> String {

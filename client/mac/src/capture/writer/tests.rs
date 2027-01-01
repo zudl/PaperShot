@@ -1,5 +1,6 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use papershot_core::document::in_points;
 use papershot_core::editor::{self, Editor};
@@ -18,11 +19,11 @@ type Copied = (Arc<Vec<u8>>, Vec<u8>);
 
 /// The real one, but the clipboard is a cell and what is posted runs at once.
 #[derive(Clone, Default)]
-struct Here(Rc<RefCell<Option<Copied>>>);
+struct Here(Arc<Mutex<Option<Copied>>>);
 
 impl Shell for Here {
     type Claim = ();
-    type Recording = trim::Opened;
+    type Movie = trim::Samples;
 
     fn decode(&self, file: &[u8]) -> io::Result<(Image, f64)> {
         System.decode(file)
@@ -40,13 +41,17 @@ impl Shell for Here {
         System.render(size, paint)
     }
     fn copy(&self, (): (), image: &Image, scale: f64, png: Arc<Vec<u8>>, _: Change) -> Option<()> {
-        self.0.replace(Some((png, tiff(image.clone(), scale)?)));
+        let copied = (png, tiff(image.clone(), scale)?);
+        self.0.lock().unwrap().replace(copied);
         Some(())
     }
     fn recover(&self, _: &Path) -> io::Result<PixelSize> {
         unreachable!()
     }
     fn open_recording(&self, _: Item, _: Hold) -> io::Result<trim::Opened> {
+        unreachable!()
+    }
+    fn cut(_: &trim::Opened, _: &trim::Samples, _: &Path, _: Range, _: &Stop) -> io::Result<()> {
         unreachable!()
     }
     fn local_time(&self) -> String {
@@ -185,8 +190,12 @@ fn shows_secret(image: &Image) -> bool {
 }
 
 fn assert_no_secret(here: &Here, item: &Item, size: PixelSize) {
-    let (png, tiff) = here.0.take().expect("copied");
-    assert_eq!(*png, std::fs::read(&item.output).unwrap(), "history output");
+    let (png, tiff) = here.0.lock().unwrap().take().expect("copied");
+    assert_eq!(
+        *png,
+        std::fs::read(item.shown().unwrap()).unwrap(),
+        "history output"
+    );
     for (name, bytes) in [("PNG", png.to_vec()), ("TIFF", tiff)] {
         let image = decode(bytes);
         assert_eq!(image.size, size, "{name}");
@@ -247,7 +256,7 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
     let reference = capture(&mut reference, [236; 3], drawn.document);
     let read = |file: &Path| decode(std::fs::read(file).unwrap());
     assert!(
-        read(&item.output).pixels == read(&reference.output).pixels,
+        read(&item.shown().unwrap()).pixels == read(&reference.shown().unwrap()).pixels,
         "hidden pixels changed the output"
     );
 
@@ -291,7 +300,7 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
             document: document.clone(),
             copy: Some(()),
             copied: Default::default(),
-            hand_out: None,
+            hand_out: false,
             stored: Box::new(|_| {}),
         };
         let item = store_edit(&mut writer, edit);

@@ -49,7 +49,10 @@ fn entry(key: Key, linked: bool) -> Entry {
         kind: Kind::Screenshot,
         bytes: 1,
         undo: 0,
-        file: is_here.then(|| "one.png".into()),
+        item: is_here.then(|| Item {
+            file: "one.png".into(),
+            meta: Meta::new(0, PixelSize::default()),
+        }),
         link: linked.then(|| (link("current1"), String::new())),
         older: Vec::new(),
         ended: false,
@@ -304,11 +307,11 @@ fn a_drag_starts_only_with_what_is_selected_and_seen_then() {
     };
     let ready = |id: u64| {
         let mut meta = Meta::new(id, size);
-        (meta.rev, meta.output_rev) = (2, 2);
-        let output = PathBuf::from("one.png");
+        meta.rev = 2;
+        let file = PathBuf::from("one.png");
         UploadItem {
-            snapshot: output.clone(),
-            item: Item { output, meta },
+            file: file.clone(),
+            item: Item { file, meta },
             hold: Arc::default(),
         }
     };
@@ -400,17 +403,6 @@ fn a_list_that_changes_under_a_press_changes_only_what_is_gone() {
         [4],
         "the pressed one, not the one there now"
     );
-
-    // Not written yet: the drag waits for it.
-    let unwritten = Entry {
-        file: None,
-        ..local(4)
-    };
-    grid.replace(vec![unwritten, local(3)]);
-    down(&mut grid, at(0), PLAIN);
-    assert!(go(&mut grid, at(1)).is_empty());
-    grid.replace(list(&[4, 3]));
-    assert!(matches!(&go(&mut grid, at(2))[..], [Command::Drag(_, all)] if *all == [revision(4)]));
 }
 
 #[test]
@@ -642,7 +634,7 @@ fn a_list_without_the_newer_dates_is_read_and_shown_by_the_date_of_the_upload() 
         9,
         30,
         |_| Ok(()),
-        |_, _| Ok(Vec::new()),
+        Box::new(|_, _| Ok(Vec::new())),
         |_| Ok(PixelSize::default()),
     );
     let day = |_| (String::new(), String::new());
