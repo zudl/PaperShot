@@ -183,6 +183,23 @@ fn stored(effects: &[Effect<Command>]) -> Option<(usize, Option<Output>)> {
     })
 }
 
+pub(crate) fn assert_opens_without_a_store(editor: &mut Editor, item: &Item) {
+    let text = RecordingCanvas::default();
+    let view = View {
+        size: Size {
+            width: 800.0,
+            height: 500.0,
+        },
+        scale: 2.0,
+        dark: false,
+    };
+    for event in [Event::View(view), Event::Focus(true), Event::Wake] {
+        assert_eq!(stored(&editor.event(&event, &text)), None);
+        assert!(editor.waiting.is_none());
+    }
+    assert!(!item.directory().join("shared").exists());
+}
+
 #[test]
 fn a_redaction_invalidates_an_earlier_upload_before_the_editor_saves() {
     let mut test = Test::new();

@@ -111,7 +111,7 @@ cloud/list.json, cloud/<id>.jpg            `cloud::List`, small pictures
 - Trim: exported, synced off the writer with a `Hold`, in a file of its own. Reset: the original, new revision.
 - Only `core/history/writer` changes the rest, upload metadata too. Windows PNGs carry no scale.
 - `format` in `settings.json`: raised when an older app would lose something; higher: read only, told once. Caches, unreadable: empty.
-- Start: 0.8.2 layout converted (`history::convert`), index loaded, temp files swept. Without `meta.json`: rebuilt from the file (MP4 and GIF finished first). Damaged: not shown, left alone. Retention runs at start, on change, at captures; skips a `Hold`.
+- Start: `history::convert` keeps the current 1× Retina PNG of a plain 0.8.2 capture. Index loaded, temps swept. Missing `meta.json`: rebuilt (MP4 and GIF finished first). Damaged: left alone. Retention runs at start, on change, at captures; skips a `Hold`.
 
 ## Settings
 

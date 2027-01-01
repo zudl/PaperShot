@@ -581,6 +581,11 @@ fn a_retina_capture_is_stored_in_points() {
         let out = output_size.unwrap_or(item.meta.size);
         let copied = vec![out.width as u8, out.height as u8];
         assert_eq!(paste(), Board::Image(copied));
+        if output_size.is_none() {
+            let item = item.clone();
+            let (_, host) = test.window();
+            crate::editor::tests::assert_opens_without_a_store(&mut host.0.borrow_mut(), &item);
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 pub mod trim;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;

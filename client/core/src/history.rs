@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cloud::{List, Row};
-use crate::document::Document;
+use crate::document::{Document, in_points};
 use crate::editor::trim::Range;
 use crate::geometry::PixelSize;
 use crate::recorder;
@@ -53,6 +53,8 @@ pub struct Meta {
     /// Until `convert`: now the file itself has it.
     #[serde(default, skip_serializing)]
     name: Option<String>,
+    #[serde(default, rename = "outputRev", skip_serializing)]
+    legacy_output_rev: serde_json::Value,
 }
 
 impl Meta {
@@ -69,6 +71,7 @@ impl Meta {
             trim: None,
             keep: false,
             name: None,
+            legacy_output_rev: serde_json::Value::Null,
         }
     }
 
@@ -863,6 +866,7 @@ fn is_media(file: &Path) -> bool {
 /// readable `meta.json` nothing is touched: the marks are lost.
 fn convert(dir: &Path) -> io::Result<()> {
     let original = dir.join("original.png");
+    let retina_original = dir.join(".retina-original.tmp");
     let (mut file, mut old) = (None, Vec::new());
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -875,21 +879,47 @@ fn convert(dir: &Path) -> io::Result<()> {
             file = Some(path);
         }
     }
-    let meta = Meta::load(&dir.join(META));
+    let metadata = dir.join(META);
+    let meta = Meta::load(&metadata);
     if original.exists() {
-        let id = meta.as_ref().map_err(|error| error.kind())?.created_at;
-        let to = file.unwrap_or_else(|| dir.join(format!("{id}.png")));
-        put(&original, &to)?;
-        file = Some(to);
+        let meta = meta.as_ref().map_err(|error| error.kind())?;
+        let document = &meta.document;
+        if meta.legacy_output_rev.as_u64() == Some(meta.rev)
+            && meta.trim.is_none()
+            && document.annotations.is_empty()
+            && document.crop.is_none()
+            && let Some(size) = document.output_size
+            && Some(size) == in_points(meta.size, 2.0)
+            && let Some(output) = &file
+            && output.extension().is_some_and(|kind| kind == "png")
+            && png_size(output)? == Some(size)
+        {
+            // Until the metadata is saved, this name keeps the native file and records which PNG to keep.
+            put(&original, &retina_original)?;
+        } else {
+            let to = file.unwrap_or_else(|| dir.join(format!("{}.png", meta.created_at)));
+            put(&original, &to)?;
+            file = Some(to);
+        }
     }
     let (Ok(mut meta), Some(file)) = (meta, file) else {
         return Ok(());
     };
+    let retina_size = if retina_original.exists() {
+        meta.document.output_size.take()
+    } else {
+        None
+    };
+    if let Some(size) = retina_size {
+        meta.size = size;
+    }
     if let Some(name) = meta.name.take() {
         let item = Item { file, meta };
         let name = format!("{}.{}", item.name_for(&name), item.kind());
         put(&item.file, &item.file.with_file_name(name))?;
-        item.meta.save(&dir.join(META))?;
+        item.meta.save(&metadata)?;
+    } else if retina_size.is_some() {
+        meta.save(&metadata)?;
     }
     for path in old {
         if path.is_dir() {
@@ -998,7 +1028,9 @@ mod tests {
 
     use super::*;
     use crate::document::{Annotation, PALETTE, Shape, Style};
+    use crate::editor::{Editor, tests::assert_opens_without_a_store};
     use crate::geometry::Point;
+    use crate::keymap::{Keymap, Platform};
 
     thread_local! {
         /// The directory to copy after every write, and the copies.
@@ -1319,8 +1351,47 @@ mod tests {
         }
         write(&format!("5/{META}"), b"{");
 
+        let native = PixelSize {
+            width: 7,
+            height: 5,
+        };
+        let points = SIZE;
+        let mut original = png.to_vec();
+        original[16..20].copy_from_slice(&native.width.to_be_bytes());
+        original[20..24].copy_from_slice(&native.height.to_be_bytes());
+        let upload = Upload {
+            account: "a".into(),
+            server: "s".into(),
+            public_id: "retina".into(),
+            url: "https://example.test/m/retina".into(),
+            output_rev: 1,
+            expires_at: 20,
+        };
+        let mut retina = Meta {
+            captured_at: Some(5),
+            updated_at: Some(6),
+            rev: 1,
+            uploads: vec![upload.clone()],
+            ..Meta::new(7, native)
+        };
+        retina.document.output_size = Some(points);
+        let mut legacy = serde_json::to_value(&retina).unwrap();
+        legacy["outputRev"] = 1.into();
+        legacy["name"] = "Retina".into();
+        write("7/original.png", &original);
+        write("7/a.png", png);
+        write("7/meta.json", legacy.to_string().as_bytes());
+        retina.document = Document::default();
+        retina.size = points;
+
         let state = |root: &Root| -> Vec<_> {
             let mut history = root.open(1);
+            let item = history.find(7).unwrap();
+            assert_eq!(item.meta, retina);
+            assert_eq!(item.reusable_upload("a", "s", 1), Some(&upload));
+            assert_eq!(png_size(&item.file).unwrap(), Some(item.meta.size));
+            assert_eq!(item.shown().as_ref(), Some(&item.file));
+            assert!(!item.directory().join(SHARED).exists());
             let ids: Vec<_> = history
                 .items()
                 .iter()
@@ -1344,6 +1415,7 @@ mod tests {
             (file("2/a.mp4", Some(range)), None),
             (file("3/a- b.png", None), Some(png.to_vec())),
             (file("4/4.png", None), Some(rendered(1))),
+            (file("7/Retina.png", None), Some(png.to_vec())),
         ];
         let convert = || {
             root.open(1);
@@ -1352,6 +1424,19 @@ mod tests {
             assert_eq!(state(copy), expected, "after write {index}");
         });
         assert_eq!(state(&root), expected);
+        let history = root.open(1);
+        let item = history.find(7).unwrap();
+        let platform = Platform::Mac;
+        let image = crate::canvas::Image::new(points, vec![0; 24]);
+        let mut editor = Editor::new(
+            platform,
+            std::rc::Rc::new(Keymap::new(platform)),
+            image,
+            1.0,
+            item.clone(),
+            Default::default(),
+        );
+        assert_opens_without_a_store(&mut editor, item);
         for id in [5, 6] {
             let original = root.0.join(format!("{id}/original.png"));
             assert_eq!(fs::read(original).unwrap(), png, "left alone");
