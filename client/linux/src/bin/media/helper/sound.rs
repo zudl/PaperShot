@@ -63,8 +63,8 @@ struct Input {
     source: gst::Element,
     sink: AppSink,
     microphone: bool,
-    /// From `Mix::written` on.
-    frames: VecDeque<[i16; 2]>,
+    /// From `Mix::written` on, each with how much later it was captured than its place says.
+    frames: VecDeque<([i16; 2], i16)>,
     heard: Duration,
 }
 
@@ -134,16 +134,21 @@ impl Input {
     /// `at`: from the first of `frames`.
     fn place(&mut self, at: i64, samples: &[[u8; 4]]) {
         let next = self.frames.len() as i64;
-        let at = if at.abs_diff(next) > DRIFT { at } else { next };
+        let (at, late) = if at.abs_diff(next) > DRIFT {
+            (at, 0)
+        } else {
+            (next, (at - next) as i16)
+        };
         // From before the recording, or too late for it.
         let skipped = (next - at).max(0) as usize;
         if at > next {
-            self.frames.resize(at as usize, [0; 2]);
+            self.frames.resize(at as usize, Default::default());
         }
         let samples = samples.iter().skip(skipped);
-        self.frames.extend(
-            samples.map(|&[a, b, c, d]| [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])]),
-        );
+        self.frames.extend(samples.map(|&[a, b, c, d]| {
+            let sides = [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])];
+            (sides, late)
+        }));
     }
 }
 
@@ -155,8 +160,8 @@ pub struct Mix {
 }
 
 impl Mix {
-    /// `silent`: the system sound is missing from here on; the recording goes on.
-    pub fn open(settings: &Recording, silent: &dyn Fn()) -> io::Result<Self> {
+    /// `silent`: the system sound is missing from here on; the recording goes on. `None`: no sound.
+    pub fn open(settings: &Recording, silent: &dyn Fn()) -> io::Result<Option<Self>> {
         let mut inputs = Vec::new();
         if settings.system_sound {
             match Input::open("@DEFAULT_MONITOR@", false) {
@@ -172,22 +177,11 @@ impl Mix {
                 )
             })?);
         }
-        Ok(Self {
+        Ok((!inputs.is_empty()).then_some(Self {
             inputs,
-            ..Self::none()
-        })
-    }
-
-    pub fn none() -> Self {
-        Self {
-            inputs: Vec::new(),
             origin: ClockTime::ZERO,
             written: 0,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inputs.is_empty()
+        }))
     }
 
     pub fn caps() -> gst::Caps {
@@ -219,19 +213,26 @@ impl Mix {
         {
             return Err(io::Error::other(STOPPED));
         }
-        Ok(self.mix(until.min(now.saturating_sub(LATE))))
+        // The recording may end at `until`: what could be from after it waits.
+        let until = frames(until);
+        let to = frames(now.saturating_sub(LATE)).min(until.saturating_sub(DRIFT));
+        Ok(self.mix(to, until))
     }
 
-    /// The rest, once `take` has what was still on its way at the `end`.
-    pub fn finish(&mut self, end: Duration, since_end: Duration) -> Option<Option<gst::Buffer>> {
-        // A microphone that has just gone takes nothing with it.
-        let _ = self.receive(end, &|| {});
-        let left = frames(end).saturating_sub(self.written);
-        let whole = self
-            .inputs
-            .iter()
-            .all(|one| one.frames.len() as u64 >= left);
-        (whole || since_end >= LATE).then(|| self.mix(end))
+    /// The rest, with what was still on its way at the `end`.
+    pub fn finish(mut self, end: Duration) -> Option<gst::Buffer> {
+        let since = Instant::now();
+        let to = frames(end);
+        loop {
+            // A microphone that has just gone takes nothing with it.
+            let _ = self.receive(end, &|| {});
+            let left = to.saturating_sub(self.written);
+            let mut inputs = self.inputs.iter();
+            if inputs.all(|one| one.frames.len() as u64 >= left) || since.elapsed() >= LATE {
+                return self.mix(to, to);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn receive(&mut self, now: Duration, silent: &dyn Fn()) -> io::Result<()> {
@@ -250,16 +251,20 @@ impl Mix {
         result
     }
 
-    fn mix(&mut self, until: Duration) -> Option<gst::Buffer> {
-        let (from, to) = (self.written, frames(until));
+    /// Up to `to`, without what was captured from `end` on.
+    fn mix(&mut self, to: u64, end: u64) -> Option<gst::Buffer> {
+        let from = self.written;
         if to <= from {
             return None;
         }
         let mut bytes = Vec::with_capacity((to - from) as usize * 4);
-        for _ in from..to {
+        for at in from..to {
             let mut sum = [0_i32; 2];
             for input in &mut self.inputs {
-                let [left, right] = input.frames.pop_front().unwrap_or_default();
+                let ([left, right], late) = input.frames.pop_front().unwrap_or_default();
+                if at.saturating_add_signed(late.into()) >= end {
+                    continue;
+                }
                 sum = [sum[0] + i32::from(left), sum[1] + i32::from(right)];
             }
             for side in sum {
@@ -279,4 +284,36 @@ impl Mix {
 
 fn frames(time: Duration) -> u64 {
     (time.as_nanos() * u128::from(RATE) / u128::from(SECOND)) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sound_from_after_the_end_stays_out_also_when_it_was_moved_before_it() {
+        gst::init().unwrap();
+        let pipeline = Pipeline::parse("fakesrc name=device ! fakesink").unwrap();
+        let mut input = Input {
+            source: pipeline.element("device"),
+            sink: AppSink::builder().build(),
+            pipeline,
+            microphone: true,
+            frames: VecDeque::new(),
+            heard: Duration::ZERO,
+        };
+        input.place(0, &[[1, 0, 1, 0]; 960]);
+        // Captured from 1000 and 1440 on, written from 960 and 1200 on.
+        input.place(1000, &[[2, 0, 2, 0]; 240]);
+        input.place(1440, &[[3, 0, 3, 0]; 480]);
+        let mut mix = Mix {
+            inputs: vec![input],
+            origin: ClockTime::ZERO,
+            written: 0,
+        };
+        let written = mix.mix(1440, 1440).unwrap();
+        let written = written.map_readable().unwrap();
+        let count = |level| written.iter().filter(|byte| **byte == level).count();
+        assert_eq!([count(1), count(2), count(3)], [1920, 480, 0]);
+    }
 }

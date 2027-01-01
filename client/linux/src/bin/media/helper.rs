@@ -167,16 +167,16 @@ impl Pipeline {
 
     /// Until `what` or an error.
     fn wait(&self, what: gst::MessageType) -> io::Result<()> {
-        if let Some(error) = self.failure() {
-            return Err(error);
+        // Not `failure`: it drops every other message, and `what` may be there already.
+        if let Some(known) = &*self.1.borrow() {
+            return Err(io::Error::other(known.clone()));
         }
         let bus = self.0.bus().expect("a pipeline has one");
         let ends = [what, gst::MessageType::Error];
         match bus.timed_pop_filtered(gst::ClockTime::NONE, &ends) {
-            Some(message) if message.type_() == gst::MessageType::Error => {
-                Err(io::Error::other(told(&message)))
-            }
-            _ => Ok(()),
+            Some(message) if message.type_() == what => Ok(()),
+            Some(message) => Err(io::Error::other(told(&message))),
+            None => Err(io::Error::other("GStreamer failed.")),
         }
     }
 }
@@ -198,4 +198,26 @@ fn told(message: &gst::Message) -> String {
 fn path(file: &Path) -> io::Result<&str> {
     let path = file.to_str();
     path.ok_or_else(|| io::Error::other("The name of the folder is not in UTF-8."))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn an_end_that_comes_before_the_wait_is_not_lost() {
+        gst::init().unwrap();
+        let pipeline = Pipeline::parse("fakesrc num-buffers=1 ! fakesink").unwrap();
+        pipeline
+            .0
+            .bus()
+            .unwrap()
+            .post(gst::message::Eos::new())
+            .unwrap();
+        let (done, waited) = channel();
+        thread::spawn(move || done.send(pipeline.wait(gst::MessageType::Eos).is_ok()));
+        assert_eq!(waited.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
 }

@@ -10,7 +10,7 @@ use papershot_core::geometry::{PixelRect, PixelSize};
 use papershot_core::recorder::{MIN_SIDE, Plan};
 use papershot_core::settings::Recording;
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::GraphicsCaptureItem;
+use windows::Graphics::Capture::{Direct3D11CaptureFrame, GraphicsCaptureItem};
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -209,7 +209,8 @@ impl Frames {
         let ready = capture.ready.recv_timeout(Duration::from_secs(2));
         ready.map_err(Error::other)?;
         self.capture = Some(capture);
-        if self.update()? {
+        let frame = self.capture()?;
+        if self.update(frame, Instant::now())? {
             Ok(())
         } else {
             Err(Error::other("No initial capture frame"))
@@ -217,22 +218,25 @@ impl Frames {
     }
 
     /// `true`: the picture has changed.
-    pub fn update(&mut self) -> Result<bool> {
-        let fresh = self.receive()?;
+    pub fn update(&mut self, frame: Option<Direct3D11CaptureFrame>, now: Instant) -> Result<bool> {
+        let fresh = frame.is_some();
+        if let Some(frame) = frame {
+            self.copy(frame)?;
+        }
         let Some(clicks) = &mut self.clicks else {
             return Ok(fresh);
         };
         clicks
-            .draw(&self.context, &self.texture, fresh)
+            .draw(&self.context, &self.texture, fresh, now)
             .map_err(Error::other)
     }
 
-    fn receive(&mut self) -> Result<bool> {
+    pub fn capture(&self) -> Result<Option<Direct3D11CaptureFrame>> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::other("Recording display disconnected"));
         }
         let Some(capture) = &self.capture else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut latest = None;
         for _ in 0..2 {
@@ -243,9 +247,10 @@ impl Frames {
             };
             latest = Some(frame);
         }
-        let Some(frame) = latest else {
-            return Ok(false);
-        };
+        Ok(latest)
+    }
+
+    fn copy(&self, frame: Direct3D11CaptureFrame) -> Result<()> {
         let size = frame.ContentSize().map_err(Error::other)?;
         if size.Width != self.display_size.Width || size.Height != self.display_size.Height {
             return Err(Error::other("Recording display changed size"));
@@ -270,8 +275,7 @@ impl Frames {
             self.context
                 .CopySubresourceRegion(to, 0, 0, 0, 0, &surface, 0, Some(&self.crop));
         }
-        frame.Close().map_err(Error::other)?;
-        Ok(true)
+        frame.Close().map_err(Error::other)
     }
 
     pub fn image(&mut self) -> Result<&Image> {
@@ -321,12 +325,6 @@ pub(crate) struct Press {
 }
 
 pub(crate) type Pressed = Arc<Mutex<Option<Press>>>;
-
-impl Press {
-    fn shows(&self) -> bool {
-        self.held || self.since.elapsed() < CLICK
-    }
-}
 
 /// Marks where a mouse button is pressed. The system draws no such marks, and sends no picture for
 /// a click on a still screen.
@@ -388,12 +386,15 @@ impl Clicks {
         context: &ID3D11DeviceContext,
         picture: &ID3D11Texture2D,
         fresh: bool,
+        now: Instant,
     ) -> windows::core::Result<bool> {
         let press = *self.press.lock().unwrap();
-        let mark = press.filter(Press::shows).map(|press| Vector2 {
-            x: (press.at.x - self.origin.x) as f32,
-            y: (press.at.y - self.origin.y) as f32,
-        });
+        let mark = press
+            .filter(|press| press.since <= now && (press.held || now - press.since < CLICK))
+            .map(|press| Vector2 {
+                x: (press.at.x - self.origin.x) as f32,
+                y: (press.at.y - self.origin.y) as f32,
+            });
         if !fresh && mark == self.shown {
             return Ok(false);
         }

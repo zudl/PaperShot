@@ -277,11 +277,17 @@ pub fn take(
     let (Some(output), Some((picture, last)), false) = (take.output, take.last, discard) else {
         return why.map_or(Ok(None), Err);
     };
+    let mic_missing = matches!(&output, Output::Movie(movie) if movie
+        .tracks
+        .iter()
+        .any(|track| track.voice == Voice::Microphone && track.format.is_none()));
     let failed = output.finish(&picture, at.max(last + 0.001)).err();
     let gif = settings.format == Format::Gif;
     Ok(Some(Taken {
         finished: (gif && failed.is_none()).then_some(plan.size),
-        why: why.or(failed),
+        why: why
+            .or(failed)
+            .or_else(|| mic_missing.then(|| "No microphone audio was recorded.".into())),
     }))
 }
 
@@ -361,11 +367,7 @@ impl<Started: FnOnce()> Take<'_, Started> {
                 output.picture(picture, time)?;
                 *at = time;
             }
-            if let Err(missing) = output.advance(time, held)? {
-                // Not what the user asked for: nothing of it is kept.
-                self.last = None;
-                return Err(missing);
-            }
+            output.advance(time, held)?;
         }
         Ok(None)
     }
@@ -442,15 +444,12 @@ impl Output {
         }
     }
 
-    /// Puts everything until `at` into the file, whatever came. The inner error: a microphone that
-    /// never delivered.
     /// `held`: a GIF cannot be cut back to there later.
-    fn advance(&mut self, at: f64, held: Option<f64>) -> Result<Result<(), String>, String> {
+    fn advance(&mut self, at: f64, held: Option<f64>) -> Result<(), String> {
         match self {
             Self::Movie(movie) => movie.advance(at),
             Self::Gif(gif) => gif
                 .advance(duration(held.map_or(at, |held| held.min(at))))
-                .map(Ok)
                 .map_err(|error| error.to_string()),
         }
     }
@@ -679,25 +678,16 @@ impl Movie {
         Ok(())
     }
 
-    fn advance(&mut self, at: f64) -> Result<Result<(), String>, String> {
+    fn advance(&mut self, at: f64) -> Result<(), String> {
         for track in &mut self.tracks {
-            let lost = at - track.heard >= LOST_SOUND;
-            if track.format.is_none() {
-                if !lost {
-                    continue;
-                }
-                return Ok(Err(
-                    "The microphone is not sending audio. Turn it off or choose another.".into(),
-                ));
-            }
-            if lost && track.voice == Voice::Microphone {
+            if track.voice == Voice::Microphone && at - track.heard >= LOST_SOUND {
                 return Err("The microphone stopped.".into());
             }
             if at - track.until > LATE + SILENCE {
                 track.silence(&self.writer, at - LATE)?;
             }
         }
-        Ok(Ok(()))
+        Ok(())
     }
 
     fn finish(self, picture: &CVPixelBuffer, end: f64) -> Result<(), String> {

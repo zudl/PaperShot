@@ -2,6 +2,8 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use papershot_core::recorder::mp4::header;
+
 pub(super) fn relocate(input: &Path, output: File) -> io::Result<()> {
     let mut input = BufReader::new(File::open(input)?);
     let length = input.get_ref().metadata()?.len();
@@ -67,36 +69,6 @@ fn copy(
         return Err(invalid());
     }
     Ok(())
-}
-
-pub(super) struct Atom {
-    pub tag: [u8; 4],
-    pub size: u64,
-    header_size: usize,
-}
-
-pub(super) fn header(reader: &mut impl Read, remaining: u64) -> io::Result<Atom> {
-    let mut prefix = [0; 8];
-    reader.read_exact(&mut prefix)?;
-    let mut header_size = 8;
-    let size = match u32::from_be_bytes(prefix[..4].try_into().unwrap()) {
-        0 => remaining,
-        1 => {
-            let mut extended = [0; 8];
-            reader.read_exact(&mut extended)?;
-            header_size = 16;
-            u64::from_be_bytes(extended)
-        }
-        size => u64::from(size),
-    };
-    if size < header_size as u64 || size > remaining {
-        return Err(invalid());
-    }
-    Ok(Atom {
-        tag: prefix[4..].try_into().unwrap(),
-        size,
-        header_size,
-    })
 }
 
 fn adjust_offsets(

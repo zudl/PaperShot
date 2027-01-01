@@ -105,18 +105,25 @@ pub(crate) enum Command {
 
 /// Until a menu or a dialog that closed is gone from the screen.
 pub(crate) const FADE: Duration = Duration::from_millis(300);
+const HOLD_LIMIT: Duration = Duration::from_secs(60);
 
 /// Since when the pictures wait, the user may be ending the recording, and when that is over.
 #[derive(Clone, Default)]
 pub(crate) struct Held(Arc<Mutex<(Option<Instant>, Option<Instant>)>>);
 
 impl Held {
-    fn since(&self) -> Option<Instant> {
-        let mut held = self.0.lock().unwrap();
-        if held.1.is_some_and(|over| over <= Instant::now()) {
-            *held = (None, None);
-        }
-        held.0
+    fn snapshot(&self) -> (Instant, Option<Instant>) {
+        let held = self.0.lock().unwrap();
+        let now = Instant::now();
+        (now, Self::since(*held, now))
+    }
+
+    fn since(held: (Option<Instant>, Option<Instant>), now: Instant) -> Option<Instant> {
+        held.0.filter(|_| held.1.is_none_or(|over| now < over))
+    }
+
+    fn cutoff(since: Option<Instant>, now: Instant) -> Option<Instant> {
+        since.filter(|since| now - *since < HOLD_LIMIT)
     }
 }
 
@@ -125,19 +132,21 @@ pub(crate) struct Handle(Sender<Command>, pub Held);
 
 impl Handle {
     pub fn stop(&self) {
-        let at = self.1.since().unwrap_or_else(Instant::now);
+        let held = self.1.0.lock().unwrap();
+        let now = Instant::now();
+        let at = Held::cutoff(Held::since(*held, now), now).unwrap_or(now);
         let _ = self.0.send(Command::Stop(at));
     }
 
     /// Between `true` and `false` the picture stands still, and an end is one of the beginning.
     pub fn hold(&self, on: bool) {
-        self.1.since();
         let mut held = self.1.0.lock().unwrap();
+        let now = Instant::now();
+        let since = Held::since(*held, now);
         if on {
-            held.0.get_or_insert_with(Instant::now);
-            held.1 = None;
-        } else if held.0.is_some() {
-            held.1 = Some(Instant::now() + FADE);
+            *held = (Some(since.unwrap_or(now)), None);
+        } else if since.is_some() {
+            held.1 = Some(now + FADE);
         }
     }
 
@@ -153,50 +162,93 @@ fn run(
     start: Instant,
     fps: u64,
 ) -> (End, Duration) {
-    let mut index = 0;
+    let tick = |index| Duration::from_nanos(index * 1_000_000_000 / fps);
     let suspended = sleep_ticks();
     let gif = matches!(output, Output::Gif(..));
-    let limit = gif.then_some(GIF_LIMIT.as_secs() * fps);
-    loop {
-        let at = Duration::from_nanos(index * 1_000_000_000 / fps);
-        if let Some(end) = stopped(commands.try_recv(), start, at) {
-            return end;
+    let mut index = 0;
+    let mut written = if gif { tick(1) } else { Duration::ZERO };
+    let (mut end, mut duration) = loop {
+        let waited = commands.recv_timeout(tick(index).saturating_sub(start.elapsed()));
+        let (mut now, since) = held.snapshot();
+        let mut cutoff = Held::cutoff(since, now);
+        let mut safe_end = cutoff.unwrap_or(now).saturating_duration_since(start);
+        let command = waited.or_else(|error| match error {
+            RecvTimeoutError::Disconnected => Err(TryRecvError::Disconnected),
+            RecvTimeoutError::Timeout => commands.try_recv(),
+        });
+        if let Some(end) = stopped(command, start, safe_end) {
+            break end;
         }
         if sleep_ticks().saturating_sub(suspended) > 1_000_000 {
-            return (
+            break (
                 End::Interrupted(Error::other("Computer slept during recording")),
-                at,
+                if gif { written } else { written.min(safe_end) },
             );
         }
-        let clock_tick = (start.elapsed().as_nanos() * u128::from(fps) / 1_000_000_000) as u64;
+        let clock_tick = ((now - start).as_nanos() * u128::from(fps) / 1_000_000_000) as u64;
         let refresh;
-        (index, refresh) = capture_tick(gif, index, clock_tick);
-        if limit.is_some_and(|limit| index >= limit) {
-            return (End::GifLimit, GIF_LIMIT);
+        (index, refresh) = capture_tick(gif || cutoff.is_some(), index, clock_tick);
+        let at = tick(index);
+        let next = tick(index + 1);
+        if cutoff.is_none() && gif && at >= GIF_LIMIT {
+            break (End::GifLimit, GIF_LIMIT);
         }
-        let at = Duration::from_nanos(index * 1_000_000_000 / fps);
-        let next = Duration::from_nanos((index + 1) * 1_000_000_000 / fps);
-        let changed = if refresh && held.since().is_none() {
-            frames.update()
+        let captured = if refresh && since.is_none() {
+            let frame = frames.capture();
+            let since;
+            (now, since) = held.snapshot();
+            cutoff = Held::cutoff(since, now);
+            safe_end = cutoff.unwrap_or(now).saturating_duration_since(start);
+            if let Some(end) = stopped(commands.try_recv(), start, safe_end) {
+                break end;
+            }
+            since.is_none().then_some(frame)
         } else {
-            Ok(false)
+            None
         };
-        if let Some(end) = stopped(commands.try_recv(), start, at) {
-            return end;
-        }
-        if let Err(error) = changed.and_then(|changed| output.frame(frames, changed, at, next)) {
-            return (frame_failure(commands, error), at);
+        let elapsed = now - start;
+        let write = || {
+            if let Output::Mp4(mp4) = output {
+                if cutoff.is_some() {
+                    return mp4.sound(elapsed, safe_end);
+                }
+                if written < at {
+                    // The first held picture may still exist only in the capture texture.
+                    mp4.frame(frames, false, written, at)?;
+                    written = at;
+                }
+            }
+            if cutoff.is_some() {
+                return Ok(());
+            }
+            let changed = if let Some(frame) = captured {
+                frames.update(frame?, now)?
+            } else {
+                false
+            };
+            output.frame(frames, changed, at, next)?;
+            written = next;
+            if let Output::Mp4(mp4) = output {
+                mp4.sound(elapsed, at)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = write() {
+            let end = if gif { written } else { written.min(safe_end) };
+            break (frame_failure(commands, error), end);
         }
         index += 1;
-        match commands.recv_timeout(next.saturating_sub(start.elapsed())) {
-            Ok(Command::Discard) => return (End::Discarded, next),
-            Ok(Command::Stop(time)) => return (End::Stopped, (time - start).min(next)),
-            Err(RecvTimeoutError::Disconnected) => {
-                return (End::Stopped, start.elapsed().min(next));
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-        }
+    };
+    if gif {
+        duration = duration.min(GIF_LIMIT);
+    } else if matches!(end, End::Stopped)
+        && let Output::Mp4(mp4) = output
+        && written < duration
+        && let Err(error) = mp4.frame(frames, false, written, duration)
+    {
+        (end, duration) = (End::Interrupted(error), written);
     }
+    (end, duration)
 }
 
 fn sleep_ticks() -> u64 {
@@ -206,8 +258,8 @@ fn sleep_ticks() -> u64 {
     }
 }
 
-fn capture_tick(gif: bool, index: u64, clock_tick: u64) -> (u64, bool) {
-    if gif {
+fn capture_tick(skip: bool, index: u64, clock_tick: u64) -> (u64, bool) {
+    if skip {
         let index = index.max(clock_tick);
         (index, index != 0)
     } else {
@@ -226,12 +278,12 @@ fn frame_failure(commands: &Receiver<Command>, error: Error) -> End {
 fn stopped(
     command: std::result::Result<Command, TryRecvError>,
     start: Instant,
-    end: Duration,
+    fallback: Duration,
 ) -> Option<(End, Duration)> {
     match command {
-        Ok(Command::Discard) => Some((End::Discarded, end)),
-        Ok(Command::Stop(time)) => Some((End::Stopped, (time - start).min(end))),
-        Err(TryRecvError::Disconnected) => Some((End::Stopped, start.elapsed().min(end))),
+        Ok(Command::Discard) => Some((End::Discarded, Duration::ZERO)),
+        Ok(Command::Stop(time)) => Some((End::Stopped, time.saturating_duration_since(start))),
+        Err(TryRecvError::Disconnected) => Some((End::Stopped, fallback)),
         Err(TryRecvError::Empty) => None,
     }
 }

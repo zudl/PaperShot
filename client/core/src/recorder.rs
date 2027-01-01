@@ -1,6 +1,7 @@
 //! A recording from the chosen area to the order for the history, and the bar beside it.
 
 pub mod area;
+pub mod mp4;
 
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};

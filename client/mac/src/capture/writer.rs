@@ -62,9 +62,12 @@ impl Shell for System {
         png: Arc<Vec<u8>>,
         change: Change,
     ) -> Option<()> {
-        let tiff = tiff(image.clone(), scale)?;
-        DispatchQueue::main().exec_async(move || {
-            match claim.image_change(&NSData::with_bytes(&png), &NSData::from_vec(tiff)) {
+        let tiff = tiff(image.clone(), scale);
+        self.post(move || {
+            let copied = tiff.ok_or(()).and_then(|tiff| {
+                claim.image_change(&NSData::with_bytes(&png), &NSData::from_vec(tiff))
+            });
+            match copied {
                 Ok(Some(value)) => {
                     let _ = change.set(value);
                 }

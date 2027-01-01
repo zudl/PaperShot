@@ -1,5 +1,4 @@
-use std::fs::File;
-use std::io::{self, BufReader, ErrorKind, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,12 +7,12 @@ use papershot_core::editor::trim::{Range, Timeline};
 use papershot_core::geometry::PixelSize;
 use papershot_core::gif;
 use papershot_core::recorder::Encoding;
+use papershot_core::recorder::mp4::drop_cut_fragment;
 use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface};
 
-use super::fast_start::header;
 pub(crate) use super::{MediaFoundation, attributes, stream};
 use super::{
     VIDEO, encoded_type, native_types, read_tracks, reader, remux, video_type, write_indexed,
@@ -48,45 +47,6 @@ pub fn whole(path: &Path) -> io::Result<PixelSize> {
         frame_size(&video)
     });
     size.map_err(io::Error::other)
-}
-
-/// `false`: the file has no fragments, it was finished.
-fn drop_cut_fragment(path: &Path) -> io::Result<bool> {
-    let file = File::options().read(true).write(true).open(path)?;
-    let length = file.metadata()?.len();
-    let mut input = BufReader::new(&file);
-    let (mut position, mut end) = (0, 0);
-    let (mut movie, mut fragment) = (false, false);
-    while position < length {
-        input.seek(SeekFrom::Start(position))?;
-        let atom = match header(&mut input, length - position) {
-            Ok(atom) => atom,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::InvalidData | ErrorKind::UnexpectedEof
-                ) =>
-            {
-                break;
-            }
-            Err(error) => return Err(error),
-        };
-        position += atom.size;
-        match &atom.tag {
-            b"moov" => movie = true,
-            b"moof" => fragment = true,
-            b"mdat" => end = position,
-            _ => {}
-        }
-    }
-    if !movie || end == 0 {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    if fragment && end < length {
-        file.set_len(end)?;
-        file.sync_all()?;
-    }
-    Ok(fragment)
 }
 
 fn frame_size(kind: &IMFMediaType) -> windows::core::Result<PixelSize> {
@@ -357,36 +317,6 @@ mod tests {
         let directory = std::env::temp_dir().join(name);
         fs::create_dir(&directory).unwrap();
         directory
-    }
-
-    fn atom(tag: &[u8; 4], length: usize) -> Vec<u8> {
-        let mut bytes = (length as u32).to_be_bytes().to_vec();
-        bytes.extend_from_slice(tag);
-        bytes.resize(length, 0);
-        bytes
-    }
-
-    #[test]
-    fn a_kill_costs_only_the_fragment_it_cut_and_an_empty_file_says_so() {
-        let directory = directory("fragments");
-        let file = directory.join("a.mp4");
-        let [start, head, data] = [(b"moov", 16), (b"moof", 24), (b"mdat", 32)];
-        let part = |(tag, length): (&[u8; 4], usize)| atom(tag, length);
-        let after = |parts: &[&[u8]]| {
-            fs::write(&file, parts.concat()).unwrap();
-            let found = drop_cut_fragment(&file).map_err(|error| error.kind());
-            (found, fs::metadata(&file).unwrap().len())
-        };
-        let [start, head, data] = [part(start), part(head), part(data)];
-        let cut = after(&[&start, &head, &data, &head, &data[..20]]);
-        let whole = after(&[&start, &head, &data]);
-        let finished = after(&[&start, &data]);
-        let empty = after(&[&start, &head, &data[..20]]);
-        fs::remove_dir_all(&directory).unwrap();
-        assert_eq!(cut, (Ok(true), 72));
-        assert_eq!(whole, (Ok(true), 72));
-        assert_eq!(finished, (Ok(false), 48));
-        assert_eq!(empty.0, Err(ErrorKind::InvalidData));
     }
 
     /// Every picture is one grey, lighter than the one before.

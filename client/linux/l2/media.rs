@@ -291,6 +291,21 @@ mod bed {
             format: Format::Gif,
             ..Recording::default()
         };
+        let absent = Recording {
+            microphone: Some("absent".into()),
+            ..Recording::default()
+        };
+        let early = |settings, first: fn(&Handle), started: fn(&Handle)| {
+            let (handle, orders) = media::control();
+            first(&handle);
+            let (late, started) = (file("late"), || started(&handle));
+            media::record(cast(node), AREA, settings, &late, orders, &started, &|| {})
+        };
+        // A helper would fail without the microphone.
+        let discarded = early(&absent, Handle::discard, |_| {});
+        assert!(discarded.unwrap().is_none(), "opened after the end");
+        let held = early(&sound, |handle| handle.hold(true), Handle::stop);
+        assert!(held.unwrap().is_none(), "held before the first picture");
         let shows = level.clone();
         let taken = record(node, &settings, &gif, move |handle| {
             for grey in 0..20 {
@@ -313,10 +328,6 @@ mod bed {
         );
         let microphone = Recording {
             microphone: Some(found[0].0.clone()),
-            ..Recording::default()
-        };
-        let absent = Recording {
-            microphone: Some("absent".into()),
             ..Recording::default()
         };
         let refused = record(node, &absent, &file("absent.mp4"), |_| {}).err();

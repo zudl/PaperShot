@@ -1,7 +1,7 @@
 //! Writes and reads MP4: H.264 without reordered pictures, and one track of AAC.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
@@ -14,6 +14,7 @@ use gstreamer_app::{AppSink, AppSrc};
 use gstreamer_video::{DownstreamForceKeyUnitEvent, VideoInfo};
 use papershot_core::editor::trim::{Range, SECOND};
 use papershot_core::geometry::PixelSize;
+use papershot_core::recorder::mp4::drop_cut_fragment;
 use papershot_core::recorder::{Encoding, WHOLE_AFTER};
 use papershot_linux::media::wire::Answer;
 
@@ -521,72 +522,4 @@ pub fn whole(file: &Path) -> io::Result<PixelSize> {
         let _ = fs::remove_file(temp);
     }
     done
-}
-
-/// `false`: the file has no fragments, it was finished.
-fn drop_cut_fragment(path: &Path) -> io::Result<bool> {
-    let mut file = File::options().read(true).write(true).open(path)?;
-    let length = file.metadata()?.len();
-    let (mut at, mut end) = (0, 0);
-    let (mut movie, mut fragments) = (false, false);
-    while at + 16 <= length {
-        let mut header = [0; 16];
-        file.seek(SeekFrom::Start(at))?;
-        file.read_exact(&mut header)?;
-        let size = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
-            // Up to the end of the file.
-            0 => length - at,
-            1 => u64::from_be_bytes(header[8..].try_into().unwrap()),
-            size => size.into(),
-        };
-        let next = at.saturating_add(size);
-        if size < 8 || next > length {
-            break;
-        }
-        at = next;
-        match &header[4..8] {
-            b"moov" => movie = true,
-            b"moof" => fragments = true,
-            b"mdat" => end = at,
-            _ => {}
-        }
-    }
-    if !movie || end == 0 {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    if fragments && end < length {
-        file.set_len(end)?;
-        file.sync_all()?;
-    }
-    Ok(fragments)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_kill_costs_only_the_fragment_it_cut_and_an_empty_file_says_so() {
-        let file = std::env::temp_dir().join(format!("shot-fragments-{}.mp4", std::process::id()));
-        let atom = |tag: &[u8; 4], length: usize| {
-            let mut bytes = (length as u32).to_be_bytes().to_vec();
-            bytes.extend_from_slice(tag);
-            bytes.resize(length, 0);
-            bytes
-        };
-        let after = |parts: &[&[u8]]| {
-            fs::write(&file, parts.concat()).unwrap();
-            let found = drop_cut_fragment(&file).map_err(|error| error.kind());
-            (found, fs::metadata(&file).unwrap().len())
-        };
-        let [start, head, data] =
-            [(b"moov", 16), (b"moof", 24), (b"mdat", 32)].map(|(tag, length)| atom(tag, length));
-        let cut = after(&[&start, &head, &data, &head, &data[..20]]);
-        let finished = after(&[&start, &data]);
-        let empty = after(&[&start, &head, &data[..20]]);
-        fs::remove_file(&file).unwrap();
-        assert_eq!(cut, (Ok(true), 72));
-        assert_eq!(finished, (Ok(false), 48));
-        assert_eq!(empty.0, Err(ErrorKind::InvalidData));
-    }
 }

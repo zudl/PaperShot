@@ -1,10 +1,8 @@
-use std::ffi::c_void;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::ptr::{NonNull, null, null_mut};
 use std::thread;
 
-use objc2_core_media::CMSampleTimingInfo;
+use objc2_core_media::{CMSampleTimingInfo, CMVideoFormatDescriptionCreateForImageBuffer};
 use objc2_core_video::{CVPixelBufferCreate, kCVPixelFormatType_32BGRA};
 use objc2_foundation::ns_string;
 use papershot_core::editor::trim::THUMBS;
@@ -13,76 +11,6 @@ use papershot_core::gif;
 
 use super::*;
 use crate::trim::video;
-
-#[repr(C)]
-struct Pcm {
-    rate: f64,
-    format: u32,
-    flags: u32,
-    bytes_per_packet: u32,
-    frames_per_packet: u32,
-    bytes_per_frame: u32,
-    channels: u32,
-    bits: u32,
-    reserved: u32,
-}
-
-#[link(name = "CoreMedia", kind = "framework")]
-unsafe extern "C" {
-    fn CMAudioFormatDescriptionCreate(
-        allocator: *const c_void,
-        format: *const Pcm,
-        layout_size: usize,
-        layout: *const c_void,
-        cookie_size: usize,
-        cookie: *const c_void,
-        extensions: *const c_void,
-        out: *mut *mut c_void,
-    ) -> i32;
-    fn CMVideoFormatDescriptionCreateForImageBuffer(
-        allocator: *const c_void,
-        image: *const CVPixelBuffer,
-        out: *mut *mut c_void,
-    ) -> i32;
-    fn CMSampleBufferCreateReadyWithImageBuffer(
-        allocator: *const c_void,
-        image: *const CVPixelBuffer,
-        format: *mut c_void,
-        timing: *const CMSampleTimingInfo,
-        out: *mut *mut CMSampleBuffer,
-    ) -> i32;
-    fn CMBlockBufferCreateWithMemoryBlock(
-        allocator: *const c_void,
-        memory: *mut c_void,
-        length: usize,
-        block_allocator: *const c_void,
-        source: *const c_void,
-        offset: usize,
-        data_length: usize,
-        flags: u32,
-        out: *mut *mut c_void,
-    ) -> i32;
-    fn CMBlockBufferReplaceDataBytes(
-        bytes: *const c_void,
-        block: *mut c_void,
-        offset: usize,
-        length: usize,
-    ) -> i32;
-    fn CMAudioSampleBufferCreateReadyWithPacketDescriptions(
-        allocator: *const c_void,
-        block: *mut c_void,
-        format: *mut c_void,
-        samples: isize,
-        at: CMTime,
-        packets: *const c_void,
-        out: *mut *mut CMSampleBuffer,
-    ) -> i32;
-    fn CFRelease(object: *mut c_void);
-}
-
-unsafe fn owned(sample: *mut CMSampleBuffer) -> Sample {
-    Sample(unsafe { CFRetained::from_raw(NonNull::new(sample).unwrap()) })
-}
 
 /// Grey with a bar that moves by a pixel per frame; white where the sound is.
 fn picture(size: PixelSize, index: u32, white: bool, at: f64) -> Sample {
@@ -112,17 +40,29 @@ fn picture(size: PixelSize, index: u32, white: bool, at: f64) -> Sample {
             }
         }
         CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0));
-        let mut format = null_mut();
-        CMVideoFormatDescriptionCreateForImageBuffer(null(), &*buffer, &mut format);
+        let mut format = null();
+        assert_eq!(
+            CMVideoFormatDescriptionCreateForImageBuffer(None, &buffer, NonNull::from(&mut format)),
+            0
+        );
+        let format = CFRetained::from_raw(NonNull::new(format.cast_mut()).unwrap());
         let timing = CMSampleTimingInfo {
             duration: time(1.0 / 60.0),
             presentationTimeStamp: time(at),
             decodeTimeStamp: objc2_core_media::kCMTimeInvalid,
         };
         let mut sample = null_mut();
-        CMSampleBufferCreateReadyWithImageBuffer(null(), &*buffer, format, &timing, &mut sample);
-        CFRelease(format);
-        owned(sample)
+        assert_eq!(
+            CMSampleBuffer::create_ready_with_image_buffer(
+                None,
+                &buffer,
+                &format,
+                NonNull::from(&timing),
+                NonNull::from(&mut sample),
+            ),
+            0
+        );
+        Sample(CFRetained::from_raw(NonNull::new(sample).unwrap()))
     }
 }
 
@@ -141,69 +81,47 @@ fn laid_out(
     wave: impl Fn(usize) -> f32,
 ) -> Sample {
     let count = channels as usize;
-    let samples: Vec<f32> = if apart {
-        (0..length * count)
-            .map(|index| wave(index % length))
-            .collect()
-    } else {
-        (0..length * count)
-            .map(|index| wave(index / count))
-            .collect()
-    };
+    let bytes: Vec<u8> = (0..length * count)
+        .flat_map(|index| {
+            let frame = if apart { index % length } else { index / count };
+            wave(frame).to_ne_bytes()
+        })
+        .collect();
     let frame = if apart { 4 } else { 4 * channels };
-    let bytes = samples.len() * 4;
-    let format = Pcm {
-        rate: rate.into(),
-        format: u32::from_be_bytes(*b"lpcm"),
-        flags: 1 | 8 | if apart { 32 } else { 0 },
-        bytes_per_packet: frame,
-        frames_per_packet: 1,
-        bytes_per_frame: frame,
-        channels,
-        bits: 32,
-        reserved: 0,
+    let pcm = AudioStreamBasicDescription {
+        mSampleRate: rate.into(),
+        mFormatID: u32::from_be_bytes(*b"lpcm"),
+        mFormatFlags: kAudioFormatFlagsNativeFloatPacked
+            | if apart {
+                kAudioFormatFlagIsNonInterleaved
+            } else {
+                0
+            },
+        mBytesPerPacket: frame,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: frame,
+        mChannelsPerFrame: channels,
+        mBitsPerChannel: 32,
+        mReserved: 0,
     };
-    unsafe {
-        let (mut description, mut block, mut sample) = (null_mut(), null_mut(), null_mut());
+    let mut format = null();
+    let format = unsafe {
         assert_eq!(
             CMAudioFormatDescriptionCreate(
-                null(),
-                &format,
+                None,
+                NonNull::from(&pcm),
                 0,
                 null(),
                 0,
                 null(),
-                null(),
-                &mut description
+                None,
+                NonNull::from(&mut format),
             ),
             0
         );
-        const NOW: u32 = 1;
-        CMBlockBufferCreateWithMemoryBlock(
-            null(),
-            null_mut(),
-            bytes,
-            null(),
-            null(),
-            0,
-            bytes,
-            NOW,
-            &mut block,
-        );
-        CMBlockBufferReplaceDataBytes(samples.as_ptr().cast(), block, 0, bytes);
-        CMAudioSampleBufferCreateReadyWithPacketDescriptions(
-            null(),
-            block,
-            description,
-            length as isize,
-            time(at),
-            null(),
-            &mut sample,
-        );
-        CFRelease(block);
-        CFRelease(description);
-        owned(sample)
-    }
+        CFRetained::from_raw(NonNull::new(format.cast_mut()).unwrap())
+    };
+    Sample(sound_block(&format, &bytes, length, at).unwrap())
 }
 
 const TICK: usize = 960;
@@ -651,25 +569,33 @@ fn what_is_seen_while_the_user_ends_it_is_kept_only_if_it_goes_on() {
     });
 }
 
-/// The first blocks come after silence of another layout.
 #[test]
-fn a_microphone_lost_on_the_way_ends_the_recording_and_keeps_the_file() {
+fn missing_microphone_samples_keep_the_picture() {
     let directory = Directory::new("lost");
     let path = directory.0.join("a.mp4");
     let settings = Recording {
         microphone: Some("synthetic".into()),
         ..Recording::default()
     };
-    let script = Script {
-        length: 8.0,
-        unplugged: Some(2.0),
-        ..Script::default()
-    };
-    let taken = record(&path, &plan(320, 240, &settings), &settings, &script);
-    assert!(taken.why.is_some_and(|why| why.contains("microphone")));
-    whole(&path).unwrap();
-    let (length, _) = length_and_sounds(&path);
-    assert!((4.5..7.9).contains(&length), "{length}");
+    let plan = plan(320, 240, &settings);
+    for (length, unplugged, expected, warning) in [
+        (8.0, 2.0, 4.5..7.9, "The microphone stopped."),
+        (8.0, 0.0, 2.9..7.9, "The microphone stopped."),
+        (2.0, 0.0, 1.95..2.05, "No microphone audio was recorded."),
+    ] {
+        let script = Script {
+            length,
+            unplugged: Some(unplugged),
+            ..Script::default()
+        };
+        let taken = record(&path, &plan, &settings, &script);
+        assert_eq!(taken.why.as_deref(), Some(warning));
+        assert_eq!(whole(&path).unwrap(), plan.size);
+        let (length, sounds) = length_and_sounds(&path);
+        assert!(expected.contains(&length), "{length}");
+        assert_eq!(sounds, usize::from(unplugged > 0.0));
+        fs::remove_file(&path).unwrap();
+    }
 }
 
 #[test]

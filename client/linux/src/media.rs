@@ -10,6 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -38,7 +39,7 @@ impl Helper {
         inherited: Option<&OwnedFd>,
     ) -> io::Result<Self> {
         let mut command = Command::new(env::current_exe()?.with_file_name("papershot-media"));
-        command.arg(serde_json::to_string(request)?);
+        command.arg(serde_json::to_string(request).map_err(io::Error::other)?);
         command.stdin(orders.map_or_else(Stdio::null, |orders| OwnedFd::from(orders).into()));
         command.stdout(Stdio::piped());
         if let Some(inherited) = inherited {
@@ -54,12 +55,14 @@ impl Helper {
         Ok(Self { child, answers })
     }
 
+    /// `InvalidData` only when the helper says so: the history deletes such a file.
     fn answer(&mut self) -> io::Result<Answer> {
         let mut line = String::new();
-        if self.answers.read_line(&mut line)? == 0 {
+        let read = self.answers.read_line(&mut line);
+        if read.map_err(io::Error::other)? == 0 {
             return Err(io::Error::other("papershot-media exited unexpectedly."));
         }
-        match serde_json::from_str(&line)? {
+        match serde_json::from_str(&line).map_err(io::Error::other)? {
             Answer::Failed { nothing: true, why } => {
                 Err(io::Error::new(io::ErrorKind::InvalidData, why))
             }
@@ -99,18 +102,20 @@ fn send(mut orders: &UnixStream, order: &Order) {
     }
 }
 
-/// Of a running recording; clones control the same one.
+/// Of a running recording; clones control the same one. The flag: it is discarded.
 #[derive(Clone)]
-pub struct Handle(Option<Arc<UnixStream>>);
+pub struct Handle(Option<Arc<UnixStream>>, Arc<AtomicBool>);
 
 /// The other end of a `Handle`, for `record`.
-pub struct Orders(io::Result<UnixStream>);
+pub struct Orders(io::Result<UnixStream>, Arc<AtomicBool>);
 
 pub fn control() -> (Handle, Orders) {
-    match UnixStream::pair() {
-        Ok((ours, theirs)) => (Handle(Some(Arc::new(ours))), Orders(Ok(theirs))),
-        Err(error) => (Handle(None), Orders(Err(error))),
-    }
+    let discarded = Arc::<AtomicBool>::default();
+    let (ours, theirs) = match UnixStream::pair() {
+        Ok((ours, theirs)) => (Some(Arc::new(ours)), Ok(theirs)),
+        Err(error) => (None, Err(error)),
+    };
+    (Handle(ours, discarded.clone()), Orders(theirs, discarded))
 }
 
 impl Handle {
@@ -130,6 +135,7 @@ impl Handle {
     }
 
     pub fn discard(&self) {
+        self.1.store(true, Ordering::Relaxed);
         self.send(&Order::Discard);
     }
 }
@@ -145,6 +151,10 @@ pub fn record(
     started: &dyn Fn(),
     silent: &dyn Fn(),
 ) -> Result<Option<Taken>, String> {
+    // While the system asked: the helper would open the screen and the microphone first.
+    if orders.1.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let request = Request::Record {
         pipewire: cast.pipewire.as_raw_fd(),
         node: cast.node,

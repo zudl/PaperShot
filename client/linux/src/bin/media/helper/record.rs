@@ -3,7 +3,6 @@
 use std::io;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -131,7 +130,7 @@ impl Held {
 }
 
 enum Output {
-    Movie(Writer, Mix),
+    Movie(Writer, Option<Mix>),
     Gif(Box<gif::Writer>),
 }
 
@@ -141,7 +140,7 @@ impl Output {
         settings: &Recording,
         file: &Path,
         first: &Image,
-        mix: Mix,
+        mix: Option<Mix>,
     ) -> io::Result<Self> {
         if settings.format == Format::Gif {
             let writer = gif::Writer::open(file, first, Duration::ZERO, settings.gif_max_width)?;
@@ -158,7 +157,7 @@ impl Output {
             size: plan.size,
             encoding: plan.encoding,
         };
-        let sound = (!mix.is_empty()).then(Mix::caps);
+        let sound = mix.as_ref().map(|_| Mix::caps());
         let mut writer = Writer::open(file, Layout::Fragments, &pictures, sound.as_deref())?;
         writer.picture(buffer(first, Duration::ZERO))?;
         Ok(Self::Movie(writer, mix))
@@ -178,7 +177,9 @@ impl Output {
     fn advance(&mut self, now: Duration, until: Duration) -> io::Result<()> {
         match self {
             Self::Movie(writer, mix) => {
-                if let Some(sound) = mix.take(now, until, &silent)? {
+                if let Some(mix) = mix
+                    && let Some(sound) = mix.take(now, until, &silent)?
+                {
                     writer.sound(sound)?;
                 }
                 writer.failure().map_or(Ok(()), Err)
@@ -191,15 +192,8 @@ impl Output {
     fn finish(self, file: &Path, picture: &Image, last: Duration, end: Duration) -> io::Result<()> {
         const MOMENT: Duration = Duration::from_millis(1);
         match self {
-            Self::Movie(mut writer, mut mix) => {
-                let ended = Instant::now();
-                let sound = loop {
-                    if let Some(sound) = mix.finish(end, ended.elapsed()) {
-                        break sound;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                };
-                if let Some(sound) = sound {
+            Self::Movie(mut writer, mix) => {
+                if let Some(sound) = mix.and_then(|mix| mix.finish(end)) {
                     writer.sound(sound)?;
                 }
                 // Else the file ends with the last change of the screen.
@@ -255,7 +249,7 @@ pub fn run(
 ) -> io::Result<Answer> {
     let mut mix = match settings.format {
         Format::Mp4 => Mix::open(settings, &silent)?,
-        Format::Gif => Mix::none(),
+        Format::Gif => None,
     };
     let mut held = Held::default();
     let opened = Instant::now();
@@ -278,7 +272,9 @@ pub fn run(
         picture = cut(&picture, plan.area);
     }
     let start = Instant::now();
-    mix.start();
+    if let Some(mix) = &mut mix {
+        mix.start();
+    }
     let mut output = Output::open(&plan, settings, file, &picture, mix)?;
     tell(&Answer::Started);
 
@@ -338,6 +334,12 @@ pub fn run(
             break (now, Some(error.to_string()));
         }
     };
+    // Ended, or only asked about, before the first picture: it is from after the end.
+    if end.is_zero() {
+        return Ok(Answer::Discarded);
+    }
+    // Nothing is captured while the file is finished.
+    drop(screen);
     let failed = output.finish(file, &picture, last, end).err();
     let gif = settings.format == Format::Gif && failed.is_none();
     Ok(Answer::Taken {

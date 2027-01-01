@@ -304,11 +304,14 @@ impl Shell for System {
     }
 
     fn end(&self, recording: &Recording, keep: bool) {
-        if keep {
+        let counts = recording.timer.take();
+        // Before the first picture: the one still to come is from after the end.
+        if keep && counts.is_some() {
             recording.control.stop();
         } else {
             recording.control.discard();
         }
+        recording.timer.set(counts);
         recording.close();
     }
 

@@ -45,6 +45,12 @@ impl Mp4 {
             .map_or(Ok(()), |mix| mix.stop().map_err(Error::other))
     }
 
+    pub fn sound(&mut self, now: Duration, until: Duration) -> Result<()> {
+        self.mix
+            .as_mut()
+            .map_or(Ok(()), |mix| mix.write(&self.writer, 1, now, until))
+    }
+
     pub fn open(
         frames: &Frames,
         settings: &Recording,
@@ -144,9 +150,6 @@ impl Mp4 {
             self.writer
                 .WriteSample(0, &sample)
                 .map_err(|error| Error::other(format!("Write recording video frame: {error}")))?;
-            if let Some(mix) = &mut self.mix {
-                mix.write(&self.writer, 1, at)?;
-            }
         }
         Ok(())
     }

@@ -8,13 +8,14 @@ use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{Error, HSTRING};
 
+use super::HOLD_LIMIT;
 use super::mp4::{sample, ticks};
 
 const RATE: u32 = 48_000;
 const CHANNELS: u32 = 2;
 const BLOCK: u32 = CHANNELS * 2;
-const LATENCY: Duration = Duration::from_millis(32);
-const DRIFT_FRAMES: u64 = RATE as u64 * 40 / 1000;
+const LATENCY: Duration = Duration::from_millis(40);
+const DRIFT_FRAMES: u64 = RATE as u64 * LATENCY.as_millis() as u64 / 1000;
 
 pub(super) struct Mix {
     inputs: Vec<Input>,
@@ -117,15 +118,16 @@ impl Mix {
         &mut self,
         writer: &IMFSinkWriter,
         stream: u32,
-        at: Duration,
+        now: Duration,
+        until: Duration,
     ) -> std::io::Result<()> {
-        self.collect(at).map_err(std::io::Error::other)?;
+        self.collect(now).map_err(std::io::Error::other)?;
         if self.inputs.iter().any(|input| {
-            !input.loopback && at.saturating_sub(input.last_packet) >= Duration::from_secs(3)
+            !input.loopback && now.saturating_sub(input.last_packet) >= Duration::from_secs(3)
         }) {
             return Err(std::io::Error::other("The microphone stopped."));
         }
-        self.flush(writer, stream, at.saturating_sub(LATENCY), at)
+        self.flush(writer, stream, until.saturating_sub(LATENCY), until)
             .map_err(std::io::Error::other)
     }
 
@@ -159,36 +161,37 @@ impl Mix {
     ) -> windows::core::Result<()> {
         let frame_index =
             |time: Duration| (time.as_nanos() * u128::from(RATE) / 1_000_000_000) as i64;
-        let end = frame_index(end);
+        let target = frame_index(end);
         let cutoff = frame_index(cutoff);
-        if end <= self.written {
-            return Ok(());
-        }
         let time = |frame| frame * 10_000_000 / i64::from(RATE);
-        let count = (end - self.written) as u32;
-        unsafe {
-            let buffer = MFCreateMemoryBuffer(count * BLOCK)?;
-            let mut data = std::ptr::null_mut();
-            buffer.Lock(&mut data, None, None)?;
-            for index in 0..count as usize {
-                let [mut left, mut right] = [0i32; 2];
-                for input in &mut self.inputs {
-                    let [l, r] = input.frames.pop_front().unwrap_or_default().before(cutoff);
-                    left += i32::from(l);
-                    right += i32::from(r);
+        while self.written < target {
+            let end = target.min(self.written + i64::from(RATE));
+            let count = (end - self.written) as u32;
+            unsafe {
+                let buffer = MFCreateMemoryBuffer(count * BLOCK)?;
+                let mut data = std::ptr::null_mut();
+                buffer.Lock(&mut data, None, None)?;
+                for index in 0..count as usize {
+                    let [mut left, mut right] = [0i32; 2];
+                    for input in &mut self.inputs {
+                        let [l, r] = input.frames.pop_front().unwrap_or_default().before(cutoff);
+                        left += i32::from(l);
+                        right += i32::from(r);
+                    }
+                    let pcm =
+                        |sample: i32| sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    data.cast::<[i16; 2]>()
+                        .add(index)
+                        .write([pcm(left), pcm(right)]);
                 }
-                let pcm =
-                    |sample: i32| sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                data.cast::<[i16; 2]>()
-                    .add(index)
-                    .write([pcm(left), pcm(right)]);
+                buffer.Unlock()?;
+                buffer.SetCurrentLength(count * BLOCK)?;
+                let sample = sample(&buffer, time(self.written), time(end) - time(self.written))?;
+                self.written = end;
+                writer.WriteSample(stream, &sample)?;
             }
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(count * BLOCK)?;
-            let sample = sample(&buffer, time(self.written), time(end) - time(self.written))?;
-            self.written = end;
-            writer.WriteSample(stream, &sample)
         }
+        Ok(())
     }
 
     pub fn pcm_type() -> windows::core::Result<IMFMediaType> {
@@ -317,7 +320,8 @@ impl Input {
                             continue;
                         }
                         let slot = frame - written;
-                        if !(0..i64::from(RATE) * 3).contains(&slot) {
+                        if !(0..i64::from(RATE) * (HOLD_LIMIT.as_secs() as i64 + 3)).contains(&slot)
+                        {
                             continue;
                         }
                         let slot = slot as usize;
