@@ -73,14 +73,16 @@ unsafe extern "C-unwind" {
         registered: *mut *mut c_void,
     ) -> i32;
     fn UnregisterEventHotKey(registered: *mut c_void) -> i32;
-    fn ReceiveNextEvent(
-        count: usize,
-        types: *const EventTypeSpec,
-        timeout: f64,
-        pull: u8,
-        event: *mut *mut c_void,
-    ) -> i32;
+    fn GetMainEventQueue() -> *mut c_void;
+    fn FindSpecificEventInQueue(
+        queue: *mut c_void,
+        matches: unsafe extern "C-unwind" fn(*mut c_void, *mut c_void) -> u8,
+        data: *mut c_void,
+    ) -> *mut c_void;
+    fn RemoveEventFromQueue(queue: *mut c_void, event: *mut c_void) -> i32;
+    fn RetainEvent(event: *mut c_void) -> *mut c_void;
     fn SendEventToEventTarget(event: *mut c_void, target: *mut c_void) -> i32;
+    fn GetEventClass(event: *mut c_void) -> u32;
     fn GetEventKind(event: *mut c_void) -> u32;
     fn ReleaseEvent(event: *mut c_void);
 }
@@ -181,6 +183,14 @@ pub fn listen(pressed: fn(u32)) {
     track_menus();
 }
 
+unsafe extern "C-unwind" fn is_hotkey(event: *mut c_void, _: *mut c_void) -> u8 {
+    let (class, kind) = unsafe { (GetEventClass(event), GetEventKind(event)) };
+    HOTKEY_EVENTS
+        .iter()
+        .any(|hotkey| (hotkey.class, hotkey.kind) == (class, kind))
+        .into()
+}
+
 fn track_menus() {
     let center = NSNotificationCenter::defaultCenter();
     unsafe {
@@ -211,18 +221,20 @@ fn track_menus() {
                 &track,
             );
         }
-        let pull = RcBlock::new(move |_, _| {
+        let take = RcBlock::new(move |_, _| {
             // AppKit leaves the registered hotkeys queued until its menu loop exits.
-            let mut event = null_mut();
-            while tracking_menu()
-                && ReceiveNextEvent(
-                    HOTKEY_EVENTS.len(),
-                    HOTKEY_EVENTS.as_ptr(),
-                    0.0,
-                    1,
-                    &mut event,
-                ) == 0
-            {
+            // `ReceiveNextEvent` would also take in the mouse events that wake that loop.
+            let queue = GetMainEventQueue();
+            while tracking_menu() {
+                let event = FindSpecificEventInQueue(queue, is_hotkey, null_mut());
+                if event.is_null() {
+                    break;
+                }
+                RetainEvent(event);
+                if RemoveEventFromQueue(queue, event) != 0 {
+                    ReleaseEvent(event);
+                    break;
+                }
                 if GetEventKind(event) == HOTKEY_DOWN {
                     SendEventToEventTarget(event, GetEventDispatcherTarget());
                 }
@@ -234,7 +246,7 @@ fn track_menus() {
             CFRunLoopActivity::BeforeSources.0,
             true,
             0,
-            Some(&pull),
+            Some(&take),
         ) {
             CFRunLoop::main()
                 .expect("main run loop")

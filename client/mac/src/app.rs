@@ -1102,7 +1102,8 @@ impl App {
 
 /// The menu fades, and would be in the picture. `tries`: frames to wait for it.
 fn after_menu(action: u32, tries: u32) {
-    if !hotkeys::tracking_menu() && (tries == 0 || !is_shown(&[])) {
+    let pictured = matches!(ACTIONS[action as usize].group, "Capture" | "Recording");
+    if !hotkeys::tracking_menu() && (!pictured || tries == 0 || !is_shown(&[])) {
         return pressed(action);
     }
     if tries == 0 {
