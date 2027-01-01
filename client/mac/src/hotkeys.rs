@@ -1,8 +1,17 @@
 //! Global shortcuts. Carbon is the only API for them that needs no Accessibility permission.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
-use std::ptr::{null_mut, with_exposed_provenance_mut};
+use std::ptr::{NonNull, null_mut, with_exposed_provenance_mut};
 
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSEventTrackingRunLoopMode, NSMenu, NSMenuDidBeginTrackingNotification,
+    NSMenuDidEndTrackingNotification,
+};
+use objc2_core_foundation::{CFRunLoop, CFRunLoopActivity, CFRunLoopObserver};
+use objc2_foundation::{NSNotification, NSNotificationCenter};
 use papershot_core::keymap::Binding;
 
 use crate::host::keys;
@@ -22,9 +31,22 @@ struct EventTypeSpec {
 
 type Handler = unsafe extern "C-unwind" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
 
+const KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+const HOTKEY_DOWN: u32 = 5;
+const HOTKEY_EVENTS: [EventTypeSpec; 2] = [
+    EventTypeSpec {
+        class: KEYBOARD,
+        kind: HOTKEY_DOWN,
+    },
+    EventTypeSpec {
+        class: KEYBOARD,
+        kind: 6,
+    },
+];
+
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C-unwind" {
-    fn GetApplicationEventTarget() -> *mut c_void;
+    fn GetEventDispatcherTarget() -> *mut c_void;
     fn InstallEventHandler(
         target: *mut c_void,
         handler: Handler,
@@ -51,6 +73,20 @@ unsafe extern "C-unwind" {
         registered: *mut *mut c_void,
     ) -> i32;
     fn UnregisterEventHotKey(registered: *mut c_void) -> i32;
+    fn ReceiveNextEvent(
+        count: usize,
+        types: *const EventTypeSpec,
+        timeout: f64,
+        pull: u8,
+        event: *mut *mut c_void,
+    ) -> i32;
+    fn SendEventToEventTarget(event: *mut c_void, target: *mut c_void) -> i32;
+    fn GetEventKind(event: *mut c_void) -> u32;
+    fn ReleaseEvent(event: *mut c_void);
+}
+
+thread_local! {
+    static MENU: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
 }
 
 pub struct Hotkey(*mut c_void);
@@ -78,12 +114,23 @@ impl Hotkey {
                 keys::code(binding.key)?.into(),
                 modifiers.sum(),
                 id,
-                GetApplicationEventTarget(),
+                GetEventDispatcherTarget(),
                 EXCLUSIVE,
                 &mut registered,
             )
         };
         (status == 0).then(|| Self(registered))
+    }
+}
+
+pub fn tracking_menu() -> bool {
+    MENU.with_borrow(Option::is_some)
+}
+
+pub fn dismiss_menu() {
+    let menu = MENU.with_borrow(Clone::clone);
+    if let Some(menu) = menu {
+        menu.cancelTrackingWithoutAnimation();
     }
 }
 
@@ -121,18 +168,77 @@ pub fn listen(pressed: fn(u32)) {
         }
         status
     }
-    let pressed_event = EventTypeSpec {
-        class: u32::from_be_bytes(*b"keyb"),
-        kind: 5,
-    };
     unsafe {
         InstallEventHandler(
-            GetApplicationEventTarget(),
+            GetEventDispatcherTarget(),
             handle,
             1,
-            &pressed_event,
+            HOTKEY_EVENTS.as_ptr(),
             with_exposed_provenance_mut(pressed as usize),
             null_mut(),
         );
+    }
+    track_menus();
+}
+
+fn track_menus() {
+    let center = NSNotificationCenter::defaultCenter();
+    unsafe {
+        for (notification, opening) in [
+            (NSMenuDidBeginTrackingNotification, true),
+            (NSMenuDidEndTrackingNotification, false),
+        ] {
+            let track = RcBlock::new(move |note: NonNull<NSNotification>| {
+                let Some(menu) = note
+                    .as_ref()
+                    .object()
+                    .and_then(|object| object.downcast::<NSMenu>().ok())
+                else {
+                    return;
+                };
+                MENU.with_borrow_mut(|tracked| {
+                    if opening && tracked.is_none() {
+                        *tracked = Some(menu);
+                    } else if !opening && tracked.as_ref().is_some_and(|active| **active == *menu) {
+                        *tracked = None;
+                    }
+                });
+            });
+            center.addObserverForName_object_queue_usingBlock(
+                Some(notification),
+                None,
+                None,
+                &track,
+            );
+        }
+        let pull = RcBlock::new(move |_, _| {
+            // AppKit leaves the registered hotkeys queued until its menu loop exits.
+            let mut event = null_mut();
+            while tracking_menu()
+                && ReceiveNextEvent(
+                    HOTKEY_EVENTS.len(),
+                    HOTKEY_EVENTS.as_ptr(),
+                    0.0,
+                    1,
+                    &mut event,
+                ) == 0
+            {
+                if GetEventKind(event) == HOTKEY_DOWN {
+                    SendEventToEventTarget(event, GetEventDispatcherTarget());
+                }
+                ReleaseEvent(event);
+            }
+        });
+        if let Some(observer) = CFRunLoopObserver::with_handler(
+            None,
+            CFRunLoopActivity::BeforeSources.0,
+            true,
+            0,
+            Some(&pull),
+        ) {
+            CFRunLoop::main()
+                .expect("main run loop")
+                .add_observer(Some(&observer), Some(NSEventTrackingRunLoopMode.as_ref()));
+        }
     }
 }

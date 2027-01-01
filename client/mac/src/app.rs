@@ -128,10 +128,13 @@ define_class!(
             // An end is of the moment the menu opened, and nothing else has to wait for it.
             let mut ends = false;
             with(|app| {
-                let records = ACTIONS[action as usize].id == "record.toggle";
-                ends = records && app.captures.recording.borrow().running().is_some();
+                ends = app.stops_recording(&ACTIONS[action as usize]);
             });
-            after_menu(action, if ends { 0 } else { 40 });
+            if ends {
+                pressed(action);
+            } else {
+                after_menu(action, 40);
+            }
         }
 
         #[unsafe(method(discard:))]
@@ -285,7 +288,7 @@ pub fn run() {
 
     let target: Retained<MenuTarget> = unsafe { msg_send![MenuTarget::alloc(mtm), init] };
     let menu = NSMenu::new(mtm);
-    hotkeys::listen(pressed);
+    hotkeys::listen(shortcut);
     settings.register();
     let mut action_items = Vec::new();
     for group in MENU {
@@ -484,6 +487,29 @@ pub fn settings_closed() {
     });
 }
 
+fn shortcut(id: u32) {
+    if !hotkeys::tracking_menu() {
+        return pressed(id);
+    }
+    if id == ESCAPE {
+        return hotkeys::dismiss_menu();
+    }
+    with(|app| {
+        let Some(action) = ACTIONS.get(id as usize).filter(|action| app.takes(action)) else {
+            return;
+        };
+        if app.stops_recording(action) {
+            pressed(id);
+            hotkeys::dismiss_menu();
+        } else if app.freezes_screen(action) && allowed() {
+            pressed(id);
+        } else {
+            hotkeys::dismiss_menu();
+            soon(move || after_menu(id, 40));
+        }
+    });
+}
+
 fn pressed(id: u32) {
     with(|app| {
         if id == ESCAPE {
@@ -551,11 +577,13 @@ fn restart() -> bool {
 }
 
 impl App {
+    fn stops_recording(&self, action: &Action) -> bool {
+        action.id == "record.toggle" && self.captures.recording.borrow().running().is_some()
+    }
+
     /// What would come over the dialog of Save As… waits for the person; a recording ends.
     fn takes(&self, action: &Action) -> bool {
-        let ends =
-            || action.id == "record.toggle" && self.captures.recording.borrow().running().is_some();
-        !self.asking.get() || ends()
+        !self.asking.get() || self.stops_recording(action)
     }
 
     fn busy(&self) -> Option<Busy> {
@@ -662,17 +690,30 @@ impl App {
         app.modalWindow().is_some()
     }
 
-    /// `false`: no permission, or the previous capture is still on its way.
-    fn may_capture(&self) -> bool {
+    fn ready_to_capture(&self) -> bool {
         let busy = |since: Instant| since.elapsed() < CAPTURE_TIMEOUT;
-        !self.asks() && !self.capturing.get().is_some_and(busy) && allowed_or_ask(self.mtm)
+        !self.asks() && !self.capturing.get().is_some_and(busy)
+    }
+
+    fn may_capture(&self) -> bool {
+        self.ready_to_capture() && allowed_or_ask(self.mtm)
+    }
+
+    fn freezes_screen(&self, action: &Action) -> bool {
+        self.ready_to_capture()
+            && self.selection.borrow().is_none()
+            && (action.group == "Capture"
+                || (action.id == "record.toggle"
+                    && self.stage.borrow().is_none()
+                    && !self.captures.recording.borrow().is_active()))
     }
 
     fn capture(&self, displays: Vec<Display>, then: impl FnOnce(&App, Vec<Shot>) + Send + 'static) {
         let started = Instant::now();
         self.capturing.set(Some(started));
         self.overlay_windows.take();
-        capture(displays, move |result| {
+        let tracking = hotkeys::tracking_menu();
+        let finish = move |result| {
             with(|app| {
                 if app.capturing.get() != Some(started) {
                     return;
@@ -691,6 +732,16 @@ impl App {
                     }
                 }
             });
+        };
+        capture(displays, move |result| {
+            if tracking {
+                with(|app| {
+                    if app.capturing.get() == Some(started) {
+                        hotkeys::dismiss_menu();
+                    }
+                });
+            }
+            DispatchQueue::main().exec_async(move || finish(result));
         });
     }
 
@@ -773,8 +824,9 @@ impl App {
 
     fn take_previous(&self, output: Output) {
         let known = self.captures.previous.get().and_then(|(known, area)| {
-            let all = Display::all(self.mtm);
-            let display = all.into_iter().find(|display| display.id == known.id)?;
+            let display = Display::all(self.mtm)
+                .into_iter()
+                .find(|display| display.id == known.id)?;
             Some((display, area))
         });
         let Some((display, area)) = known else {
@@ -1050,8 +1102,11 @@ impl App {
 
 /// The menu fades, and would be in the picture. `tries`: frames to wait for it.
 fn after_menu(action: u32, tries: u32) {
-    if tries == 0 || !is_shown(&[]) {
+    if !hotkeys::tracking_menu() && (tries == 0 || !is_shown(&[])) {
         return pressed(action);
+    }
+    if tries == 0 {
+        return;
     }
     let when = DispatchTime::try_from(Duration::from_millis(16)).expect("a short time");
     let _ = DispatchQueue::main().after(when, move || after_menu(action, tries - 1));

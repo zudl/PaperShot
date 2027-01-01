@@ -9,7 +9,7 @@
 - Global chords require a non-Shift modifier, F1–F24 or PrtScn. Rebinding reserves Esc and Backspace. OS refusal marks a loaded or reset-all chord Taken. Rebind and reset-one refuse a newly taken chord.
 - Esc exits selection, closes Editor keeping edits and never stops recording.
 - `⌘W`, `Ctrl+W` = close button of Editor, Trim, Library, Settings, before bindings.
-- macOS uses exclusive `RegisterEventHotKey`. Windows uses `RegisterHotKey`, where Ctrl+Alt can act as AltGr.
+- macOS uses exclusive `RegisterEventHotKey` through menu tracking. Windows uses `RegisterHotKey` (Ctrl+Alt can act as AltGr).
 - Capture and record switch mode keeping the selection. Capture Screen is ignored while annotating.
 
 ## Select
