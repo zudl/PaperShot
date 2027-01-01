@@ -15,7 +15,7 @@ use objc2_core_foundation::{CFDictionary, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGDirectDisplayID,
     CGDisplayBounds, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
-    CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
+    CGPreflightScreenCaptureAccess, CGRectIntersection, CGRectMakeWithDictionaryRepresentation,
     CGRequestScreenCaptureAccess, CGWindowListCopyWindowInfo, CGWindowListOption,
     kCGColorSpaceSRGB, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
     kCGWindowNumber, kCGWindowOwnerPID,
@@ -363,6 +363,7 @@ fn shoot(
 
 pub fn capture_window(
     id: u32,
+    displays: Vec<Display>,
     done: impl FnOnce(Option<(Image, f64, PixelRect)>) + Send + 'static,
 ) {
     /// Points around the window for its shadow and attached windows: `contentRect` is without them,
@@ -387,7 +388,17 @@ pub fn capture_window(
                 SCContentFilter::alloc(),
                 &window,
             );
-            let scale = f64::from(filter.pointPixelScale());
+            // ScreenCaptureKit can report 2x for a window drawn at 1x across a display boundary.
+            let frame = window.frame();
+            let scale = displays
+                .iter()
+                .filter_map(|display| {
+                    let overlap = CGRectIntersection(frame, CGDisplayBounds(display.id)).size;
+                    let area = overlap.width * overlap.height;
+                    (area > 0.0).then_some((area, display.scale))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or_else(|| f64::from(filter.pointPixelScale()), |(_, scale)| scale);
             if scale <= 0.0 {
                 return DispatchQueue::main().exec_async(move || done(None));
             }

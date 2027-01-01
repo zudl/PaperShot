@@ -1012,6 +1012,13 @@ impl Editor {
         held.or(self.zoom).unwrap_or(self.fit)
     }
 
+    fn full_fit(&self) -> f64 {
+        match self.session.platform() {
+            Platform::Mac => self.theme.scale / self.session.annotator.density,
+            Platform::Windows | Platform::Linux => 1.0,
+        }
+    }
+
     /// A smaller output is shown smaller, a larger one fits too.
     fn fitting(&self) -> f64 {
         let shown = Rect::from(self.shown);
@@ -1022,7 +1029,7 @@ impl Editor {
         };
         let across = room.width / (shown.width * self.scale.0.max(1.0));
         let down = room.height / (shown.height * self.scale.1.max(1.0));
-        across.min(down).clamp(0.001, 1.0)
+        across.min(down).clamp(0.001, self.full_fit())
     }
 
     fn is_cut(&self) -> bool {
@@ -1092,7 +1099,7 @@ impl Editor {
             self.centre.y += f64::from(before.y - shown.y);
             self.place();
             // A window that has the room for a mark beside the capture stays as it is.
-            if cropped || self.zoom.is_none() && self.fit < 1.0 {
+            if cropped || self.zoom.is_none() && self.fit < self.full_fit() {
                 out.push(Effect::Command(Command::Fit(shown.size())));
             }
             moved = true;

@@ -881,7 +881,7 @@ impl App {
         self.cancel();
         let started = Instant::now();
         self.capturing.set(Some(started));
-        capture_window(id as u32, move |image| {
+        capture_window(id as u32, Display::all(self.mtm), move |image| {
             with(|app| {
                 if app.capturing.get() != Some(started) {
                     return;

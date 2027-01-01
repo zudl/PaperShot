@@ -971,6 +971,15 @@ impl SurfaceView {
     }
 
     fn pointer_moved(&self, event: &NSEvent) {
+        if !self.ivars().primary.get()
+            && NSEvent::pressedMouseButtons() & 1 != 0
+            && self
+                .window()
+                .is_some_and(|window| window.level() == NSScreenSaverWindowLevel)
+        {
+            self.dispatch(Event::PointerLeave);
+            return;
+        }
         let at = self.convertPoint_fromView(event.locationInWindow(), None);
         let over_field = |field: &Field| field.contains(at);
         if !self.ivars().field.borrow().as_ref().is_some_and(over_field) {

@@ -23,7 +23,8 @@
 ## Overlay
 
 - `core/overlay::Overlay`: selection on frozen frame of 1 monitor; `core/overlay::Selection`: all of them, closing together. Click: < 3 pt, targets front window under pointer, none: monitor.
-- macOS window click: desktop-independent ScreenCaptureKit image, shadow, alpha. Fallback: frozen crop. Previous area: window frame. Annotation, recording: screen areas. PNG keeps alpha, TIFF is on white. Windows: `capture/window`: WGC of it and what it owns, own shadow; HDR, no answer: frozen crop. Redaction skips alpha-zero samples.
+- Window click: macOS ScreenCaptureKit, desktop-independent, shadow, alpha, density from largest display overlap. Windows `capture/window`: WGC, owned windows, own shadow. Fallback (including HDR on Windows): frozen crop. Previous area: window frame. Annotation, recording: screen areas. PNG keeps alpha, TIFF: white. Redaction skips alpha-zero samples.
+- macOS drag: other monitors stay shaded.
 - Main thread hung 10 s: abort. Dialogs: `app::present`, after selection.
 - Windows draws textures on their capture device, caches `GraphicsCaptureItem` until `WM_DISPLAYCHANGE`; windows share one D3D device.
 
@@ -47,7 +48,7 @@
 ## Capture
 
 - macOS: one `SCScreenshotManager` frame per display. Own windows show, except a running recording's bar and outline.
-- Optimize for Retina (macOS, on): new documents begin with output in points, areas are whole points, `original.png` is native. The Editor shows that, in its size.
+- Optimize for Retina (macOS, on): output starts in points, areas use whole points, `original.png` is native. macOS Editor fits in points.
 - Windows: one WGC frame per monitor; HDR scRGB float/SDR white, clamped, to sRGB. Bar and outline: display affinity.
 
 ## Recording
