@@ -30,6 +30,7 @@ pub trait Shell: writer::Shell + Clone + Send {
     fn load(&self, base: &str) -> Result<Option<Device>, &'static str>;
     fn store(&self, base: &str, device: &Device) -> Result<(), &'static str>;
     fn delete(&self, base: &str) -> Result<(), &'static str>;
+    /// Windows handles other messages during the call: nothing of `Captures` may be borrowed.
     fn open_browser(&self, url: &str) -> bool;
 }
 
@@ -280,22 +281,9 @@ impl<S: captures::Shell> Flow<S> {
             window::Command::Connect => self.connect(),
             window::Command::CancelConnect => self.cancel_connect(),
             window::Command::Disconnect => self.disconnect(),
-            window::Command::OpenWeb => self.open_web(),
             _ => return false,
         }
         true
-    }
-
-    fn open_web(&mut self) {
-        if self.origin.is_none() {
-            return;
-        }
-        if !self
-            .system
-            .open_browser(&format!("{}/library", self.ways.known().base()))
-        {
-            self.note = "Could not open the server web page.";
-        }
     }
 
     fn connect(&mut self) {
@@ -339,9 +327,12 @@ impl<S: captures::Shell> Flow<S> {
         Ok(())
     }
 
-    fn browse(&mut self, id: u64, url: &str) {
-        let asked = self.attempt == id && self.connecting.is_some();
-        if asked && !self.system.open_browser(url) {
+    fn awaits(&self, attempt: u64) -> bool {
+        self.attempt == attempt && self.connecting.is_some()
+    }
+
+    fn not_browsed(&mut self, id: u64) {
+        if self.awaits(id) {
             self.connecting = None;
             self.note = "Could not open your browser.";
             self.fail_waiting("Not uploaded");
@@ -1014,7 +1005,10 @@ impl<S: captures::Shell> Captures<S> {
                 self.refresh_account();
             }
             Event::Browse(id, url) => {
-                self.uploads.borrow_mut().browse(id, &url);
+                let asked = self.uploads.borrow().awaits(id);
+                if asked && !self.shell.open_browser(&url) {
+                    self.uploads.borrow_mut().not_browsed(id);
+                }
                 self.refresh_account();
             }
             Event::Checked(id, address, result) => {
@@ -1388,11 +1382,29 @@ impl<S: captures::Shell> Captures<S> {
             }
             _ => {}
         }
+        if matches!(command, window::Command::OpenWeb) {
+            self.open_web();
+            self.refresh_account();
+            return true;
+        }
         let done = self.uploads.borrow_mut().command(command);
         if done {
             self.refresh_account();
         }
         done
+    }
+
+    fn open_web(&self) {
+        let page = {
+            let uploads = self.uploads.borrow();
+            if uploads.origin.is_none() {
+                return;
+            }
+            format!("{}/library", uploads.ways.known().base())
+        };
+        if !self.shell.open_browser(&page) {
+            self.uploads.borrow_mut().note = "Could not open the server web page.";
+        }
     }
 
     /// `true`: the settings are to be reset now.

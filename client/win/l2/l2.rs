@@ -670,6 +670,26 @@ mod checks {
             self.app.restart()
         }
 
+        /// Opens the browser of the user, where a tab stays.
+        pub fn connect(&mut self) -> Done<()> {
+            self.app.disconnect();
+            self.app.restart()?;
+            self.select(VK_7.0)?;
+            let area = (on_pattern(10, 10), on_pattern(410, 290));
+            let before = clipboard::count();
+            drag(area.0, area.1, None)?;
+            // The browser can have to start first.
+            let sent = until("link", 30.0, || {
+                let link = (clipboard::count() != before).then(clipboard::text);
+                self.stub.published(&link.flatten()?)
+            });
+            let ended = self.app.ended();
+            let text = format!("ended by itself: {ended:?}");
+            self.check("link after a sign-in in the browser", sent.is_ok(), text);
+            self.app.connect()?;
+            self.app.restart()
+        }
+
         pub fn library(&mut self) -> Done<()> {
             while self.history().len() < 3 {
                 self.capture_for_editor()?;
@@ -906,6 +926,7 @@ fn check(
             "record" | "record-core" => run.record(name == "record-core"),
             "trim" => run.trim(),
             "link" => run.link(),
+            "connect" => run.connect(),
             "library" => run.library(),
             "soak" => run.soak(),
             _ => Err(failure(format!("unknown scenario {name}"))),

@@ -63,6 +63,17 @@ fn info(request: &str) -> Option<String> {
     ))
 }
 
+/// Where the browser goes once the user has agreed.
+fn back(request: &str) -> Option<String> {
+    let query = request.strip_prefix("GET /connect?")?.split(' ').next()?;
+    let value = |name: &str| {
+        let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+        pairs.find(|(key, _)| *key == name).map(|(_, value)| value)
+    };
+    let (port, state) = (value("port")?, value("state")?);
+    Some(format!("http://127.0.0.1:{port}/?state={state}&code=l2"))
+}
+
 impl Stub {
     pub fn start() -> std::io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -73,7 +84,9 @@ impl Stub {
         let serving = stub.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let _ = serving.answer(stream);
+                let serving = serving.clone();
+                // A browser also opens connections it says nothing on.
+                thread::spawn(move || serving.answer(stream));
             }
         });
         Ok(stub)
@@ -112,6 +125,12 @@ impl Stub {
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body)?;
+        if let Some(back) = back(&request) {
+            return write!(
+                reader.get_mut(),
+                "HTTP/1.1 303 -\r\nLocation: {back}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
         let (status, answer) = self.route(request.trim_end(), body, known);
         write!(
             reader.get_mut(),
@@ -123,6 +142,9 @@ impl Stub {
     fn route(&self, request: &str, body: Vec<u8>, known: bool) -> (u16, String) {
         if let Some(info) = info(request) {
             return (200, info);
+        }
+        if request.starts_with("POST /api/1/token ") {
+            return (200, DEVICE.into());
         }
         let mut state = self.state.lock().unwrap();
         if !known || state.refuses {
