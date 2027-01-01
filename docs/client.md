@@ -130,11 +130,12 @@ cloud/list.json, cloud/<id>.jpg            `cloud::List`, small pictures
 
 ## Updates
 
-Feed and key compiled in; without, or debug build: no check.
+Release checks require compiled-in feed and key.
 
 - `update-{macos,windows,linux,linux-arm64}.json`, `.minisig`, zip (universal), `.exe`, `.deb`. Checked: signature, edition (id), system, architecture, higher version, size, SHA-256.
-- First check after 60 s, then daily, hourly until answered. No answer: `/updates` of the server in use, every address. The first clears `<data>/update`, with the previous copy; replacements wait in its `new`.
+- Launch unless attempted within 5 min (`<data>/update-attempt`, epoch ms). At 60 s unless answered, then daily, hourly until answered. Manual anytime.
+- Fallback: `/updates` at every current server address. First loop wake clears `<data>/update`, including the previous copy. Replacements stage in `new`.
 - Settings: one button, the next act (`Updates::step`).
-- `Captures::busy` greys the line; windows close as at Quit. The new copy (`--replace <old> <seals>`) waits for the end of its standard input (held by the old process), compares the seals (code directory hash, SHA-256) of itself and, last, the installed one, exchanges once, starts.
+- `Captures::busy` greys the line. Windows close as at Quit. The new copy (`--replace <old> <seals>`) waits for stdin EOF from the old process, checks its own seal (code directory hash or SHA-256), then the installed copy's, exchanges once and starts.
 - `System::replaceable` (another volume than the data, not only this user's, Windows: outside their profile) or `accepts` refuses, or an exchange failed (`--not-updated`): shown, not replaced.
 - Tests: `client/mac/l2/update.sh`, `client/win/l2/update.sh`.

@@ -19,18 +19,20 @@ use sha2::{Digest, Sha256};
 
 use crate::brand::{self, VERSION};
 use crate::captures::{Busy, Question, Shell};
-use crate::history::now;
+use crate::history::{now, write_atomic};
 use crate::keymap::Platform;
 use crate::title::show_label;
 use crate::upload::service;
 use crate::upload::ways::{Known, Ways};
 
 const FIRST: Duration = Duration::from_secs(60);
+const LAUNCH_GAP_MS: u64 = 5 * 60 * 1000;
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// The clock of a timer stands still while the machine sleeps, so the time of day is looked at.
 const LOOK: Duration = Duration::from_secs(60 * 60);
 const TEXT_LIMIT: u64 = 64 * 1024;
 const FILE_LIMIT: u64 = 200 * 1024 * 1024;
+const ATTEMPT_FILE: &str = "update-attempt";
 /// Given to the application that a replacement was to replace, and did not.
 const NOT_UPDATED: &str = "--not-updated";
 pub const REPLACE: &str = "--replace";
@@ -414,7 +416,8 @@ fn offer_by_hand(shell: &impl Shell, ask: &Sender<()>) {
         leave: "Close",
         careful: false,
     });
-    if wanted && ask.send(()).is_ok() {
+    if wanted {
+        let _ = ask.send(());
         shell.show_general();
     }
 }
@@ -427,7 +430,26 @@ fn watch(
     look: impl Fn() -> Found,
     tell: impl Fn(News),
 ) {
+    let attempt = folder.with_file_name(ATTEMPT_FILE);
+    let check = |asked: bool, last: &mut Option<SystemTime>| {
+        let _ = write_atomic(&attempt, now().to_string().as_bytes());
+        tell(News::Looking);
+        let found = look();
+        if found.is_ok() {
+            *last = Some(SystemTime::now());
+        }
+        let ready = matches!(found, Ok(Some(_)));
+        tell(match found {
+            Err(_) if !asked => News::Nothing,
+            found => News::Found(found),
+        });
+        ready
+    };
     let mut last: Option<SystemTime> = None;
+    if on.load(Ordering::Relaxed) && launch_due(&attempt, now()) && check(false, &mut last) {
+        // What the user is about to start must not change any more.
+        return;
+    }
     let mut wait = first;
     let mut fresh = true;
     loop {
@@ -444,21 +466,18 @@ fn watch(
         if !asked && !(due && on.load(Ordering::Relaxed)) {
             continue;
         }
-        tell(News::Looking);
-        let found = look();
-        if found.is_ok() {
-            last = Some(SystemTime::now());
-        }
-        let ready = matches!(found, Ok(Some(_)));
-        tell(match found {
-            Err(_) if !asked => News::Nothing,
-            found => News::Found(found),
-        });
-        // What the user is about to start must not change any more.
-        if ready {
+        if check(asked, &mut last) {
             return;
         }
     }
+}
+
+fn launch_due(attempt: &Path, at: u64) -> bool {
+    fs::read_to_string(attempt)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .and_then(|last| at.checked_sub(last))
+        .is_none_or(|elapsed| elapsed >= LAUNCH_GAP_MS)
 }
 
 /// The common feed, then the reserve: the server in the settings, at each of its addresses. The key

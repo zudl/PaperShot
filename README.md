@@ -68,7 +68,7 @@ Builds are unsigned by Apple and Microsoft, so your OS warns on first launch.
 
 - **Before copying:** `Esc` leaves the original on the clipboard. To mark up before copying, use **Annotate on Screen** (`⌥⌘8`, `Ctrl+Alt+8`).
 - **Uploads and links:** later edits never change what is online. Links expire after 30 days by default.
-- **Network:** capture and markup work offline, no account needed. Releases check GitHub for a signed update after a minute and daily (falling back to your server) and download it; **Settings → General** turns that off. Connected to a server, the app fetches your list when opening **Library**, checks daily for reserve addresses, and sends OS and app version until you disconnect.
+- **Network:** capture and markup work offline, no account needed. Releases check GitHub for a signed update at launch, at most once in 5 minutes, and daily. They fall back to your server and download the update. **Settings → General** turns automatic checks off. Connected to a server, the app fetches your list when opening **Library**, checks daily for reserve addresses, and sends OS and app version until you disconnect.
 
 </details>
 
