@@ -10,6 +10,6 @@ Changes:
 4. A test belongs where a mistake would silently lose work, show redacted pixels, send something to the wrong place or let a stranger in. Not every line needs one.
 5. Comments in the code only for a reason the code cannot show.
 
-Accepted patches go out in the next release, credited in its notes. Each release is one squashed commit, so the pull request is closed then.
+Accepted patches are committed to `master` under the name of the project and credited in the notes of the next release; the pull request is closed then.
 
 By contributing you agree that your work is published under the [licence](LICENSE) of the project.
