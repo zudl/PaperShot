@@ -28,7 +28,6 @@ use objc2_screen_capture_kit::{
     SCWindow,
 };
 use papershot_core::canvas::Image;
-use papershot_core::document::{cut, whole};
 use papershot_core::geometry::{PixelRect, PixelSize, Point, Rect};
 use papershot_core::overlay::WindowTarget;
 
@@ -400,9 +399,8 @@ pub fn capture_window(
                         height: CGImage::height(Some(image)) as u32,
                     };
                     let image = pixels(image, size)?;
-                    let drawn = drawn(&image)?;
-                    let area = whole(drawn.size());
-                    Some((cut(&image, drawn), scale, area))
+                    let area = drawn(&image)?;
+                    Some((image, scale, area))
                 });
                 if let Some(done) = done.lock().unwrap().take() {
                     DispatchQueue::main().exec_async(move || done(picture));

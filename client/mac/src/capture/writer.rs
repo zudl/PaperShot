@@ -10,6 +10,7 @@ use objc2_app_kit::NSBitmapImageRep;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSData, NSDate, NSDateFormatter, NSLocale, NSString, ns_string};
 use papershot_core::canvas::{Canvas, Image};
+use papershot_core::document::Document;
 use papershot_core::geometry::PixelSize;
 use papershot_core::history::writer::{self, Change, Shell, Writer};
 use papershot_core::history::{Hold, Item, now};
@@ -43,6 +44,10 @@ impl Shell for System {
 
     fn encode(&self, image: &Image, scale: f64) -> Option<Vec<u8>> {
         png(&*cg_image(image)?, scale)
+    }
+
+    fn density(&self, document: &Document, size: PixelSize, scale: f64) -> f64 {
+        document.density(size, scale)
     }
 
     fn jpeg(image: &Image) -> Option<Vec<u8>> {

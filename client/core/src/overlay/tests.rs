@@ -1,6 +1,7 @@
 use super::*;
 use crate::canvas::recording::RecordingCanvas;
 use crate::keymap::Platform;
+use crate::tools::Wanted;
 
 const SIZE: PixelSize = PixelSize {
     width: 400,
@@ -166,6 +167,33 @@ fn an_annotated_area_is_finished_in_its_own_pixels() {
             look: crate::document::RedactLook::Blur,
         }
     );
+}
+
+#[test]
+fn a_size_chosen_on_the_overlay_is_not_that_in_points() {
+    for (wanted, size) in [(None, Some((101, 51))), (Some(1.0), None)] {
+        let mut test = Test::new(NONE);
+        (test.0.in_points, test.0.view.scale) = (true, 2.0);
+        test.0.mode = Mode::Annotate(ToolSettings::default());
+        test.press(101.0, 81.0, NONE);
+        test.drag(200.0, 160.0, NONE);
+        test.release(300.0, 180.0, NONE);
+        if let (Some(scale), Mode::Annotating(session)) = (wanted, &mut test.0.mode) {
+            session.annotator.resize::<()>(Wanted::Scale(scale));
+        }
+        let finished = test.key(Key::Enter, NONE);
+        let [
+            Effect::Command(Command::Finish {
+                area: taken, drawn, ..
+            }),
+        ] = &finished[..]
+        else {
+            panic!("{finished:?}");
+        };
+        let size = size.map(|(width, height)| PixelSize { width, height });
+        assert_eq!(*taken, area(100, 80, 202, 102));
+        assert_eq!((drawn.document.output_size, drawn.sized), (size, true));
+    }
 }
 
 #[test]

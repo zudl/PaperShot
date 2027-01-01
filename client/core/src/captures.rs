@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::canvas::{Image, TextMeasure};
 use crate::cloud::List;
 use crate::cloud::sync::Sync;
-use crate::document::whole;
+use crate::document::{in_points, whole};
 use crate::editor::trim::{self, Exports, Trim};
 use crate::editor::{Command as EditorCommand, Editor, Output};
 use crate::geometry::PixelRect;
@@ -114,6 +114,10 @@ pub trait Shell: flow::Shell + recorder::Shell {
     fn show_server(&self);
     /// Of a new link; `None`: the server decides.
     fn expiry_days(&self) -> Option<u16>;
+    /// Whether a new screenshot is given out at its size in points.
+    fn in_points(&self) -> bool {
+        false
+    }
     /// `None`: the built-in one.
     fn set_server(&self, server: Option<Server>) -> Result<(), String>;
     /// Of a check from the settings; `None`: it has begun.
@@ -446,10 +450,14 @@ impl<S: Shell> Captures<S> {
         display: S::Display,
         frame: Image,
         scale: f64,
-        area: PixelRect,
+        mut area: PixelRect,
         output: Output,
         claim: Claim<S>,
     ) {
+        if self.shell.in_points() {
+            // Around its shadow nothing is painted. Lines stay on whole points of the window.
+            area = area.by(scale as u32).within(frame.size);
+        }
         self.write_capture(
             display,
             frame,
@@ -465,12 +473,19 @@ impl<S: Shell> Captures<S> {
         display: S::Display,
         frame: Image,
         (scale, area): (f64, PixelRect),
-        Drawn { document, tool }: Drawn,
+        Drawn {
+            mut document,
+            tool,
+            sized,
+        }: Drawn,
         output: Output,
         mut claim: Option<Claim<S>>,
     ) {
         self.compare_links();
         let copy = claim.take_if(|_| output != Output::CopyFile);
+        if self.shell.in_points() && !sized {
+            document.output_size = in_points(area.size(), scale);
+        }
         let display = self.shell.display().unwrap_or(display);
         let promise = self.promise_for(Some(output));
         let live = self.uploads.borrow().live();

@@ -559,8 +559,11 @@ pub struct Editor {
     panning: bool,
     panned: Option<Point>,
     pointer: Point,
-    /// Of the output to `shown`.
+    /// Of the output at 100 % to `shown`.
     scale: (f64, f64),
+    /// Pixels of the screen for one of the output at 100 %: a capture given out in points is as
+    /// large as it was there.
+    spread: f64,
     /// The point of `shown` in the middle of `area`.
     centre: Point,
     /// What the history has by its last answer; `None`: not known after a failure.
@@ -617,6 +620,11 @@ impl Editor {
         let view = View::default();
         let title = Title::new(platform, keymap.clone(), item.name());
         let document = item.meta.document.clone();
+        let spread = match platform {
+            Platform::Mac => density / document.density(original.size, density),
+            Platform::Windows | Platform::Linux => 1.0,
+        };
+        let output_size = document.output_size;
         let session = Session::new(platform, keymap, original, density, document, settings);
         Self {
             shown: session.annotator.shown(),
@@ -637,6 +645,7 @@ impl Editor {
             panned: None,
             pointer: Point::default(),
             scale: (1.0, 1.0),
+            spread,
             centre: Point::default(),
             saved: (item.meta.rev == item.meta.output_rev).then(|| item.meta.document.clone()),
             refused: None,
@@ -647,7 +656,10 @@ impl Editor {
             pending: VecDeque::new(),
             pulled: false,
             dragged: Label::default(),
-            copied: Document::default(),
+            copied: Document {
+                output_size,
+                ..Document::default()
+            },
             framed,
             touched: false,
             closing: false,
@@ -1065,7 +1077,8 @@ impl Editor {
     fn refresh(&mut self, text: &dyn TextMeasure, out: &mut Vec<Effect<Command>>) {
         self.session.annotator.fit_canvas(text);
         let shown = self.session.annotator.shown();
-        let scale = self.session.annotator.output_scale();
+        let (across, down) = self.session.annotator.output_scale();
+        let scale = (across * self.spread, down * self.spread);
         let mut moved = std::mem::replace(&mut self.scale, scale) != scale;
         let before = std::mem::replace(&mut self.shown, shown);
         if before != shown {
@@ -1479,7 +1492,8 @@ impl Surface for Editor {
         canvas.restore();
         if let Some(at) = self.session.annotator.pulled_to() {
             let PixelSize { width, height } = self.session.annotator.output_size();
-            let [across, down] = [self.scale.0, self.scale.1].map(|scale| (scale * 100.0).round());
+            let (across, down) = self.session.annotator.output_scale();
+            let [across, down] = [across, down].map(|scale| (scale * 100.0).round());
             let mut said = format!("{width} × {height}   {across}%");
             if !self.session.annotator.stretch().is_none() {
                 said = format!("{width} × {height}   {across} × {down}%");

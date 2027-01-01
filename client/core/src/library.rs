@@ -17,7 +17,7 @@ use crate::cloud::{List, Row, Space, fetch};
 use crate::editor::trim::Trim;
 use crate::geometry::PixelSize;
 use crate::history::writer::Mine;
-use crate::history::writer::{Change, Order};
+use crate::history::writer::{Change, Order, local_bytes, weigh};
 use crate::history::{Freed, History, Item, Revision, SAFE_MS, UploadItem, now, write_atomic};
 use crate::keymap::Platform;
 use crate::surface::{Clip, Window};
@@ -160,7 +160,6 @@ pub fn entries(
         (day, time) if day == "Today" => time,
         _ => short(at),
     };
-    let size = |file: &Path| fs::metadata(file).map_or(0, |file| file.len());
     let mut known = HashSet::new();
     let (rows, online) = (list.by_id(), list.time(now));
     let ends = |at: u64| Some(at.saturating_sub(online).saturating_add(now));
@@ -174,7 +173,7 @@ pub fn entries(
             let is_current = |link: &&Upload| link.output_rev == item.meta.output_rev;
             let link = own().rev().filter(is_live).find(is_current);
             let written = item.meta.rev == item.meta.output_rev;
-            let source = item.source();
+            let (bytes, undo) = item.bytes();
             let (at, updated) = (item.meta.captured(), item.updated());
             let (day, time) = date(at);
             let listed =
@@ -191,12 +190,8 @@ pub fn entries(
                 updated,
                 updated_date: recent(updated),
                 kind: kind_of(item.output.extension().and_then(|kind| kind.to_str())),
-                bytes: size(&item.output),
-                undo: if source == item.output {
-                    0
-                } else {
-                    size(&source)
-                },
+                bytes,
+                undo,
                 file: written.then(|| item.output.clone()),
                 older: own()
                     .filter(is_live)
@@ -288,6 +283,23 @@ pub fn space_text(space: Space) -> String {
     let same = unit(&used) == unit(&limit);
     let used = used.split(' ').next().filter(|_| same).unwrap_or(&used);
     format!("{used} of {limit}")
+}
+
+impl<S: Shell> Captures<S> {
+    /// For the menu of the icon: the bytes here, then in the cloud as last heard, and the sentence
+    /// of both. `None`: not counted yet. Nothing is read for it.
+    pub fn glance(&self) -> Option<(Vec<String>, String)> {
+        let local = size_text(local_bytes()?);
+        let said = format!("{local} local");
+        let list = self.list();
+        Some(match list.read_at {
+            0 => (vec![local], said),
+            _ => {
+                let said = format!("{said}, {} in Cloud", space_text(list.space));
+                (vec![local, size_text(list.space.used)], said)
+            }
+        })
+    }
 }
 
 #[derive(Default)]
@@ -643,10 +655,13 @@ impl<S: Shell> Captures<S> {
     ) {
         let system = self.shell.clone();
         self.send(Order::Library(Box::new(move |history| {
-            let history = history.as_mut();
             let result = history
+                .as_mut()
                 .map_err(|error| io::Error::other(error.to_string()))
                 .and_then(apply);
+            if let Ok(history) = history {
+                weigh(history, None);
+            }
             system.post(move || S::with(|captures| done(captures, result)));
         })));
     }

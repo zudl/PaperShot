@@ -425,6 +425,17 @@ impl Document {
         self.output_size.unwrap_or(self.canvas(source).size())
     }
 
+    /// Pixels to a point in the output of a picture with `density`: a smaller one is as large in
+    /// other applications as the picture, until there is one pixel to a point.
+    pub fn density(&self, source: PixelSize, density: f64) -> f64 {
+        let (output, full) = (self.output_size(source), self.canvas(source).size());
+        let part = match whole_part(output, full) {
+            Some(part) => 1.0 / f64::from(part),
+            None => f64::from(output.width) / f64::from(full.width.max(1)),
+        };
+        (density * part).max(1.0).min(density)
+    }
+
     /// Where the capture is seen.
     pub fn window(&self, source: PixelSize) -> PixelRect {
         self.crop.unwrap_or(whole(source))
@@ -722,8 +733,34 @@ fn limited(base: Rect, area: Rect) -> PixelRect {
     grown(part)
 }
 
+/// The output of a new capture of `size`, with `scale` pixels to a point, at its size in points.
+pub fn in_points(size: PixelSize, scale: f64) -> Option<PixelSize> {
+    let part = scale as u32;
+    (part > 1).then(|| PixelSize {
+        width: (size.width / part).max(1),
+        height: (size.height / part).max(1),
+    })
+}
+
+/// How many pixels of `from` make one of `size`, up to the rounding; for a tiny one the fewest.
+pub fn whole_part(size: PixelSize, from: PixelSize) -> Option<u32> {
+    let near = |from: u32, size: u32, part: u32| {
+        u64::from(from).abs_diff(u64::from(size) * u64::from(part)) < u64::from(part)
+    };
+    let mut parts = 1..=from.width / size.width.max(1) + 1;
+    parts.find(|part| near(from.width, size.width, *part) && near(from.height, size.height, *part))
+}
+
 /// `size` of a picture of `from`, when it becomes one of `to`: the scale stays.
 pub(crate) fn rescaled(size: PixelSize, from: PixelSize, to: PixelSize) -> PixelSize {
+    if from == to {
+        return size;
+    }
+    // Else the rounding of a small crop would grow with it.
+    if let Some(part) = whole_part(size, from) {
+        let of = |to: u32| f64::from((to / part).max(1));
+        return allowed(of(to.width), of(to.height), to).0;
+    }
     let of =
         |size: u32, to: u32, from: u32| f64::from(size) * f64::from(to) / f64::from(from.max(1));
     let width = of(size.width, to.width, from.width);

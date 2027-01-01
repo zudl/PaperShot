@@ -290,7 +290,17 @@ impl<S: Shell> Captures<S> {
     pub(crate) fn drop_rows(&self, gone: &HashSet<String>) {
         let mut sync = self.sync.borrow_mut();
         let list = Arc::make_mut(&mut sync.list);
+        let freed = |row: &Row| gone.contains(&row.public_id).then_some(row.size_bytes);
+        let freed = list.rows.iter().filter_map(freed).sum();
+        list.space.used = list.space.used.saturating_sub(freed);
         list.rows.retain(|row| !gone.contains(&row.public_id));
+    }
+
+    /// An upload counts before the server is read again: that waits for the Library.
+    pub(crate) fn sent(&self, file: &Path) {
+        let mut sync = self.sync.borrow_mut();
+        let bytes = fs::metadata(file).map_or(0, |file| file.len());
+        Arc::make_mut(&mut sync.list).space.used += bytes;
     }
 
     pub(crate) fn download(&self, ids: &[String]) {

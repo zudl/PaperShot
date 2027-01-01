@@ -36,6 +36,7 @@ pub enum Command {
     AllowLogin,
     Retention(u16),
     CheckUpdates(bool),
+    InPoints(bool),
     /// The shell does all but the check, then passes it on.
     Update(Act),
     UploadExpiry(u16),
@@ -339,6 +340,8 @@ pub struct Window {
     update: Button,
     retention: NumberField,
     retention_note: String,
+    /// On macOS.
+    in_points: Toggle,
     account: Account,
     account_note: String,
     account_button: Button,
@@ -406,6 +409,10 @@ impl Window {
             update: button(""),
             retention: NumberField::new(settings.retention_days, RETENTION_DAYS),
             retention_note: "Older ones are cleaned up, except Protected.".into(),
+            in_points: Toggle {
+                on: settings.in_points,
+                ..Toggle::default()
+            },
             account: Account::Disconnected,
             account_note: String::new(),
             account_button: button("Connect"),
@@ -564,6 +571,7 @@ impl Window {
             self.layout();
         }
         self.retention.value = settings.retention_days;
+        self.in_points.on = settings.in_points;
         self.show_server(settings);
         self.layout();
         self.error = result.err().unwrap_or_default();
@@ -821,8 +829,10 @@ impl Window {
         self.login.control.rect = rect(476.0, 88.0, 36.0, 20.0);
         self.allow_login.control.rect = rect(332.0, 84.0, 132.0, 28.0);
         self.retention.control().rect = rect(428.0, 142.0, 84.0, 28.0);
-        self.update.control.rect = rect(372.0, 212.0, 140.0, 28.0);
-        self.updates.control.rect = rect(476.0, 274.0, 36.0, 20.0);
+        self.in_points.control.rect = rect(476.0, 194.0, 36.0, 20.0);
+        let more = self.more();
+        self.update.control.rect = rect(372.0, more + 212.0, 140.0, 28.0);
+        self.updates.control.rect = rect(476.0, more + 274.0, 36.0, 20.0);
         self.account_button.control.rect = rect(400.0, 84.0, 112.0, 28.0);
         self.upload_expiry.control().rect = rect(428.0, 162.0, 84.0, 28.0);
         self.open_web.control.rect = rect(400.0, 214.0, 112.0, 28.0);
@@ -854,6 +864,14 @@ impl Window {
                 shortcut.label.clone()
             });
             shortcut.chord.selected = listening;
+        }
+    }
+
+    /// The height of a row that only macOS has in General.
+    fn more(&self) -> f64 {
+        match self.platform {
+            Platform::Mac => 53.0,
+            _ => 0.0,
         }
     }
 
@@ -975,7 +993,8 @@ impl Surface for Window {
         };
         match self.tab {
             Tab::General => {
-                panel(canvas, &theme, 24.0, 72.0, 512.0, 122.0);
+                let more = self.more();
+                panel(canvas, &theme, 24.0, 72.0, 512.0, more + 122.0);
                 line(canvas, "Start at login", 42.0, 98.0, theme.text);
                 line(canvas, &self.login_note, 42.0, 118.0, theme.secondary);
                 line(
@@ -991,14 +1010,20 @@ impl Surface for Window {
                     self.allow_login.paint(canvas, &theme);
                 }
                 self.retention.paint(canvas, &theme);
+                if self.platform == Platform::Mac {
+                    let note = "New screenshots are 1× instead of 2×: smaller, a little softer.";
+                    line(canvas, "Optimize for Retina", 42.0, 204.0, theme.text);
+                    line(canvas, note, 42.0, 224.0, theme.secondary);
+                    self.in_points.paint(canvas, &theme);
+                }
                 if brand::UPDATES.is_some() {
-                    panel(canvas, &theme, 24.0, 204.0, 512.0, 102.0);
-                    line(canvas, &self.step.title, 42.0, 226.0, theme.text);
+                    panel(canvas, &theme, 24.0, more + 204.0, 512.0, 102.0);
+                    line(canvas, &self.step.title, 42.0, more + 226.0, theme.text);
                     let state = shortened(&self.step.line, |text| {
                         theme.measure(canvas, text).width <= theme.px(470.0)
                     });
-                    line(canvas, &state, 42.0, 250.0, theme.secondary);
-                    line(canvas, "Check once a day", 42.0, 284.0, theme.text);
+                    line(canvas, &state, 42.0, more + 250.0, theme.secondary);
+                    line(canvas, "Check once a day", 42.0, more + 284.0, theme.text);
                     self.update.paint(canvas, &theme);
                     self.updates.paint(canvas, &theme);
                 }
@@ -1167,6 +1192,9 @@ impl Window {
                     controls.push(&mut self.allow_login.control);
                 }
                 controls.extend([&mut self.login.control, self.retention.control()]);
+                if self.platform == Platform::Mac {
+                    controls.push(&mut self.in_points.control);
+                }
                 if brand::UPDATES.is_some() {
                     controls.extend([&mut self.update.control, &mut self.updates.control]);
                 }
@@ -1233,6 +1261,9 @@ impl Window {
                 }
                 if self.login.event(event, &mut out) {
                     out.push(Effect::Command(Command::Login(self.login.on)));
+                }
+                if self.platform == Platform::Mac && self.in_points.event(event, &mut out) {
+                    out.push(Effect::Command(Command::InPoints(self.in_points.on)));
                 }
                 if brand::UPDATES.is_some() {
                     if self.updates.event(event, &mut out) {

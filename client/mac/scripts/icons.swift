@@ -67,7 +67,7 @@ func iconEntry(side: Int, bytes: Int) -> Data {
 
 resource(type: 0, id: 0, Data())
 // The number of a group is its name in client/win; the .exe shows the first.
-let tray = try [art("tray"), art("tray-recording")]
+let tray = try [art("tray"), art("tray-recording"), art("tray-update")]
 let trays = ["#000", "#fff"].flatMap { ink in
     tray.map { svg in
         let drawing = image(svg.replacing("\"#000\"", with: "\"\(ink)\""))

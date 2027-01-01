@@ -197,6 +197,9 @@ impl App {
         updates.watch::<update::System>(&data, System, ways, |news| {
             with(|app| {
                 app.settings.update_heard(news);
+                if app.settings.updates.ready().is_some() {
+                    app.tray.update();
+                }
                 app.tray.refresh();
             });
         });
@@ -567,6 +570,11 @@ fn menu() -> Vec<Line> {
         let quit = item("Quit".into(), true, Vec::new(), Rc::new(|| with(App::quit)));
         if placing {
             return lines.push(quit);
+        }
+        if let Some((sizes, _)) = app.captures.glance() {
+            let open = || with(|app| app.chosen(Action::find("library.open")));
+            lines.push(item(sizes.join(" · ☁ "), true, Vec::new(), Rc::new(open)));
+            lines.push(Line::Separator);
         }
         let recording = app.captures.recording.borrow().running().is_some();
         let area = app.captures.previous.get().is_some();

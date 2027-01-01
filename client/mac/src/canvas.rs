@@ -24,6 +24,7 @@ use objc2_image_io::{
 use papershot_core::canvas::{
     Canvas, Color, Font, Image, Outline, Path, Sampling, Segment, Stroke, TextMeasure,
 };
+use papershot_core::document::whole_part;
 use papershot_core::geometry::{PixelSize, Point, Rect, Size, Transform};
 
 use crate::memory::growing_data;
@@ -157,7 +158,16 @@ impl Canvas for CgCanvas<'_> {
     }
 
     fn image(&mut self, image: &Image, to: Rect, sampling: Sampling) {
+        let pixels = CGContext::ctm(self.cg());
+        let shown = PixelSize {
+            width: (to.width * pixels.a.abs()).round() as u32,
+            height: (to.height * pixels.d.abs()).round() as u32,
+        };
         let quality = match sampling {
+            // High spreads a line over its neighbours even where Medium is the plain average.
+            Sampling::Smooth if whole_part(shown, image.size).is_some() => {
+                CGInterpolationQuality::Medium
+            }
             Sampling::Smooth => CGInterpolationQuality::High,
             Sampling::Nearest => CGInterpolationQuality::None,
         };
@@ -435,6 +445,37 @@ mod tests {
             for (full, half) in full.iter().zip(&half) {
                 let expected = (128 + i32::from(*full)) / 2;
                 assert!((i32::from(*half) - expected).abs() <= 2, "{shape:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_on_whole_points_is_one_sharp_pixel_in_a_smaller_output() {
+        for part in [2, 3] {
+            let side = |cells: u32| PixelSize {
+                width: cells,
+                height: cells,
+            };
+            let (output, full) = (side(16), side(16 * part));
+            let dark = |x: u32| x % 6 == 2;
+            let row = (0..full.width).flat_map(|x| match dark(x / part) {
+                true => [0, 0, 0, 255],
+                false => [255; 4],
+            });
+            let row: Vec<u8> = row.collect();
+            let mut source = Source::new(Image::new(full, row.repeat(full.height as usize)));
+            let document = Document {
+                output_size: Some(output),
+                ..Document::default()
+            };
+            let image = render(output, |canvas| document.paint_output(canvas, &mut source));
+            let image = image.unwrap();
+            let data = CGDataProvider::data(CGImage::data_provider(Some(&image)).as_deref());
+            let data = data.unwrap().to_vec();
+            for line in data.chunks_exact(CGImage::bytes_per_row(Some(&image))) {
+                let blue: Vec<u8> = (0..16).map(|x| line[x * 4]).collect();
+                let wanted: Vec<u8> = (0..16).map(|x| if dark(x) { 0 } else { 255 }).collect();
+                assert_eq!(blue, wanted, "1/{part}");
             }
         }
     }

@@ -31,7 +31,7 @@ for text in "$texts"/*; do
     esac
 done
 install -D -m 644 "${BRAND_LINUX_ICON:-assets/app.svg}" "$root/$share/icons/hicolor/scalable/apps/$BRAND_ID.svg"
-for icon in tray:symbolic tray-recording:recording-symbolic; do
+for icon in tray:symbolic tray-recording:recording-symbolic tray-update:update-symbolic; do
     install -D -m 644 "linux/icons/${icon%%:*}.svg" "$root/$share/icons/hicolor/scalable/status/$BRAND_ID-${icon#*:}.svg"
 done
 # The name of this file is the id for the portals. KWin finds it by the program, and gives it the pictures of the screen.

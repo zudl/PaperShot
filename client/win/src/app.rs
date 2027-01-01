@@ -79,7 +79,8 @@ type Dialog = Box<dyn FnOnce(&Captures<System>) + Send>;
 pub(crate) struct App {
     window: HWND,
     icon: RefCell<NOTIFYICONDATAW>,
-    icons: Cell<[HICON; 2]>,
+    /// Idle, recording, an update is ready.
+    icons: Cell<[HICON; 3]>,
     taskbar_created: u32,
     settings: settings::State,
     selection: RefCell<Option<Selection>>,
@@ -224,7 +225,13 @@ fn run_tray() -> Result<()> {
             app.system.clone(),
             &app.settings.ways,
             |news| {
-                with(|app| app.settings.update_heard(news));
+                with(|app| {
+                    app.settings.update_heard(news);
+                    let recording = app.icon.borrow().hIcon == app.icons.get()[1];
+                    if !recording {
+                        app.show_status("");
+                    }
+                });
             },
         );
         // The first capture of a process is twice slower than the next ones.
@@ -670,8 +677,8 @@ impl App {
     fn retint(&self) -> Result<()> {
         let icons = tray_icons(unsafe { GetModuleHandleW(None)? }.into())?;
         let mut icon = self.icon.borrow_mut();
-        let recording = icon.hIcon == self.icons.get()[1];
-        icon.hIcon = icons[usize::from(recording)];
+        let shown = self.icons.get().iter().position(|old| *old == icon.hIcon);
+        icon.hIcon = icons[shown.unwrap_or(0)];
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &*icon) };
         for old in self.icons.replace(icons) {
             let _ = unsafe { DestroyIcon(old) };
@@ -682,8 +689,13 @@ impl App {
     fn show_status(&self, note: &str) {
         let mut icon = self.icon.borrow_mut();
         icon.szTip = [0; 128];
+        let (shown, note) = match self.settings.updates.ready() {
+            _ if !note.is_empty() => (1, note),
+            Some(_) => (2, "(update ready)"),
+            None => (0, ""),
+        };
         write_wide(&mut icon.szTip, format!("{NAME} {note}").trim_end());
-        icon.hIcon = self.icons.get()[usize::from(!note.is_empty())];
+        icon.hIcon = self.icons.get()[shown];
         let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &*icon) };
     }
 
@@ -779,6 +791,12 @@ impl App {
             let choose = || -> Result<usize> {
                 let mut id = 0;
                 let shown = if placing { &[][..] } else { &MENU[..] };
+                if let Some((sizes, _)) = self.captures.glance().filter(|_| !placing) {
+                    let library = actions.iter().position(|id| *id == "library.open");
+                    let sizes = HSTRING::from(sizes.join(" · ☁ "));
+                    AppendMenuW(menu, MF_STRING, library.map_or(0, |at| at + 1), &sizes)?;
+                    AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+                }
                 for (index, group) in shown.iter().enumerate() {
                     for action in group.iter().map(|id| Action::find(id)) {
                         id += 1;
@@ -847,8 +865,8 @@ impl App {
     }
 }
 
-/// Idle and during a recording, for the colour of the taskbar.
-fn tray_icons(instance: HINSTANCE) -> Result<[HICON; 2]> {
+/// Idle, during a recording and with an update ready, for the colour of the taskbar.
+fn tray_icons(instance: HINSTANCE) -> Result<[HICON; 3]> {
     let mut light = 0u32;
     let mut size = size_of_val(&light) as u32;
     // Without the value Windows has only the dark taskbar.
@@ -863,9 +881,9 @@ fn tray_icons(instance: HINSTANCE) -> Result<[HICON; 2]> {
             Some(&mut size),
         )
     };
-    let first: usize = if light == 0 { 4 } else { 2 };
+    let first: usize = if light == 0 { 5 } else { 2 };
     let load = |id: usize| unsafe { LoadIconMetric(Some(instance), PCWSTR(id as _), LIM_SMALL) };
-    Ok([load(first)?, load(first + 1)?])
+    Ok([load(first)?, load(first + 1)?, load(first + 2)?])
 }
 
 fn current_monitor() -> Result<HMONITOR> {

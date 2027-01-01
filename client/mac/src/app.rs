@@ -12,16 +12,18 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSAccessibility, NSAttributedStringAttachmentConveniences};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationTerminateReply, NSBeep, NSButton, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemValidation, NSPasteboard, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength, NSWindow,
+    NSFont, NSFontAttributeName, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemValidation,
+    NSPasteboard, NSStatusBar, NSStatusItem, NSTextAttachment, NSVariableStatusItemLength,
+    NSWindow,
 };
 use objc2_foundation::{
-    NSArray, NSData, NSNotification, NSObject, NSObjectProtocol, NSRect, NSRunLoop, NSString,
-    NSURL, ns_string,
+    NSArray, NSAttributedString, NSData, NSMutableAttributedString, NSNotification, NSObject,
+    NSObjectProtocol, NSRange, NSRect, NSRunLoop, NSString, NSURL, ns_string,
 };
 use papershot_core::brand::{FOLDER, NAME};
 use papershot_core::canvas::{Image, TextMeasure};
@@ -72,7 +74,12 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 struct App {
     mtm: MainThreadMarker,
     status: Retained<NSStatusItem>,
-    icons: [Retained<NSImage>; 2],
+    /// Idle, recording, an update is ready.
+    icons: [Retained<NSImage>; 3],
+    /// The sizes of the Library; chosen, it opens.
+    glance_item: Retained<NSMenuItem>,
+    /// Of the captures here and in the cloud.
+    marks: [Option<Retained<NSImage>>; 2],
     settings: settings::State,
     history: PathBuf,
     captures: Captures<System>,
@@ -154,7 +161,10 @@ define_class!(
     unsafe impl NSMenuDelegate for MenuTarget {
         #[unsafe(method(menuWillOpen:))]
         fn menu_opens(&self, _: &NSMenu) {
-            with(|app| app.captures.recording.borrow().hold(true));
+            with(|app| {
+                app.show_glance();
+                app.captures.recording.borrow().hold(true);
+            });
         }
 
         #[unsafe(method(menuDidClose:))]
@@ -168,7 +178,9 @@ define_class!(
         fn validate(&self, item: &NSMenuItem) -> bool {
             let mut enabled = true;
             with(|app| {
-                if let Some((action, _)) = app.action_items.iter().find(|(_, own)| &**own == item) {
+                let own = app.action_items.iter().find(|(_, own)| &**own == item);
+                let sizes = || (&*app.glance_item == item).then(|| &ACTIONS[item.tag() as usize]);
+                if let Some(action) = own.map(|(action, _)| *action).or_else(sizes) {
                     let area = app.captures.previous.get().is_some();
                     enabled =
                         app.takes(action) && action.is_enabled(area, || has_captures(&app.history));
@@ -304,6 +316,20 @@ pub fn run() {
             0,
         )
     };
+    let glance_item = unsafe {
+        menu.insertItemWithTitle_action_keyEquivalent_atIndex(
+            ns_string!(""),
+            Some(sel!(run:)),
+            ns_string!(""),
+            0,
+        )
+    };
+    unsafe { glance_item.setTarget(Some(&target)) };
+    let library = ACTIONS
+        .iter()
+        .position(|action| action.id == "library.open");
+    glance_item.setTag(library.expect("an action") as isize);
+    menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 1);
     let update_item = add_item(&menu, ns_string!(""), sel!(update:), ns_string!(""));
     unsafe { update_item.setTarget(Some(&target)) };
     update_item.setHidden(true);
@@ -327,6 +353,9 @@ pub fn run() {
         mtm,
         status,
         icons: status_icons(),
+        glance_item,
+        marks: [ns_string!("desktopcomputer"), ns_string!("cloud")]
+            .map(|mark| NSImage::imageWithSystemSymbolName_accessibilityDescription(mark, None)),
         settings,
         captures: Captures::new(System, writer, &server, ways),
         history,
@@ -539,7 +568,37 @@ impl App {
         self.update_item.setHidden(line.is_none());
         let (title, enabled) = line.unwrap_or_default();
         self.update_item.setTitle(&NSString::from_str(&title));
+        self.show_icon();
         enabled
+    }
+
+    fn show_glance(&self) {
+        let (sizes, said) = self.captures.glance().unwrap_or_default();
+        let line = self
+            .status
+            .menu(self.mtm)
+            .and_then(|menu| menu.itemAtIndex(1));
+        for item in [Some(self.glance_item.clone()), line].into_iter().flatten() {
+            item.setHidden(sizes.is_empty());
+        }
+        let text = NSMutableAttributedString::new();
+        for (mark, size) in self.marks.iter().zip(sizes) {
+            let picture = NSTextAttachment::new();
+            picture.setImage(mark.as_deref());
+            let picture = NSAttributedString::attributedStringWithAttachment(&picture);
+            text.appendAttributedString(&picture);
+            let size = NSString::from_str(&format!(" {size}   "));
+            text.appendAttributedString(&NSAttributedString::from_nsstring(&size));
+        }
+        let all = NSRange::new(0, text.length());
+        unsafe {
+            text.addAttribute_value_range(NSFontAttributeName, &NSFont::menuFontOfSize(0.0), all)
+        };
+        let said = NSString::from_str(&said);
+        self.glance_item.setAttributedTitle(Some(&text));
+        // The pictures have no words.
+        self.glance_item.setAccessibilityTitle(Some(&said));
+        self.glance_item.setToolTip(Some(&said));
     }
 
     fn update(&self) {
@@ -581,11 +640,20 @@ impl App {
         };
         self.note_item.setTitle(&NSString::from_str(&title));
         self.note_item.setHidden(note.is_empty());
-        if let Some(button) = self.status.button(self.mtm) {
-            let icon = &self.icons[usize::from(!note.is_empty())];
-            if button.image().as_ref() != Some(icon) {
-                button.setImage(Some(icon));
-            }
+        self.show_icon();
+    }
+
+    fn show_icon(&self) {
+        let busy = !self.note_item.isHidden();
+        let icon = match self.update_item.isHidden() {
+            _ if busy => &self.icons[1],
+            true => &self.icons[0],
+            false => &self.icons[2],
+        };
+        if let Some(button) = self.status.button(self.mtm)
+            && button.image().as_ref() != Some(icon)
+        {
+            button.setImage(Some(icon));
         }
     }
 
@@ -663,6 +731,7 @@ impl App {
                     with(App::cancel);
                 });
             selection.overlays.links.set(link);
+            selection.overlays.in_points(app.settings.in_points());
             selection.overlays.record(record);
             app.selection.replace(Some(selection));
             changed(&System);
@@ -1176,6 +1245,12 @@ impl captures::Shell for System {
         with(|app| app.settings.server_checked(result));
     }
 
+    fn in_points(&self) -> bool {
+        let mut on = false;
+        with(|app| on = app.settings.in_points());
+        on
+    }
+
     fn expiry_days(&self) -> Option<u16> {
         let mut days = None;
         with(|app| days = app.settings.upload_expiry_days());
@@ -1357,31 +1432,38 @@ pub fn fail(what: &'static str, why: String) {
     DispatchQueue::main().exec_async(move || present(alert));
 }
 
-/// The recording icon cannot be a template because its dot must stay red.
-fn status_icons() -> [Retained<NSImage>; 2] {
+fn image(svg: &str) -> Retained<NSImage> {
+    NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(svg.as_bytes())).expect("SVG")
+}
+
+/// The recording and update icons cannot be templates because their marks keep a colour.
+fn status_icons() -> [Retained<NSImage>; 3] {
     const MARK: &str = include_str!("../../assets/menubar.svg");
     const RECORDING: &str = include_str!("../../assets/menubar-recording.svg");
-    let image = |svg: &str| {
-        NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(svg.as_bytes())).expect("SVG")
-    };
+    const UPDATE: &str = include_str!("../../assets/menubar-update.svg");
     let idle = image(MARK);
     idle.setTemplate(true);
-    let light = image(RECORDING);
-    let dark = image(&RECORDING.replace("stroke=\"#000\"", "stroke=\"#fff\""));
-    let paint = RcBlock::new(move |bounds: NSRect| {
-        // Of the bar: it follows the wallpaper, not the system.
-        let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
-        let name = NSAppearance::currentDrawingAppearance()
-            .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&names));
-        let is_dark = name.is_some_and(|name| &*name == names[1]);
-        if is_dark { &dark } else { &light }.drawInRect(bounds);
-        true.into()
-    });
-    let recording = NSImage::imageWithSize_flipped_drawingHandler(idle.size(), false, &paint);
+    let coloured = |svg: &str| {
+        let light = image(svg);
+        let dark = image(&svg.replace("stroke=\"#000\"", "stroke=\"#fff\""));
+        let paint = RcBlock::new(move |bounds: NSRect| {
+            // Of the bar: it follows the wallpaper, not the system.
+            let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
+            let name = NSAppearance::currentDrawingAppearance()
+                .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&names));
+            let is_dark = name.is_some_and(|name| &*name == names[1]);
+            if is_dark { &dark } else { &light }.drawInRect(bounds);
+            true.into()
+        });
+        NSImage::imageWithSize_flipped_drawingHandler(idle.size(), false, &paint)
+    };
+    let (recording, update) = (coloured(RECORDING), coloured(UPDATE));
     for icon in [&idle, &recording] {
         icon.setAccessibilityDescription(Some(ns_string!(env!("APP_NAME"))));
     }
-    [idle, recording]
+    let ready = ns_string!(concat!(env!("APP_NAME"), ", update ready"));
+    update.setAccessibilityDescription(Some(ready));
+    [idle, recording, update]
 }
 
 fn main_menu(mtm: MainThreadMarker, target: &MenuTarget) -> Retained<NSMenu> {

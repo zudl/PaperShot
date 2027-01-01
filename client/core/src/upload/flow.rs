@@ -1138,6 +1138,7 @@ impl<S: captures::Shell> Captures<S> {
         };
         match result {
             Ok(link) => {
+                self.sent(&job.capture.snapshot);
                 self.refresh_library();
                 self.uploaded(&job, link);
                 self.read_cloud();

@@ -67,6 +67,7 @@ struct Shared {
     lines: RefCell<Vec<Line>>,
     revision: Cell<u32>,
     note: RefCell<String>,
+    update: Cell<bool>,
 }
 
 pub struct Tray {
@@ -88,6 +89,7 @@ impl Tray {
             lines: RefCell::default(),
             revision: Cell::new(1),
             note: RefCell::default(),
+            update: Cell::default(),
         });
         let about = DBusNodeInfo::for_xml(INTERFACES).map_err(io::Error::other)?;
         for (path, name) in [(ITEM_PATH, ITEM), (MENU_PATH, MENU)] {
@@ -131,6 +133,12 @@ impl Tray {
         let _ = self.bus.emit_signal(None, path, interface, name, body);
     }
 
+    /// An update is ready: the icon of rest tells it.
+    pub fn update(&self) {
+        self.shared.update.set(true);
+        self.status(&self.shared.note.take());
+    }
+
     /// Beside the name; empty: nothing, and the icon of rest.
     pub fn status(&self, note: &str) {
         self.shared.note.replace(note.into());
@@ -156,7 +164,9 @@ impl Shared {
 
     fn property(&self, interface: &str, name: &str) -> Variant {
         let note = self.note.borrow();
-        let title = format!("{NAME} {note}").trim_end().to_owned();
+        let update = note.is_empty() && self.update.get();
+        let said = if update { "(update ready)" } else { &note };
+        let title = format!("{NAME} {said}").trim_end().to_owned();
         let status = if interface == MENU {
             "normal"
         } else {
@@ -167,6 +177,7 @@ impl Shared {
             "Id" => EDITION.to_variant(),
             "Title" => title.to_variant(),
             "Status" => status.to_variant(),
+            "IconName" if update => format!("{EDITION}-update-symbolic").to_variant(),
             "IconName" if note.is_empty() => format!("{EDITION}-symbolic").to_variant(),
             "IconName" => format!("{EDITION}-recording-symbolic").to_variant(),
             // A plain click opens the menu too.

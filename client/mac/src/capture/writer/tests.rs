@@ -215,9 +215,13 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
     overlay.drag((30.0, 20.0), (279.0, 179.0));
     overlay.key(Key::KeyB, NONE);
     overlay.drag((90.0, 50.0), (110.0, 62.0));
-    let Some(overlay::Command::Finish { area, drawn, .. }) = overlay.key(Key::Enter, NONE) else {
+    let Some(overlay::Command::Finish {
+        area, mut drawn, ..
+    }) = overlay.key(Key::Enter, NONE)
+    else {
         panic!("not finished");
     };
+    drawn.document.output_size = papershot_core::document::in_points(area.size(), 2.0);
     let item = answer(&mut writer, |send| {
         writer::Order::Capture(Capture {
             frame: frame(),
@@ -233,8 +237,8 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
         &here,
         &item,
         PixelSize {
-            width: 250,
-            height: 160,
+            width: 125,
+            height: 80,
         },
     );
 

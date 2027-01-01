@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::canvas::{Canvas, Color, Image, Path, Sampling, Stroke, TextMeasure};
-use crate::document::{Document, distance, whole};
+use crate::document::{Document, distance, in_points, whole};
 use crate::editor::{Ask, Output, Session};
 use crate::event::{Button, DRAG_THRESHOLD, Event, Key, Modifiers, View};
 use crate::geometry::{PixelRect, PixelSize, Point, Rect, Size};
@@ -52,6 +52,8 @@ pub struct Drawn {
     /// In pixels of its area.
     pub document: Document,
     pub tool: Tool,
+    /// Its output size is final.
+    pub sized: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +90,7 @@ pub struct Overlay {
     keymap: Rc<Keymap>,
     mode: Mode,
     records: bool,
+    in_points: bool,
     view: View,
     theme: Theme,
     focused: bool,
@@ -127,6 +130,7 @@ impl Overlay {
             keymap,
             mode: annotate.map_or(Mode::Commit, Mode::Annotate),
             records: false,
+            in_points: false,
             view,
             theme: Theme::new(view),
             focused: false,
@@ -168,6 +172,7 @@ impl Overlay {
         }
         let document = Document {
             crop: (area != whole(self.frame.size)).then_some(area),
+            output_size: in_points(area.size(), self.part()),
             ..Document::default()
         };
         let mut session = Session::new(
@@ -243,7 +248,11 @@ impl Overlay {
                 let tool = session.annotator.chosen;
                 out.push(Effect::Command(Command::Finish {
                     area,
-                    drawn: Drawn { document, tool },
+                    drawn: Drawn {
+                        document,
+                        tool,
+                        sized: self.in_points,
+                    },
                     output,
                 }));
             }
@@ -293,7 +302,7 @@ impl Overlay {
 
     fn nudge(&mut self, dx: f64, dy: f64) -> Option<Effect<Command>> {
         let at = self.pointer?;
-        let step = if self.modifiers.shift { 10.0 } else { 1.0 };
+        let step = if self.modifiers.shift { 10.0 } else { 1.0 } * self.part();
         let limit = |value: f64, length: u32| value.clamp(0.0, f64::from(length) - 1.0);
         let to = Point::new(
             limit(at.x.floor() + dx * step, self.frame.size.width),
@@ -307,6 +316,14 @@ impl Overlay {
         Some(Effect::Command(Command::MovePointer(to)))
     }
 
+    /// Pixels for one of the output. Recordings have a scale of their own.
+    fn part(&self) -> f64 {
+        match self.in_points && !self.records {
+            true => self.view.scale.floor().max(1.0),
+            false => 1.0,
+        }
+    }
+
     fn area(&self) -> Option<PixelRect> {
         self.target().map(|(area, _)| area)
     }
@@ -314,7 +331,21 @@ impl Overlay {
     fn target(&self) -> Option<(PixelRect, Option<usize>)> {
         let at = self.pointer?;
         if let Some(drag) = self.drag.as_ref().filter(|drag| drag.moved) {
-            let area = dragged(drag.from, at, self.modifiers, self.frame.size);
+            // In whole pixels of the output: else thin lines would spread over two of them.
+            let part = self.part();
+            let cell = |at: Point| Point::new(at.x / part, at.y / part);
+            let part = part as u32;
+            let cells = PixelSize {
+                width: self.frame.size.width / part,
+                height: self.frame.size.height / part,
+            };
+            let area = dragged(cell(drag.from), cell(at), self.modifiers, cells);
+            let area = PixelRect {
+                x: area.x * part as i32,
+                y: area.y * part as i32,
+                width: area.width * part,
+                height: area.height * part,
+            };
             return Some((area, None));
         }
         Some(window_at(&self.windows, at).map_or_else(
@@ -470,7 +501,9 @@ impl Overlay {
 
         let left = loupe.x + theme.px(8.0);
         let row = picture.bottom() + theme.px(11.0);
-        let size = format!("{} × {}", area.width, area.height);
+        let output = in_points(area.size(), self.part());
+        let PixelSize { width, height } = output.unwrap_or(area.size());
+        let size = format!("{width} × {height}");
         theme.text(canvas, &size, left, row, theme.text);
         canvas.stroke(
             &Path::rounded_rect(loupe, theme.px(6.0)),
@@ -712,6 +745,16 @@ impl<D: Copy + PartialEq, H: Window<Overlay>> Selection<D, H> {
             overlay.update(|overlay| {
                 overlay.records = records;
                 vec![Effect::Redraw(overlay.frame.size.into())]
+            });
+        }
+    }
+
+    /// Screenshots are given out at their size in points, and the overlays show that.
+    pub fn in_points(&self, on: bool) {
+        for (_, overlay) in &self.monitors {
+            overlay.update(|overlay| {
+                overlay.in_points = on;
+                Vec::new()
             });
         }
     }

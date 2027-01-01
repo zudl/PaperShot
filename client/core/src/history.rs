@@ -164,6 +164,8 @@ pub(crate) const NEWER: &str = concat!(
 );
 const META: &str = "meta.json";
 const ORIGINAL: &str = "original.png";
+/// Of what a recovery sets aside.
+const KEPT: &str = "kept";
 pub(crate) const DELETED: &str = ".deleted-";
 const MEDIA: [&str; 3] = ["png", "mp4", "gif"];
 const NAME_LETTERS: usize = 80;
@@ -304,13 +306,26 @@ impl Item {
         })
     }
 
+    /// The original has more pixels, and nothing else.
+    fn is_only_smaller(&self) -> bool {
+        let Meta { document, size, .. } = &self.meta;
+        document.output_size.is_some_and(|output| {
+            let resized = Document {
+                output_size: document.output_size,
+                ..Document::default()
+            };
+            *document == resized && output.width <= size.width && output.height <= size.height
+        })
+    }
+
     /// The links of what it shows now that end after `until`, by the clock of the server; none if
     /// there is something here that never got there.
     pub(crate) fn online(&self, until: u64) -> impl Iterator<Item = &Upload> {
         let whole = !self.meta.is_newer()
             && self.meta.rev == self.meta.output_rev
             && self.meta.trim.is_none()
-            && !self.original().exists();
+            && (!self.original().exists() || self.is_only_smaller())
+            && !self.original().with_extension(KEPT).exists();
         self.meta.uploads.iter().filter(move |link| {
             whole && link.output_rev == self.meta.output_rev && link.expires_at > until
         })
@@ -334,6 +349,18 @@ impl Item {
     /// The capture before edits; exists once it was edited.
     fn original(&self) -> PathBuf {
         self.output.with_file_name(ORIGINAL)
+    }
+
+    /// Of the output, and of what it was made from when that is another file.
+    pub fn bytes(&self) -> (u64, u64) {
+        let size = |file: &Path| fs::metadata(file).map_or(0, |file| file.len());
+        let source = self.source();
+        let undo = if source == self.output {
+            0
+        } else {
+            size(&source)
+        };
+        (size(&self.output), undo)
     }
 
     /// What `meta.document` was drawn on.
@@ -714,7 +741,13 @@ impl History {
                 return true;
             };
             let list = list.filter(|_| Revision::from(&*item) == *revision);
-            let bytes = fs::metadata(&item.output).map_or(0, |file| file.len());
+            let (output, source) = (&item.output, item.source());
+            let source = Some(&source).filter(|source| *source != output);
+            let files = [output].into_iter().chain(source);
+            let bytes: u64 = files
+                .filter_map(|file| fs::metadata(file).ok())
+                .map(|file| file.len())
+                .sum();
             let held = self.held.iter().any(|(held, _)| *held == id);
             let gone = (!held && !item.meta.keep).then(|| remove(item, list, self.trash, now));
             match gone {
@@ -1079,12 +1112,12 @@ fn load(
             return Err(io::ErrorKind::InvalidData.into());
         }
         if path.exists() {
-            fs::rename(&path, path.with_extension("kept"))?;
+            fs::rename(&path, path.with_extension(KEPT))?;
         }
         if let Some(original) = original.take() {
             // The marks between it and the output are lost: it is no longer what the output shows,
             // and can have what a redaction hides. It stays in the folder, under a name nobody opens.
-            fs::rename(&original, original.with_extension("kept"))?;
+            fs::rename(&original, original.with_extension(KEPT))?;
         }
         // Before the recovery: it writes the file again.
         let modified = fs::metadata(&output)?.modified()?;
@@ -1826,12 +1859,21 @@ mod tests {
         let late = 30 * DAY_MS + 9;
         let safe = late + SAFE_MS + 1;
         let png = &png()[..];
-        // The same, another file, ends soon, deleted on the web, with an original, not asked about.
-        for id in 1..=6 {
+        // The same, another file, ends soon, deleted on the web, with an original, not asked about,
+        // and the same in fewer pixels than its original.
+        for id in 1..=7 {
             history.add(id, "a.png", SIZE, png).unwrap();
         }
+        let smaller = Document {
+            output_size: Some(PixelSize {
+                width: 1,
+                height: 1,
+            }),
+            ..Document::default()
+        };
+        history.edit(7, smaller, png).unwrap();
         history.edit(5, document(1), png).unwrap();
-        let known: HashSet<_> = (1..=5).map(|id| id.to_string()).collect();
+        let known: HashSet<_> = (1..=5).chain([7]).map(|id| id.to_string()).collect();
         let list = cloud(
             late,
             &[
@@ -1839,6 +1881,7 @@ mod tests {
                 ("2", b"other", safe),
                 ("3", png, safe - 2),
                 ("5", png, safe),
+                ("7", png, safe),
             ],
         );
         for item in &mut history.items {
@@ -1866,7 +1909,60 @@ mod tests {
             .collect();
         trash.sort();
         assert_eq!(trash, ["2", "3", "4", "5", "6"]);
-        assert!(!root.0.join("1").exists());
+        assert!(!root.0.join("1").exists() && !root.0.join("7").exists());
+    }
+
+    #[test]
+    fn what_a_recovery_set_aside_is_never_erased_edited_since_or_not() {
+        let png = &png()[..];
+        let (late, safe) = (30 * DAY_MS + 9, 31 * DAY_MS + 9 + SAFE_MS);
+        let smaller = || Document {
+            output_size: Some(PixelSize {
+                width: 1,
+                height: 1,
+            }),
+            ..Document::default()
+        };
+        for by_retention in [false, true] {
+            let root = Root::new("aside");
+            let mut history = root.open(1);
+            for id in 1..=3 {
+                history.add(id, "a.png", SIZE, png).unwrap();
+            }
+            for id in 1..=2 {
+                history.edit(id, document(1), png).unwrap();
+                fs::write(root.0.join(format!("{id}/{META}")), "").unwrap();
+            }
+            let mut history = root.open(1);
+            for id in 2..=3 {
+                history.edit(id, smaller(), png).unwrap();
+            }
+            for item in &mut history.items {
+                item.meta.uploads.push(Upload {
+                    account: "a".into(),
+                    server: "s".into(),
+                    public_id: item.meta.created_at.to_string(),
+                    url: String::new(),
+                    output_rev: item.meta.output_rev,
+                    expires_at: safe,
+                });
+            }
+            let rows = ["1", "2", "3"].map(|id| (id, png, safe));
+            let list = cloud(late, &rows);
+            if by_retention {
+                history.expire(late, Some(&list));
+            } else {
+                let chosen: Vec<_> = history.items().iter().map(Revision::from).collect();
+                let freed = history.free(&chosen, Some(&list), late);
+                // The original too, as the question says.
+                let erased = 2 * png.len() as u64;
+                assert_eq!((freed.erased, freed.trashed), (erased, 2));
+            }
+            for id in ["1", "2"] {
+                assert!(root.trash().join(id).join("original.kept").exists());
+            }
+            assert!(!root.trash().join("3").exists() && !root.0.join("3").exists());
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::*;
 use crate::canvas::Image;
 use crate::canvas::recording::{Op, RecordingCanvas};
+use crate::document::in_points;
 use crate::event::Modifiers;
 
 const SIZE: PixelSize = PixelSize {
@@ -93,6 +94,61 @@ fn undoing_a_crop_gives_its_tool_back_unless_something_was_done_since() {
     session.set_tool::<()>(Tool::Arrow);
     session.undo::<()>();
     assert_eq!(session.tool(), Tool::Arrow, "chosen since");
+}
+
+#[test]
+fn a_capture_in_points_stays_so_through_crops_and_has_no_larger_state() {
+    let text = RecordingCanvas::default();
+    for (capture, points, crop, cropped) in [
+        (
+            pixels(401, 301),
+            pixels(200, 150),
+            pixels(5, 7),
+            pixels(2, 3),
+        ),
+        (
+            pixels(400, 300),
+            pixels(200, 150),
+            pixels(1, 100),
+            pixels(1, 50),
+        ),
+    ] {
+        let document = Document {
+            output_size: in_points(capture, 2.0),
+            ..Document::default()
+        };
+        let settings = ToolSettings::default();
+        let mut session = Annotator::new(Platform::Mac, capture, document, settings);
+        assert_eq!(session.output_size(), points);
+        session.set_crop::<()>(PixelRect {
+            x: 9,
+            y: 9,
+            width: crop.width,
+            height: crop.height,
+        });
+        session.apply_crop::<()>();
+        session.fit_canvas(&text);
+        assert_eq!(session.output_size(), cropped);
+        session.clear_crop::<()>();
+        session.fit_canvas(&text);
+        assert_eq!(session.output_size(), points);
+        while session.can_undo() {
+            session.undo::<()>();
+        }
+        assert_eq!(session.output_size(), points);
+    }
+
+    let settings = ToolSettings::default();
+    let document = Document::default();
+    let mut session = Annotator::new(Platform::Mac, pixels(401, 301), document, settings);
+    session.resize_side::<()>(true, 200);
+    session.commit_size();
+    session.fit_canvas(&text);
+    assert_eq!(session.output_size(), pixels(200, 150));
+}
+
+fn pixels(width: u32, height: u32) -> PixelSize {
+    PixelSize { width, height }
 }
 
 #[test]

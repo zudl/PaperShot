@@ -117,6 +117,25 @@ impl PixelRect {
         }
     }
 
+    /// It and what completes it to whole cells of `side`.
+    pub fn by(self, side: u32) -> Self {
+        let side = side.max(1);
+        let axis = |start: i32, length: u32| {
+            let first = start.div_euclid(side as i32) * side as i32;
+            (
+                first,
+                (length + (start - first) as u32).next_multiple_of(side),
+            )
+        };
+        let ((x, width), (y, height)) = (axis(self.x, self.width), axis(self.y, self.height));
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
     /// The part inside an image of `size`; empty when there is none.
     pub fn within(self, size: PixelSize) -> Self {
         let clamp = |start: i32, length: u32, limit: u32| {

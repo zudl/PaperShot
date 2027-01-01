@@ -3,10 +3,11 @@
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use std::{fs, io};
 
@@ -29,6 +30,10 @@ pub trait Shell: 'static {
     /// Inside `size`. On any thread.
     fn thumbnail(file: &Path, size: PixelSize) -> Thumbnail;
     fn encode(&self, image: &Image, scale: f64) -> Option<Vec<u8>>;
+    /// Pixels to a point in the output of a picture of `size` with `scale`.
+    fn density(&self, _: &Document, _size: PixelSize, scale: f64) -> f64 {
+        scale
+    }
     /// The contents of a small JPEG file. On any thread.
     fn jpeg(image: &Image) -> Option<Vec<u8>>;
     fn render(&self, size: PixelSize, paint: impl FnOnce(&mut dyn Canvas)) -> Option<Image>;
@@ -52,6 +57,28 @@ pub trait Shell: 'static {
     fn fail(&self, what: &'static str, why: String);
     /// What `Captures::busy` answers may be another now.
     fn activity() {}
+}
+
+/// Bytes of each capture here; `None`: not counted yet.
+static SIZES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+pub fn local_bytes() -> Option<u64> {
+    Some(SIZES.lock().ok()?.as_ref()?.values().sum())
+}
+
+/// Looks only at the files of new items and of `changed`. Before the main thread hears of the change.
+pub(crate) fn weigh(history: &History, changed: Option<u64>) {
+    let Ok(mut sizes) = SIZES.lock() else {
+        return;
+    };
+    let old = sizes.take().unwrap_or_default();
+    let size = |item: &Item| {
+        let id = item.meta.created_at;
+        let known = old.get(&id).filter(|_| changed != Some(id)).copied();
+        let count = || item.bytes().0 + item.bytes().1;
+        (id, known.unwrap_or_else(count))
+    };
+    *sizes = Some(history.items().iter().map(size).collect());
 }
 
 /// Tells of it once what is happening now has ended.
@@ -236,16 +263,25 @@ impl<S: Shell> Writer<S> {
     pub fn open(shell: S, root: PathBuf, retention_days: u16) -> Self {
         let paint_again = |original: &Path, document: &Document| {
             let (original, scale) = shell.decode(&fs::read(original)?)?;
+            let scale = shell.density(document, original.size, scale);
             draw(&shell, original, document)
                 .and_then(|image| shell.encode(&image, scale))
                 .ok_or_else(|| io::ErrorKind::InvalidData.into())
         };
         let recover = |file: &Path| shell.recover(file);
         let history = History::open(root, now(), retention_days, S::trash, paint_again, recover);
-        Self {
+        let writer = Self {
             shell,
             history,
             kept: true,
+        };
+        writer.weigh(None);
+        writer
+    }
+
+    fn weigh(&self, changed: Option<u64>) {
+        if let Ok(history) = &self.history {
+            weigh(history, changed);
         }
     }
 
@@ -311,6 +347,7 @@ impl<S: Shell> Writer<S> {
                 if let Ok(history) = &mut self.history {
                     history.set_retention(days, now());
                 }
+                self.weigh(None);
             }
             Order::Library(act) => act(&mut self.history),
             Order::Delete(ids, mine, done) => {
@@ -322,6 +359,7 @@ impl<S: Shell> Writer<S> {
                         Err(error) => result = Err(error),
                     }
                 }
+                self.weigh(None);
                 self.shell.post(move || done(result, links));
             }
         }
@@ -341,6 +379,9 @@ impl<S: Shell> Writer<S> {
 
     fn answer(&mut self, result: Result<(Item, Handed)>, stored: Stored, what: &'static str) {
         self.kept &= result.is_ok();
+        if let Ok((item, _)) = &result {
+            self.weigh(Some(item.meta.created_at));
+        }
         let result = result.map_err(|error| {
             let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
             match kind {
@@ -375,7 +416,8 @@ impl<S: Shell> Writer<S> {
             original.clone()
         };
         let change = Change::default();
-        let output = self.encode(&image, scale, copy, change.clone())?;
+        let density = self.shell.density(&document, original.size, scale);
+        let output = self.encode(&image, density, copy, change.clone())?;
         let name = format!("{}.png", self.shell.local_time());
         if edited {
             let original = self.shell.encode(&original, scale).ok_or(NOT_ENCODED)?;
@@ -395,6 +437,7 @@ impl<S: Shell> Writer<S> {
             original,
             scale,
         };
+        self.weigh(None);
         self.shell
             .post(move || stored(opened, file, change.get().copied()));
         Ok(())
@@ -419,6 +462,7 @@ impl<S: Shell> Writer<S> {
         });
         let first = |recording| (recording, S::thumbnail(&item.source(), FIRST).image);
         let shown = recording.ok().map(first);
+        self.weigh(None);
         self.shell.post(move || stored(item, file, shown));
         Ok(())
     }
@@ -445,6 +489,7 @@ impl<S: Shell> Writer<S> {
                 }
                 item
             } else {
+                let scale = self.shell.density(&document, original.size, scale);
                 let image = draw(&self.shell, original, &document).ok_or(NOT_ENCODED)?;
                 let png = self.shell.encode(&image, scale).ok_or(NOT_ENCODED)?;
                 let item = self.history()?.edit(id, document, &png)?.clone();

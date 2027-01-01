@@ -112,6 +112,8 @@ pub struct Settings {
     pub recording: Recording,
     pub server: Choice,
     pub check_updates: bool,
+    /// New screenshots of a Retina display are given out at their size in points.
+    pub in_points: bool,
     /// Other addresses of the server, from the user.
     pub reserve: Vec<String>,
     /// Of a newer version: read, never written.
@@ -194,6 +196,7 @@ impl Settings {
                 .unwrap_or_default(),
             server: Choice::from_value(value.get("server").unwrap_or(&Value::Null)),
             check_updates: field(value, "checkUpdates").unwrap_or(true),
+            in_points: field(value, "optimizeForRetina").unwrap_or(true),
             reserve: field(value, "reserve").unwrap_or_default(),
             newer: field::<u64>(value, "format").is_some_and(|format| format > FORMAT),
             login_due: field(value, "loginDue").unwrap_or(false),
@@ -213,6 +216,7 @@ impl Settings {
             "tools": self.tools,
             "recording": self.recording,
             "checkUpdates": self.check_updates,
+            "optimizeForRetina": self.in_points,
         });
         if let Some(days) = self.upload_expiry_days {
             value["uploadExpiryDays"] = days.into();
@@ -356,6 +360,10 @@ impl<S: Shell> State<S> {
 
     pub fn retention_days(&self) -> u16 {
         self.value.borrow().retention_days
+    }
+
+    pub fn in_points(&self) -> bool {
+        self.value.borrow().in_points
     }
 
     pub fn upload_expiry_days(&self) -> Option<u16> {
@@ -522,6 +530,10 @@ impl<S: Shell> State<S> {
             }
             Command::CheckUpdates(on) => {
                 next.check_updates = on;
+                self.save(next)
+            }
+            Command::InPoints(on) => {
+                next.in_points = on;
                 self.save(next)
             }
             Command::Update(act) => {
