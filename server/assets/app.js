@@ -274,7 +274,10 @@ function view(picture) {
   stop();
   part('figure').append(...(picture.querySelector('.play') ? film(file, picture.querySelector('img')) : [still(file, name)]));
   document.title = title.replace('Library', () => name);
-  if (!viewer.open) viewer.showModal();
+  if (viewer.open) return;
+  const root = document.documentElement;
+  root.style.setProperty('--scrollbar', `${innerWidth - root.clientWidth}px`);
+  viewer.showModal();
 }
 
 function still(src, alt) {
@@ -359,6 +362,18 @@ document.addEventListener('keydown', (event) => {
     view(next);
   }
 });
+
+// The close button over a file is there while the pointer moves.
+let resting;
+for (const type of ['pointermove', 'pointerdown']) {
+  document.addEventListener(type, ({ target }) => {
+    const open = target.closest?.('.viewer');
+    if (!open) return;
+    open.classList.add('moving');
+    clearTimeout(resting);
+    resting = setTimeout(() => open.classList.remove('moving'), 2000);
+  });
+}
 
 // The same form post and page as without this script, but the scroll position stays.
 document.addEventListener('submit', async (event) => {

@@ -28,6 +28,7 @@
     <button type="button" data-copy="{{ base }}/m/{{ media.public_id }}">Copy Link</button>
     <a class="button" href="/f/{{ media.public_id }}?download">Download</a>
     {% include "theme.html" %}
+    {% if own %}{% include "close.html" %}{% endif %}
   </header>
   <figure>
     {% if poster.is_some() %}<video src="/f/{{ media.public_id }}" poster="/f/{{ media.public_id }}/poster" controls playsinline preload="metadata"></video>

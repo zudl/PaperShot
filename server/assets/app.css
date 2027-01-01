@@ -250,12 +250,22 @@ tbody tr + tr, thead + tbody tr { border-top: 1px solid var(--line); }
 dialog.viewer { width: 100%; max-height: none; border: 0; background: var(--page); color: inherit; }
 dialog:not([open]) { display: none; }
 /* The same width without the scrollbar: in other columns the library would lose its place. */
-html:has(dialog[open]) { overflow: hidden; scrollbar-gutter: stable; }
+html:has(dialog[open]) { overflow: hidden; }
+html:has(dialog[open]) body { padding-right: var(--scrollbar); }
 .viewer { display: flex; flex-direction: column; max-width: none; height: 100dvh; padding: 0; }
 .viewer h1 { flex: 1; overflow: hidden; margin: 0; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .viewer .who { flex: none; }
 .viewer .bar { gap: 10px; }
-.viewer figure { position: relative; display: flex; flex: 1; min-height: 0; margin: 0; overflow: auto; }
+.close {
+  position: absolute; top: calc(100% + 14px); right: 20px; display: grid; place-items: center; width: 48px; height: 48px;
+  border-radius: 50%; background: rgb(0 0 0 / 38%); opacity: 0; transition: opacity .2s, background .2s;
+}
+.close path { fill: none; stroke: #fff; stroke-width: 1.5; stroke-linecap: round; }
+.viewer.moving .close, .close:is(:hover, :focus-visible) { opacity: 1; }
+/* The first tap shows it. */
+@media (hover: none) { .viewer:not(.moving) .close { pointer-events: none; } }
+.close:hover { background: rgb(0 0 0 / 62%); }
+.viewer figure { position: relative; display: flex; flex: 1; min-height: 0; margin: 0; overflow: auto; outline: 0; }
 .viewer img { max-width: 100%; max-height: 100%; margin: auto; }
 .viewer .cover { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; cursor: auto; }
 /* The poster is smaller than the video: at their own sizes the page would jump. */
