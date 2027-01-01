@@ -7,7 +7,9 @@ use std::thread;
 
 use papershot_core::canvas::Image;
 use papershot_core::ear::Ear;
-use papershot_core::editor::trim::{self, Command, Media as _, Range, SECOND, Store, THUMB, Trim};
+use papershot_core::editor::trim::{
+    self, Command, Media as _, Range, SECOND, Stop, Store, THUMB, Trim,
+};
 use papershot_core::geometry::{PixelSize, Rect, Size};
 use papershot_core::gif::{self, Player};
 use papershot_core::history::writer::Shell as _;
@@ -63,6 +65,7 @@ pub(crate) fn open(
     let initial = surface.current();
     let fit = |scale, room| Trim::window_size(size, scale, room);
     let media = Rc::new(RefCell::new(None::<Media>));
+    let stop = Stop::default();
     let tab: Rc<OnceCell<Host<Ear>>> = Rc::default();
     let command = {
         let (media, opened, tab) = (media.clone(), opened.clone(), tab.clone());
@@ -86,19 +89,39 @@ pub(crate) fn open(
         editor::placed(monitor, fit)?,
         surface,
         command,
-        closed,
+        {
+            let stop = stop.clone();
+            move || {
+                stop.ask();
+                closed();
+            }
+        },
     )?;
     let window = host.window().ok_or_else(windows::core::Error::empty)?;
     let load = {
         let (system, opened) = (system.clone(), opened.clone());
+        let stop = stop.clone();
         move || {
             if opened.movie.is_some() {
                 return Video::open(window, &path, size, system.clone(), id).map(Media::Video);
             }
             let system = system.clone();
-            let show = move |picture: io::Result<_>| match picture {
-                Ok(picture) => system.post(move || update(id, |surface| surface.picture(picture))),
-                Err(error) => system.fail("Could not preview the recording.", error.to_string()),
+            let stop = stop.clone();
+            let show = move |picture: io::Result<_>| {
+                if stop.is_asked() {
+                    return;
+                }
+                let stop = stop.clone();
+                system.post(move || {
+                    if !stop.is_asked() {
+                        match picture {
+                            Ok(picture) => update(id, |surface| surface.picture(picture)),
+                            Err(error) => with(|app| {
+                                app.tell("Could not preview the recording.", error.to_string())
+                            }),
+                        }
+                    }
+                });
             };
             let (timeline, hold) = (opened.timeline.clone(), opened.hold.clone());
             let player = Player::start(path.clone(), timeline, hold, show)?;
@@ -116,7 +139,7 @@ pub(crate) fn open(
     if let Some(attached) = attached {
         let _ = tab.set(attached);
     }
-    show_strip(system, opened, id)?;
+    show_strip(system, opened, id, stop)?;
     if !quietly {
         host.show();
     }
@@ -187,19 +210,28 @@ unsafe extern "system" fn watch(
 }
 
 /// Without them the strip stays empty, and still cuts.
-fn show_strip(system: System, opened: Opened, id: u64) -> Result<()> {
+fn show_strip(system: System, opened: Opened, id: u64, stop: Stop) -> Result<()> {
     let work = move || {
+        if stop.is_asked() {
+            return;
+        }
         let Ok(_thread) = host::UiThread::new() else {
             return;
         };
         let path = opened.item.source();
         let shrink = |image: &Image| canvas::shrink(image, THUMB).ok();
         let strip = match &opened.movie {
-            Some(_) => file::strip(&path, &opened.timeline, shrink),
-            None => gif::strip(&path, &opened.timeline, shrink),
+            Some(movie) => file::strip(&path, &opened.timeline, movie, &stop, shrink),
+            None => gif::strip(&path, &opened.timeline, Some(&stop), shrink),
         };
-        let strip = strip.unwrap_or_default();
-        system.post(move || update(id, |surface| surface.show_strip(strip)));
+        if !stop.is_asked() {
+            let strip = strip.unwrap_or_default();
+            system.post(move || {
+                if !stop.is_asked() {
+                    update(id, |surface| surface.show_strip(strip));
+                }
+            });
+        }
     };
     thread::Builder::new().name("strip".into()).spawn(work)?;
     Ok(())

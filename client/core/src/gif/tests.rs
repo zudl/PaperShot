@@ -34,7 +34,14 @@ fn trim_drops_whole_frames_and_makes_the_first_retained_delta_complete() {
         start: SECOND / 5,
         end: SECOND * 3 / 5,
     };
-    trim(&input, &output, range).unwrap();
+    trim(
+        &input,
+        &output,
+        range,
+        &timeline(&input).unwrap(),
+        &Stop::default(),
+    )
+    .unwrap();
     let mut frames = decoder(&output, true).unwrap();
     assert_eq!(frames.repeat(), Repeat::Infinite);
     for i in 0..4 {

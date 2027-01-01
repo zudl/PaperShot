@@ -13,13 +13,13 @@ use std::time::Duration;
 use glib::MainLoop;
 use papershot_core::canvas::Image;
 use papershot_core::captures::{Busy, Captures, QUIT_TIMEOUT};
-use papershot_core::document::{Document, whole};
+use papershot_core::document::whole;
 use papershot_core::editor::Output;
 use papershot_core::geometry::{PixelRect, PixelSize, Point};
 use papershot_core::history::has_captures;
 use papershot_core::history::writer::{Shell as _, drain};
 use papershot_core::keymap::{Action, DISCARD, MENU, Platform};
-use papershot_core::overlay::{self, Command, Overlay};
+use papershot_core::overlay::{self, Command, Drawn, Overlay};
 use papershot_core::surface::Window as _;
 use papershot_core::tools::ToolSettings;
 
@@ -402,12 +402,12 @@ impl App {
             }
             Command::Finish {
                 area,
-                document,
+                drawn,
                 output,
             } => {
                 if let Some((image, scale)) = self.frozen(display) {
                     self.captures
-                        .keep(display, image, scale, area, document, output);
+                        .keep(display, image, scale, area, drawn, output);
                 }
                 Ok(())
             }
@@ -452,9 +452,9 @@ impl App {
         output: Output,
     ) {
         let area = area.unwrap_or_else(|| whole(image.size));
-        let document = Document::default();
+        let drawn = Drawn::default();
         self.captures
-            .keep(display, image, scale, area, document, output);
+            .keep(display, image, scale, area, drawn, output);
     }
 
     fn frozen(&self, display: Display) -> Option<(Image, f64)> {

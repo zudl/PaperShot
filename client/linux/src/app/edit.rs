@@ -8,7 +8,7 @@ use glib::MainLoop;
 use papershot_core::canvas::TextMeasure;
 use papershot_core::captures::{Answer, Captures, Place, Question, Shell};
 use papershot_core::cloud::List;
-use papershot_core::editor::trim::{Command as TrimCommand, Store, Trim};
+use papershot_core::editor::trim::{Command as TrimCommand, Stop, Store, Trim};
 use papershot_core::editor::{Command as EditorCommand, Editor};
 use papershot_core::history::History;
 use papershot_core::history::writer::Opened;
@@ -269,8 +269,8 @@ impl App {
         let id = recording.item.meta.created_at;
         self.captures.trim(id, &store.clone(), |stored| {
             let orders = self.captures.writer.clone();
-            let cut = |from: &Path, to: &Path, range, movie: &Arc<media::Movie>| {
-                media::trim(from, to, range, movie)
+            let cut = |from: &Path, to: &Path, range, movie: &Arc<media::Movie>, stop: &Stop| {
+                media::trim(from, to, range, movie, stop)
             };
             let exports = &self.captures.exports;
             exports.write(System, orders, recording, store, cut, stored);

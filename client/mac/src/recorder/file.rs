@@ -28,6 +28,7 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, ns_string};
 use papershot_core::canvas::Image;
+use papershot_core::editor::trim::Stop;
 use papershot_core::geometry::PixelSize;
 use papershot_core::gif;
 use papershot_core::recorder::{Encoding, GIF_LIMIT, HOLD, Plan, Taken, WHOLE_AFTER};
@@ -968,7 +969,8 @@ fn has_index(path: &Path) -> io::Result<bool> {
 /// pictures stay as they are, but those of a `part` are encoded again: a player could show what a
 /// mark in the file only hides.
 #[allow(deprecated)] // Loading without a callback is meant for threads that may wait.
-pub fn copy(from: &Path, to: &Path, part: Option<CMTimeRange>) -> io::Result<PixelSize> {
+pub fn copy(from: &Path, to: &Path, part: Option<(CMTimeRange, &Stop)>) -> io::Result<PixelSize> {
+    let (part, stop) = part.unzip();
     let failed = |error| io::Error::other(why(error));
     unsafe {
         let asset = AVURLAsset::URLAssetWithURL_options(&url(from), None);
@@ -1054,6 +1056,11 @@ pub fn copy(from: &Path, to: &Path, part: Option<CMTimeRange>) -> io::Result<Pix
         }
         writer.startSessionAtSourceTime(part.map_or_else(|| time(0.0), |part| part.start));
         while !pairs.is_empty() {
+            if stop.is_some_and(Stop::is_asked) {
+                reader.cancelReading();
+                writer.cancelWriting();
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let mut idle = true;
             let mut refused = false;
             pairs.retain(|(output, input)| {

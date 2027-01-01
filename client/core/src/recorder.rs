@@ -5,6 +5,7 @@ pub mod mp4;
 
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -455,11 +456,24 @@ impl<S: Shell> Job<S> {
     }
 }
 
+/// Made by this process.
+static BEGUN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The history can still be opening when a recording starts: to it an unfinished file looks like
+/// what a killed process left.
+pub(crate) fn is_begun(directory: &FilePath) -> bool {
+    let begun = BEGUN.lock().unwrap_or_else(PoisonError::into_inner);
+    begun.iter().any(|one| one == directory)
+}
+
 /// One that exists belongs to another item: nothing in it may be replaced or deleted.
 fn new_directory(history: &FilePath, created_at: u64) -> io::Result<PathBuf> {
     fs::create_dir_all(history)?;
     let directory = history.join(created_at.to_string());
+    // Locked before it can be seen.
+    let mut begun = BEGUN.lock().unwrap_or_else(PoisonError::into_inner);
     fs::create_dir(&directory)?;
+    begun.push(directory.clone());
     Ok(directory)
 }
 
@@ -700,6 +714,10 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::canvas::Image;
+    use crate::document::Document;
+    use crate::gif;
+    use crate::history::History;
     use crate::history::writer::tests::{Fake, TOLD};
 
     thread_local! {
@@ -818,6 +836,31 @@ mod tests {
             assert_eq!(flow.area(area, narrow), None);
         });
         assert_eq!(SEEN.take(), ["beep"]);
+    }
+
+    #[test]
+    fn a_history_that_opens_during_a_recording_leaves_its_file_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || {
+            let trash = |_: &FilePath| unreachable!();
+            let render = |_: &FilePath, _: &Document| unreachable!();
+            History::open(root.path().into(), now(), 30, trash, render, gif::whole).unwrap()
+        };
+        let recorded = record(root.path(), |file, _| {
+            let size = PixelSize {
+                width: 2,
+                height: 2,
+            };
+            let first = Image::new(size, vec![255; 16]);
+            let writer = gif::Writer::open(file, &first, Duration::ZERO, 480).unwrap();
+            assert!(open().items().is_empty());
+            writer.finish(Duration::from_millis(100)).unwrap();
+            Ok(Some(Taken {
+                finished: Some(size),
+                why: None,
+            }))
+        });
+        assert!(recorded.unwrap().file.exists());
     }
 
     #[test]

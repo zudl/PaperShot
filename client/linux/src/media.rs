@@ -13,11 +13,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glib::{ControlFlow, IOCondition};
 use papershot_core::canvas::Image;
-use papershot_core::editor::trim::{self, Range, THUMB, Timeline};
+use papershot_core::editor::trim::{self, Range, Stop, THUMB, Timeline};
 use papershot_core::geometry::{PixelRect, PixelSize, Rect};
 use papershot_core::gif;
 use papershot_core::recorder::Taken;
@@ -53,6 +53,22 @@ impl Helper {
         let mut child = command.spawn()?;
         let answers = BufReader::new(child.stdout.take().expect("a pipe"));
         Ok(Self { child, answers })
+    }
+
+    /// Before the first answer.
+    fn answers_within(&self, limit: Duration) -> io::Result<bool> {
+        let mut pipe = libc::pollfd {
+            fd: self.answers.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        match unsafe { libc::poll(&raw mut pipe, 1, limit.as_millis() as i32) } {
+            -1 => match io::Error::last_os_error() {
+                error if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+                error => Err(error),
+            },
+            ready => Ok(ready > 0),
+        }
     }
 
     /// `InvalidData` only when the helper says so: the history deletes such a file.
@@ -273,7 +289,9 @@ pub fn still(file: &Path, size: PixelSize) -> io::Result<(Image, f64)> {
 /// The pictures at `Timeline::thumbs`, inside `trim::THUMB`.
 pub fn strip(file: &Path, timeline: &Timeline) -> io::Result<Vec<Image>> {
     if is_gif(file) {
-        return gif::strip(file, timeline, |image| canvas::shrink(image, THUMB).ok());
+        return gif::strip(file, timeline, None, |image| {
+            canvas::shrink(image, THUMB).ok()
+        });
     }
     Ok(pictures(file, timeline.thumbs().collect(), THUMB)?.0)
 }
@@ -300,7 +318,7 @@ fn pictures(file: &Path, at: Vec<u64>, size: PixelSize) -> io::Result<(Vec<Image
 }
 
 /// No picture from before the cut stays in `to`, not even a hidden one.
-pub fn trim(from: &Path, to: &Path, range: Range, movie: &Movie) -> io::Result<()> {
+pub fn trim(from: &Path, to: &Path, range: Range, movie: &Movie, stop: &Stop) -> io::Result<()> {
     let untouched = movie.keys.binary_search(&range.start).is_ok();
     let request = Request::Trim {
         file: from.into(),
@@ -308,7 +326,13 @@ pub fn trim(from: &Path, to: &Path, range: Range, movie: &Movie) -> io::Result<(
         range,
         bit_rate: (!untouched).then_some(movie.bit_rate),
     };
-    match ask(&request)? {
+    let mut helper = Helper::start(&request, None, None)?;
+    while !helper.answers_within(Duration::from_millis(50))? {
+        if stop.is_asked() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+    }
+    match helper.answer()? {
         Answer::Done => Ok(()),
         _ => Err(unexpected()),
     }

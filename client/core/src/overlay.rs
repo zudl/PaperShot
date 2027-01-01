@@ -13,7 +13,7 @@ use crate::keymap::{Keymap, Platform, Scope};
 use crate::recorder::Edge;
 use crate::surface::{Cursor, Effect, Plate, Plates, Surface, Window};
 use crate::toolbar::Dock;
-use crate::tools::ToolSettings;
+use crate::tools::{Tool, ToolSettings};
 use crate::widgets::Theme;
 
 const SHADE: Color = Color::BLACK.with_alpha(110);
@@ -34,16 +34,24 @@ pub enum Command {
     PreviousArea,
     /// The user annotates here: `rest` the other monitors.
     Annotating,
-    /// The annotated `area` of the frame; `document` is in its pixels.
+    /// The annotated `area` of the frame.
     Finish {
         area: PixelRect,
-        document: Document,
+        drawn: Drawn,
         output: Output,
     },
     Remember([ToolSettings; 2]),
     /// The pointer is here, and the keyboard is not.
     TakeKeyboard,
     MovePointer(Point),
+}
+
+/// Goes on in the Editor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Drawn {
+    /// In pixels of its area.
+    pub document: Document,
+    pub tool: Tool,
 }
 
 #[derive(Clone, Copy)]
@@ -232,9 +240,10 @@ impl Overlay {
                     let shape = &mut annotation.shape;
                     shape.translate(-f64::from(area.x), -f64::from(area.y));
                 }
+                let tool = session.annotator.chosen;
                 out.push(Effect::Command(Command::Finish {
                     area,
-                    document,
+                    drawn: Drawn { document, tool },
                     output,
                 }));
             }

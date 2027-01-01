@@ -17,7 +17,7 @@ use quantette::deps::palette::Srgb;
 use quantette::wu::{BinnerU8x3, WuU8x3};
 
 use crate::canvas::Image;
-use crate::editor::trim::{Range, SECOND, Timeline};
+use crate::editor::trim::{Range, SECOND, Stop, Timeline};
 use crate::geometry::{PixelRect, PixelSize};
 use crate::history::Hold;
 use crate::recorder::HOLD;
@@ -71,7 +71,14 @@ impl Preview {
     }
 
     pub fn picture(&mut self, frame: usize) -> io::Result<Image> {
+        self.picture_until(frame, None)
+    }
+
+    fn picture_until(&mut self, frame: usize, stop: Option<&Stop>) -> io::Result<Image> {
         while self.next <= frame {
+            if stop.is_some_and(Stop::is_asked) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             if self
                 .decoder
                 .read_next_frame()
@@ -120,6 +127,7 @@ pub struct Player {
     timeline: Timeline,
     wake: SyncSender<()>,
     requested: Arc<AtomicUsize>,
+    stop: Stop,
     /// Since when, from where and until where it plays.
     playback: Option<(Instant, u64, u64)>,
 }
@@ -135,20 +143,28 @@ impl Player {
         let (wake, requests) = mpsc::sync_channel(1);
         let requested = Arc::new(AtomicUsize::new(usize::MAX));
         let latest = requested.clone();
+        let stop = Stop::default();
+        let playing = stop.clone();
         thread::Builder::new()
             .name("gif-preview".into())
             .spawn(move || {
                 let _hold = hold;
                 let mut decoder = None;
                 let mut previous = 0;
-                while requests.recv().is_ok() {
+                while requests.recv().is_ok() && !playing.is_asked() {
                     let frame = latest.load(Ordering::Relaxed);
                     let picture = (|| {
                         if decoder.is_none() || frame < previous {
                             decoder = Some(Preview::open(&path)?);
                         }
-                        decoder.as_mut().unwrap().picture(frame)
+                        decoder
+                            .as_mut()
+                            .unwrap()
+                            .picture_until(frame, Some(&playing))
                     })();
+                    if playing.is_asked() {
+                        break;
+                    }
                     previous = frame;
                     let failed = picture.is_err();
                     if failed || latest.load(Ordering::Relaxed) == frame {
@@ -163,6 +179,7 @@ impl Player {
             timeline,
             wake,
             requested,
+            stop,
             playback: None,
         })
     }
@@ -191,29 +208,45 @@ impl Player {
     }
 }
 
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop.ask();
+    }
+}
+
 pub fn strip(
     path: &Path,
     timeline: &Timeline,
+    stop: Option<&Stop>,
     shrink: impl Fn(&Image) -> Option<Image>,
 ) -> io::Result<Vec<Image>> {
     let mut preview = Preview::open(path)?;
     let mut strip = Vec::new();
     for at in timeline.thumbs() {
-        let picture = preview.picture(timeline.frame_at(at))?;
+        let picture = preview.picture_until(timeline.frame_at(at), stop)?;
         strip.extend(shrink(&picture));
     }
     Ok(strip)
 }
 
-pub fn trim(from: &Path, to: &Path, range: Range) -> io::Result<()> {
-    let timeline = timeline(from)?;
+pub fn trim(
+    from: &Path,
+    to: &Path,
+    range: Range,
+    timeline: &Timeline,
+    stop: &Stop,
+) -> io::Result<()> {
+    let go_on = || match stop.is_asked() {
+        true => Err(io::Error::from(io::ErrorKind::Interrupted)),
+        false => Ok(()),
+    };
     let first = timeline.frame_at(range.start);
     let last = timeline.frame_at(range.end.saturating_sub(1));
     if range.start >= range.end || range.end > timeline.range().end {
         return Err(invalid_input("The trim is outside the GIF."));
     }
     let mut preview = Preview::open(from)?;
-    let picture = preview.picture(first)?;
+    let picture = preview.picture_until(first, Some(stop))?;
     let mut frames = decoder(from, true)?;
     let palette = frames.global_palette().unwrap_or_default();
     let mut writer = ::gif::Encoder::new(
@@ -225,6 +258,7 @@ pub fn trim(from: &Path, to: &Path, range: Range) -> io::Result<()> {
     .map_err(encoding_error)?;
     writer.set_repeat(frames.repeat()).map_err(encoding_error)?;
     for i in 0..=last {
+        go_on()?;
         let frame = frames
             .read_next_frame()
             .map_err(io::Error::other)?

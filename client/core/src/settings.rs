@@ -730,8 +730,10 @@ mod tests {
         fs::write(&path, r#"{"retentionDays":7}"#).unwrap();
         let load = || State::load(path.clone(), System);
         let state = load();
-        let mut changed = state.tools();
-        changed.tool = crate::tools::Tool::Ellipse;
+        // With what older versions wrote.
+        let changed = r#"{"tool":"pen","color":[1,2,3,255],"width":8.0,"textWidth":5.0,"styles":{
+            "ellipse":{"color":[1,2,3,255],"width":8.0,"dashed":true,"fill":"filled","redact":"solid"}}}"#;
+        let changed: ToolSettings = serde_json::from_str(changed).unwrap();
         state.remember(&[state.tools(), changed.clone()]);
         assert_eq!(load().tools(), changed);
         assert_eq!(load().retention_days(), 7);
@@ -852,7 +854,7 @@ mod tests {
         broken["retentionDays"] = json!("broken");
         broken["recording"]["frameRate"] = json!(23);
         broken["recording"]["gifMaxWidth"] = json!(100);
-        broken["tools"] = json!({"tool":"crop"});
+        broken["tools"] = json!({"width":0});
         fs::write(&path, serde_json::to_vec(&broken).unwrap()).unwrap();
 
         let loaded = Settings::load(&path, Platform::Mac).unwrap();

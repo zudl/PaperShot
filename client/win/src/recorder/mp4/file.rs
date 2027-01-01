@@ -3,19 +3,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use papershot_core::canvas::Image;
-use papershot_core::editor::trim::{Range, Timeline};
+use papershot_core::editor::trim::{Range, Stop, Timeline};
 use papershot_core::geometry::PixelSize;
 use papershot_core::gif;
 use papershot_core::recorder::Encoding;
 use papershot_core::recorder::mp4::drop_cut_fragment;
-use windows::Win32::Foundation::E_UNEXPECTED;
+use windows::Win32::Foundation::{E_ABORT, E_UNEXPECTED};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface};
 
 pub(crate) use super::{MediaFoundation, attributes, stream};
 use super::{
-    VIDEO, encoded_type, native_types, read_tracks, reader, remux, video_type, write_indexed,
+    VIDEO, encoded_type, h264_sample, native_types, read_tracks, reader, remux, video_type,
+    write_indexed,
 };
 
 /// Nanoseconds in a unit of Media Foundation.
@@ -25,6 +26,15 @@ pub struct Movie {
     /// Times of the pictures that need no earlier one.
     keys: Vec<u64>,
     bit_rate: u32,
+}
+
+impl Movie {
+    fn key_at(&self, at: u64) -> u64 {
+        self.keys[..self.keys.partition_point(|&key| key <= at)]
+            .last()
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 pub fn is_gif(path: &Path) -> bool {
@@ -77,10 +87,12 @@ fn length(reader: &IMFSourceReader) -> windows::core::Result<u64> {
     Ok(u64::try_from(&ticks)? * TICK)
 }
 
-/// Pictures near those of `Timeline::thumbs`: a reader goes to the whole picture before a time.
+/// Pictures at the times of `Timeline::thumbs`.
 pub fn strip(
     path: &Path,
     timeline: &Timeline,
+    movie: &Movie,
+    stop: &Stop,
     shrink: impl Fn(&Image) -> Option<Image>,
 ) -> io::Result<Vec<Image>> {
     let _mf = MediaFoundation::start().map_err(io::Error::other)?;
@@ -88,10 +100,25 @@ pub fn strip(
         let reader = decoding(path)?;
         let size = pictures_only(&reader)?;
         let mut strip = Vec::new();
+        let (mut sought, mut last) = (None, None);
         for at in timeline.thumbs() {
-            let start = PROPVARIANT::from((at / TICK) as i64);
-            unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &start)? };
-            strip.extend(shrink(&next_picture(&reader, size)?));
+            if stop.is_asked() {
+                return Err(E_ABORT.into());
+            }
+            let key = movie.key_at(at);
+            if sought != Some(key) {
+                let start = PROPVARIANT::from((key / TICK) as i64);
+                unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &start)? };
+                sought = Some(key);
+                last = None;
+            }
+            let at = (at / TICK) as i64;
+            if last.as_ref().is_none_or(|(time, _)| *time < at) {
+                let sample = sample_at(&reader, at, Some(stop))?;
+                let time = unsafe { sample.GetSampleTime()? };
+                last = Some((time, shrink(&picture(&sample, size)?)));
+            }
+            strip.extend(last.as_ref().unwrap().1.clone());
         }
         Ok(strip)
     };
@@ -127,17 +154,35 @@ fn pictures_only(reader: &IMFSourceReader) -> windows::core::Result<PixelSize> {
 }
 
 fn next_picture(reader: &IMFSourceReader, size: PixelSize) -> windows::core::Result<Image> {
+    picture(&sample_at(reader, i64::MIN, None)?, size)
+}
+
+fn sample_at(
+    reader: &IMFSourceReader,
+    at: i64,
+    stop: Option<&Stop>,
+) -> windows::core::Result<IMFSample> {
     unsafe {
-        let sample = loop {
+        loop {
+            if stop.is_some_and(Stop::is_asked) {
+                return Err(E_ABORT.into());
+            }
             let (mut flags, mut sample) = (0, None);
             reader.ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut sample))?;
-            if let Some(sample) = sample {
-                break sample;
+            if let Some(sample) = sample
+                && sample.GetSampleTime()? >= at
+            {
+                return Ok(sample);
             }
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0 {
                 return Err(MF_E_INVALID_FILE_FORMAT.into());
             }
-        };
+        }
+    }
+}
+
+fn picture(sample: &IMFSample, size: PixelSize) -> windows::core::Result<Image> {
+    unsafe {
         let stride = size.width as usize * 4;
         let mut pixels = vec![0; stride * size.height as usize];
         let buffer = sample.ConvertToContiguousBuffer()?.cast::<IMF2DBuffer>()?;
@@ -175,7 +220,8 @@ pub fn index(path: &Path) -> io::Result<(Timeline, Arc<Movie>)> {
     let mut bytes = 0;
     (|| unsafe {
         let reader = reader(path, None)?;
-        native_types(&reader)?;
+        let (video, _) = native_types(&reader)?;
+        let h264 = video.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_H264;
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
         reader.SetStreamSelection(VIDEO, true)?;
         loop {
@@ -187,7 +233,11 @@ pub fn index(path: &Path) -> io::Result<(Timeline, Arc<Movie>)> {
             if let Some(sample) = sample {
                 let time = sample.GetSampleTime()?.max(0) as u64;
                 let end = time + sample.GetSampleDuration()?.max(0) as u64;
-                let key = sample.GetUINT32(&MFSampleExtension_CleanPoint) == Ok(1);
+                let key = if h264 {
+                    h264_sample(&sample)?.0
+                } else {
+                    sample.GetUINT32(&MFSampleExtension_CleanPoint) == Ok(1)
+                };
                 bytes += u64::from(sample.GetTotalLength()?);
                 frames.push((time * TICK, end * TICK, key));
             }
@@ -211,7 +261,14 @@ pub fn index(path: &Path) -> io::Result<(Timeline, Arc<Movie>)> {
 
 /// The samples stay as they are when the first picture needs none before it. Else the pictures are
 /// encoded again: a player could show what a mark in the file only hides.
-pub fn trim(from: &Path, to: &Path, range: Range, movie: &Movie) -> io::Result<()> {
+pub fn trim(
+    from: &Path,
+    to: &Path,
+    range: Range,
+    movie: &Movie,
+    pictures: usize,
+    stop: &Stop,
+) -> io::Result<()> {
     let _mf = MediaFoundation::start().map_err(io::Error::other)?;
     let untouched = movie.keys.binary_search(&range.start).is_ok();
     let source = if untouched {
@@ -234,13 +291,10 @@ pub fn trim(from: &Path, to: &Path, range: Range, movie: &Movie) -> io::Result<(
     unsafe { hardware.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, allowed) }
         .map_err(io::Error::other)?;
     let tracks = 1 + usize::from(audio.is_some());
-    write_indexed(
-        to,
-        (stored, input, encoding),
-        audio.as_ref(),
-        Some(&hardware),
-        |writer| copy_range(&source, writer, tracks, range),
-    )
+    let key = movie.key_at(range.start);
+    let copy = |writer: &_| copy_range(&source, writer, tracks, range, key, pictures, stop);
+    let types = (stored, input, encoding);
+    write_indexed(to, types, audio.as_ref(), Some(&hardware), Some(stop), copy)
 }
 
 /// The type in the file, and that of the decoded pictures, which `source` gives from here on.
@@ -273,11 +327,17 @@ fn copy_range(
     writer: &IMFSinkWriter,
     tracks: usize,
     range: Range,
+    key: u64,
+    expected: usize,
+    stop: &Stop,
 ) -> windows::core::Result<()> {
     let [start, end] = [range.start, range.end].map(|nanos| (nanos / TICK) as i64);
     let mut pictures = 0;
-    unsafe { source.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start))? };
+    unsafe { source.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from((key / TICK) as i64))? };
     read_tracks(source, tracks, |slot, sample| unsafe {
+        if stop.is_asked() {
+            return Err(E_ABORT.into());
+        }
         let time = sample.GetSampleTime()?;
         if (start..end).contains(&time) {
             sample.SetSampleTime(time - start)?;
@@ -286,7 +346,7 @@ fn copy_range(
         }
         Ok(time >= end)
     })?;
-    if pictures == 0 {
+    if pictures == 0 || pictures != expected {
         return Err(E_UNEXPECTED.into());
     }
     Ok(())
@@ -326,7 +386,7 @@ mod tests {
             .map(|kind| video_type(kind, SIZE, RATE).unwrap());
         unsafe { stored.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000).unwrap() };
         let length = SIZE.width * SIZE.height;
-        write_indexed(path, (&stored, &input, None), None, None, |writer| {
+        write_indexed(path, (&stored, &input, None), None, None, None, |writer| {
             for frame in 0..frames {
                 unsafe {
                     let buffer = MFCreateMemoryBuffer(length * 3 / 2)?;
@@ -353,27 +413,43 @@ mod tests {
         // HEAACWAVEINFO without its first fields, then AAC-LC, 48 kHz, stereo.
         let config = [0, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x90];
         unsafe { sound.SetBlob(&MF_MT_USER_DATA, &config).unwrap() };
-        write_indexed(path, (&sound, &sound, None), Some(&video), None, |writer| {
-            for at in 0..frames * FRAME / PACKET {
-                unsafe {
-                    let buffer = MFCreateMemoryBuffer(8)?;
-                    buffer.SetCurrentLength(8)?;
-                    writer.WriteSample(0, &sample(&buffer, at * PACKET, PACKET)?)?;
+        write_indexed(
+            path,
+            (&sound, &sound, None),
+            Some(&video),
+            None,
+            None,
+            |writer| {
+                for at in 0..frames * FRAME / PACKET {
+                    unsafe {
+                        let buffer = MFCreateMemoryBuffer(8)?;
+                        buffer.SetCurrentLength(8)?;
+                        writer.WriteSample(0, &sample(&buffer, at * PACKET, PACKET)?)?;
+                    }
                 }
-            }
-            read_tracks(&source, 1, |_, sample| unsafe {
-                writer.WriteSample(1, sample)?;
-                Ok(false)
-            })
-        })
+                read_tracks(&source, 1, |_, sample| unsafe {
+                    if sample.GetSampleTime()? == 5 * FRAME {
+                        sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+                    }
+                    writer.WriteSample(1, sample)?;
+                    Ok(false)
+                })
+            },
+        )
         .unwrap();
     }
 
     #[test]
     fn a_cut_begins_with_the_chosen_picture_and_has_nothing_from_before_it() {
         let directory = directory("cut");
-        let [silent, film_file, middle, key] =
-            ["silent.mp4", "film.mp4", "middle.tmp", "key.tmp"].map(|name| directory.join(name));
+        let [silent, film_file, middle, key, false_key] = [
+            "silent.mp4",
+            "film.mp4",
+            "middle.tmp",
+            "key.tmp",
+            "false-key.tmp",
+        ]
+        .map(|name| directory.join(name));
         film(&silent, 20);
         add_sound(&silent, &film_file, 20);
         let (timeline, movie) = index(&film_file).unwrap();
@@ -384,7 +460,8 @@ mod tests {
                 start: at(start),
                 end: at(end),
             };
-            trim(&film_file, to, range, &movie).unwrap();
+            let stop = Stop::default();
+            trim(&film_file, to, range, &movie, (end - start) as usize, &stop).unwrap();
             let _mf = MediaFoundation::start().unwrap();
             let source = reader(to, None).unwrap();
             native_types(&source).unwrap();
@@ -395,13 +472,30 @@ mod tests {
         let first = grey(&film_file);
         let (middle, of_middle) = cut(&middle, 7, 15);
         let (key, of_key) = cut(&key, 0, 5);
+        let (false_key, of_false_key) = cut(&false_key, 5, 15);
+        let stop = Stop::default();
+        let thumbnails = strip(&film_file, &timeline, &movie, &stop, |image| {
+            Some(image.clone())
+        })
+        .unwrap();
         fs::remove_dir_all(&directory).unwrap();
         assert_eq!(timeline.range().end, at(20));
         assert_eq!(movie.keys[0], 0);
+        assert!(!movie.keys.contains(&at(5)));
         // 8 of the narrow range of video are 9 of the picture.
         assert!((middle - first - 7 * 9).abs() <= 6, "{first} {middle}");
         assert!((key - first).abs() <= 3, "{first} {key}");
+        assert!(
+            (false_key - first - 5 * 9).abs() <= 6,
+            "{first} {false_key}"
+        );
         assert_eq!((of_middle.start, of_middle.end), (0, at(8)));
         assert_eq!((of_key.start, of_key.end), (0, at(5)));
+        assert_eq!((of_false_key.start, of_false_key.end), (0, at(10)));
+        assert_eq!(thumbnails.len(), timeline.thumbs().count());
+        for (image, time) in thumbnails.iter().zip(timeline.thumbs()) {
+            let expected = first + 9 * timeline.frame_at(time) as i32;
+            assert!((i32::from(image.pixels[0]) - expected).abs() <= 6);
+        }
     }
 }

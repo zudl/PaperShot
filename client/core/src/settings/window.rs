@@ -85,6 +85,8 @@ struct Shortcut {
 struct Entry {
     button: Button,
     text: String,
+    /// When it was opened.
+    before: String,
     typing: bool,
 }
 
@@ -92,6 +94,7 @@ impl Entry {
     fn open<C>(&mut self, theme: &Theme, out: &mut Vec<Effect<C>>) {
         let rect = self.button.control.rect;
         self.typing = true;
+        self.before.clone_from(&self.text);
         out.push(Effect::EditText(Some(TextField {
             rect: Rect::new(
                 rect.x + theme.px(10.0),
@@ -124,10 +127,12 @@ impl Entry {
                     ..
                 } => true,
                 Event::KeyDown {
-                    key: Key::Escape | Key::Tab,
-                    ..
+                    key: Key::Escape, ..
+                } => {
+                    self.text.clone_from(&self.before);
+                    false
                 }
-                | Event::Focus(false) => false,
+                Event::KeyDown { key: Key::Tab, .. } | Event::Focus(false) => false,
                 Event::PointerDown { at, .. } if !rect.contains(*at) => false,
                 _ => return false,
             };
@@ -412,11 +417,13 @@ impl Window {
             address: Entry {
                 button: button(""),
                 text: String::new(),
+                before: String::new(),
                 typing: false,
             },
             reserve: Entry {
                 button: button(""),
                 text: String::new(),
+                before: String::new(),
                 typing: false,
             },
             reserve_note: None,
@@ -1441,5 +1448,28 @@ mod tests {
         // Out of the field, the text stays shown.
         window.event(&Event::Focus(false), text);
         assert!(window.unconfirmed());
+    }
+
+    #[test]
+    fn escape_drops_what_was_typed_as_a_backup_address() {
+        let mut window = Window::new(&Settings::defaults(Platform::Mac), Vec::new());
+        window.open_server();
+        let text = &RecordingCanvas::default();
+        window.event(&Event::Focus(false), text);
+        window
+            .reserve
+            .open::<Command>(&Theme::new(View::default()), &mut Vec::new());
+        window.event(&Event::Text("backup.example.com".into()), text);
+        let escape = Event::KeyDown {
+            key: Key::Escape,
+            repeat: false,
+            modifiers: Default::default(),
+            sign: None,
+        };
+        let effects = window.event(&escape, text);
+        let stores = |effect: &Effect<Command>| {
+            matches!(effect, Effect::Command(Command::Reserve(_)) | Effect::Close)
+        };
+        assert!(!window.reserve.typing && !effects.iter().any(stores));
     }
 }

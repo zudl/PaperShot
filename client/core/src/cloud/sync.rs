@@ -14,7 +14,7 @@ use crate::geometry::PixelSize;
 use crate::history::{Revision, now, png_size};
 use crate::library::window::Done;
 use crate::upload::service::{Client, Code};
-use crate::upload::{Failure, Track};
+use crate::upload::{Failure, Live, Track};
 
 /// The window can get the keyboard many times in a minute.
 const OFTEN_MS: u64 = 30_000;
@@ -125,15 +125,15 @@ impl<S: Shell> Captures<S> {
         }
         sync.reading = true;
         drop(sync);
-        self.ask(client, |captures, turn, account, known, list| {
-            captures.cloud_read(turn, account, known, list);
+        self.ask(client, |captures, turn, live, known, list| {
+            captures.cloud_read(turn, live, known, list);
         });
     }
 
     fn ask(
         &self,
         client: Client,
-        done: impl FnOnce(&Self, u64, &str, HashSet<String>, Answer) + Send + 'static,
+        done: impl FnOnce(&Self, u64, &Live, HashSet<String>, Answer) + Send + 'static,
     ) {
         let turn = {
             let mut sync = self.sync.borrow_mut();
@@ -148,9 +148,8 @@ impl<S: Shell> Captures<S> {
                 known.extend(own.unwrap_or_default());
                 thread::spawn(move || {
                     let list = List::read(&client);
-                    let account = client.account;
                     system.post(move || {
-                        S::with(|captures| done(captures, turn, &account, known, list));
+                        S::with(|captures| done(captures, turn, &client.live, known, list));
                     });
                 });
             },
@@ -163,53 +162,44 @@ impl<S: Shell> Captures<S> {
         list.rows.iter().map(|row| row.public_id.clone()).collect()
     }
 
-    /// `known`: the links there were before.
-    pub(crate) fn cloud_read(
-        &self,
-        turn: u64,
-        account: &str,
-        known: HashSet<String>,
-        list: Answer,
-    ) {
+    /// `live`: of the sign-in it was read with. `known`: the links there were before.
+    pub(crate) fn cloud_read(&self, turn: u64, live: &Live, known: HashSet<String>, list: Answer) {
         let mut sync = self.sync.borrow_mut();
         sync.reading = false;
         let again = std::mem::take(&mut sync.again);
         drop(sync);
-        self.take(turn, account, known, list);
+        self.take(turn, live, known, list);
         if again {
             self.read_cloud();
         }
     }
 
-    /// `None`: no list, or not of the account in use.
+    /// `None`: no list, a later one is known, or the sign-in has ended.
     fn take(
         &self,
         turn: u64,
-        account: &str,
+        live: &Live,
         known: HashSet<String>,
         list: Answer,
     ) -> Option<Arc<List>> {
-        let owner = self.uploads.borrow().owner();
-        let ours = owner.filter(|owner| owner.account == account);
+        let ours = live.load(Ordering::Relaxed);
         let mut sync = self.sync.borrow_mut();
         let newest = turn >= sync.shown;
         if newest {
             sync.shown = turn;
             // An answer to the account before says nothing about this one.
-            sync.away = list.is_err() && ours.is_some();
+            sync.away = list.is_err() && ours;
         }
         drop(sync);
         let list = match list {
-            Ok(list) if ours.is_some_and(|owner| owner.server == list.server) => {
-                Some(Arc::new(list))
-            }
+            Ok(list) if ours && newest => Some(Arc::new(list)),
             Err(Failure::SignInRequired) => {
-                self.refused(account);
+                self.refused(live);
                 None
             }
             _ => None,
         };
-        if let Some(list) = list.clone().filter(|_| newest) {
+        if let Some(list) = list.clone() {
             self.show_list(list, known);
         }
         self.show_cloud();
@@ -249,21 +239,21 @@ impl<S: Shell> Captures<S> {
         let Some(client) = client.filter(|_| !safe.is_empty()) else {
             return self.free(safe, only, None);
         };
-        self.ask(client, |captures, turn, account, known, list| {
-            captures.clean_read(turn, account, known, list, safe, only);
+        self.ask(client, |captures, turn, live, known, list| {
+            captures.clean_read(turn, live, known, list, safe, only);
         });
     }
 
     pub(crate) fn clean_read(
         &self,
         turn: u64,
-        account: &str,
+        live: &Live,
         known: HashSet<String>,
         list: Answer,
         safe: Vec<Revision>,
         only: Vec<Revision>,
     ) {
-        let list = self.take(turn, account, known, list);
+        let list = self.take(turn, live, known, list);
         self.free(safe, only, list);
     }
 
@@ -340,8 +330,10 @@ impl<S: Shell> Captures<S> {
                     }
                 };
                 let got = get::<S>(&folder, &row, |to| fetch(&client, &row, to, &stop, moved));
-                let list = list.clone();
-                system.post(move || S::with(|captures| captures.downloaded(&list, row, got)));
+                let (list, live) = (list.clone(), client.live.clone());
+                system.post(move || {
+                    S::with(|captures| captures.downloaded(&list, &live, row, got));
+                });
             }
         });
     }
@@ -367,6 +359,7 @@ impl<S: Shell> Captures<S> {
     pub(crate) fn downloaded(
         &self,
         list: &Arc<List>,
+        live: &Live,
         mut row: Row,
         got: Result<(PathBuf, PixelSize), Failure>,
     ) {
@@ -410,7 +403,7 @@ impl<S: Shell> Captures<S> {
                 };
                 self.track(&id, Some(Track::Failed(said)));
                 if matches!(why, Failure::SignInRequired) {
-                    self.refused(&list.account);
+                    self.refused(live);
                 } else if matches!(
                     why,
                     Failure::Refused(Code::NotFound) | Failure::Network | Failure::Foreign(_)

@@ -68,8 +68,25 @@ pub enum Tool {
 }
 
 impl Tool {
-    fn writes(self) -> bool {
-        matches!(self, Self::Label | Self::LabelWithArrow)
+    fn of(shape: &Shape) -> Self {
+        match shape {
+            Shape::Arrow { .. } => Self::Arrow,
+            Shape::Line { .. } => Self::Line,
+            Shape::Rectangle { .. } | Shape::Spotlight { .. } => Self::Rectangle,
+            Shape::Ellipse { .. } => Self::Ellipse,
+            Shape::Pen { .. } => Self::Pen,
+            Shape::Highlighter { .. } => Self::Highlighter,
+            Shape::Label { pointer: None, .. } => Self::Label,
+            Shape::Label { .. } => Self::LabelWithArrow,
+            Shape::Step { .. } => Self::Steps,
+            Shape::Redact { .. } => Self::Redact,
+        }
+    }
+
+    /// Pixels of a `Style` for a point of a `ToolStyle`: of one width the highlighter draws a
+    /// broader line. Text takes its size from the width in `Style::font`.
+    fn unit(self, density: f64) -> f64 {
+        density * if self == Self::Highlighter { 6.0 } else { 1.0 }
     }
 }
 
@@ -101,7 +118,7 @@ pub enum Fill {
 #[serde(rename_all = "camelCase")]
 pub struct ToolStyle {
     pub color: Color,
-    /// Points; that of an annotation is in pixels of the capture.
+    /// Points, the same for every tool; `Tool::unit` makes that of an annotation.
     pub width: f64,
     pub dashed: bool,
     pub fill: Fill,
@@ -136,7 +153,7 @@ impl ToolStyle {
         };
         Self {
             color,
-            width: width / density,
+            width: width / Tool::of(&annotation.shape).unit(density),
             dashed,
             fill,
             redact,
@@ -144,17 +161,17 @@ impl ToolStyle {
         }
     }
 
-    fn style(self, density: f64) -> Style {
+    fn style(self, tool: Tool, density: f64) -> Style {
         Style {
             color: self.color,
-            width: self.width * density,
+            width: self.width * tool.unit(density),
             dashed: self.dashed,
             opacity: self.opacity,
         }
     }
 
     fn apply(self, annotation: &mut Annotation, density: f64) {
-        annotation.style = self.style(density);
+        annotation.style = self.style(Tool::of(&annotation.shape), density);
         match &mut annotation.shape {
             Shape::Rectangle { rect, .. } | Shape::Spotlight { rect } => {
                 annotation.shape = rectangle(*rect, self.fill);
@@ -185,30 +202,23 @@ fn rectangle(rect: Rect, fill: Fill) -> Shape {
     }
 }
 
+/// One colour, width and opacity for every tool.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ToolSettings {
-    pub tool: Tool,
-    /// Of every tool but the highlighter.
     color: Color,
     width: f64,
-    /// Of the two tools with text: `ToolStyle::width`, which gives its size.
-    text_width: f64,
-    /// Of every tool but the highlighter.
     #[serde(skip_serializing_if = "is_opaque")]
     opacity: u8,
-    /// Only the tools whose style was changed; colour, width and opacity count for the
-    /// highlighter only.
+    /// Only the tools whose style was changed, and of it only what is not common.
     styles: BTreeMap<Tool, ToolStyle>,
 }
 
 impl Default for ToolSettings {
     fn default() -> Self {
         Self {
-            tool: Tool::default(),
             color: PALETTE[0],
             width: 4.0,
-            text_width: 4.0,
             opacity: OPAQUE,
             styles: BTreeMap::new(),
         }
@@ -216,64 +226,25 @@ impl Default for ToolSettings {
 }
 
 impl ToolSettings {
-    /// Of a file. Crop ends with the area it takes: it is never the last tool.
+    /// Of a file.
     pub(crate) fn validated(self) -> Option<Self> {
-        let own = [(self.width, self.opacity), (self.text_width, self.opacity)];
-        let styles = self
-            .styles
-            .values()
-            .map(|style| (style.width, style.opacity));
-        let drawn = own
-            .into_iter()
-            .chain(styles)
-            .all(|(width, opacity)| width > 0.0 && OPACITIES.contains(&opacity));
-        (self.tool != Tool::Crop && drawn).then_some(self)
+        (self.width > 0.0 && OPACITIES.contains(&self.opacity)).then_some(self)
     }
 
     fn style(&self, tool: Tool) -> ToolStyle {
-        let style = self.styles.get(&tool).copied().unwrap_or(ToolStyle {
-            color: PALETTE[0],
-            width: 24.0,
-            dashed: false,
-            fill: Fill::Outline,
-            redact: RedactLook::default(),
-            opacity: OPAQUE,
-        });
-        if tool == Tool::Highlighter {
-            return style;
-        }
+        let own = self.styles.get(&tool);
         ToolStyle {
             color: self.color,
-            width: if tool.writes() {
-                self.text_width
-            } else {
-                self.width
-            },
+            width: self.width,
+            dashed: own.is_some_and(|own| own.dashed),
+            fill: own.map_or(Fill::Outline, |own| own.fill),
+            redact: own.map_or_else(RedactLook::default, |own| own.redact),
             opacity: self.opacity,
-            ..style
         }
-    }
-
-    fn width_of(&mut self, tool: Tool) -> &mut f64 {
-        if tool.writes() {
-            &mut self.text_width
-        } else {
-            &mut self.width
-        }
-    }
-
-    fn set_style(&mut self, tool: Tool, style: ToolStyle) {
-        if tool != Tool::Highlighter {
-            self.color = style.color;
-            *self.width_of(tool) = style.width;
-            self.opacity = style.opacity;
-        }
-        self.styles.insert(tool, style);
     }
 
     /// Takes what one surface changed, from `old` to `new`: another one may have changed the rest.
     pub fn merge(&mut self, [old, new]: &[Self; 2]) {
-        self.tool = pick(old.tool, new.tool, self.tool);
         for tool in new.styles.keys() {
             self.follow(*tool, old.style(*tool), new.style(*tool));
         }
@@ -289,7 +260,10 @@ impl ToolSettings {
             redact: pick(old.redact, new.redact, now.redact),
             opacity: pick(old.opacity, new.opacity, now.opacity),
         };
-        self.set_style(tool, style);
+        self.color = style.color;
+        self.width = style.width;
+        self.opacity = style.opacity;
+        self.styles.insert(tool, style);
     }
 }
 
@@ -414,7 +388,8 @@ pub struct Annotator {
     /// It is selected because it was just drawn, not by a click.
     fresh: bool,
     settings: ToolSettings,
-    /// The Crop tool; the one in `settings` comes back after it.
+    /// It comes back after the Crop tool.
+    pub chosen: Tool,
     cropping: bool,
     /// Drawn or dragged, not in the document yet.
     new_crop: Option<PixelRect>,
@@ -452,6 +427,7 @@ impl Annotator {
             selection: Vec::new(),
             fresh: false,
             settings,
+            chosen: Tool::default(),
             cropping: false,
             new_crop: None,
             resizing: false,
@@ -510,7 +486,7 @@ impl Annotator {
         if self.cropping {
             Tool::Crop
         } else {
-            self.settings.tool
+            self.chosen
         }
     }
 
@@ -610,7 +586,7 @@ impl Annotator {
             self.cropping = true;
         } else {
             effects.extend(self.apply_crop());
-            self.settings.tool = tool;
+            self.chosen = tool;
         }
         self.edits.forget_crop();
         effects
@@ -621,18 +597,7 @@ impl Annotator {
         let Some(index) = shown.or(self.selection.first().copied()) else {
             return self.tool();
         };
-        match self.document().annotations[index].shape {
-            Shape::Arrow { .. } => Tool::Arrow,
-            Shape::Line { .. } => Tool::Line,
-            Shape::Rectangle { .. } | Shape::Spotlight { .. } => Tool::Rectangle,
-            Shape::Ellipse { .. } => Tool::Ellipse,
-            Shape::Pen { .. } => Tool::Pen,
-            Shape::Highlighter { .. } => Tool::Highlighter,
-            Shape::Label { pointer: None, .. } => Tool::Label,
-            Shape::Label { .. } => Tool::LabelWithArrow,
-            Shape::Step { .. } => Tool::Steps,
-            Shape::Redact { .. } => Tool::Redact,
-        }
+        Tool::of(&self.document().annotations[index].shape)
     }
 
     /// Of the label being typed, else of the selection, else of the tool.
@@ -640,7 +605,7 @@ impl Annotator {
         let shown = self.typing.as_ref().map(|typing| typing.index);
         match shown.or(self.selection.first().copied()) {
             Some(index) => ToolStyle::of(&self.document().annotations[index], self.density),
-            None => self.settings.style(self.settings.tool),
+            None => self.settings.style(self.chosen),
         }
     }
 
@@ -703,7 +668,7 @@ impl Annotator {
         self.typing.is_some() || !self.selection.is_empty()
     }
 
-    /// Changes what `style` shows, and the tool that draws it: the next shape looks the same.
+    /// Changes what `style` shows, and the same of the settings: the next shape gets it.
     pub fn restyle<C>(
         &mut self,
         change: impl Fn(&mut ToolStyle),
@@ -1248,7 +1213,7 @@ impl Annotator {
 
     /// Handwriting: the next stroke may begin on the last one, so that is not in its way.
     fn writes_on(&self) -> bool {
-        self.fresh && matches!(self.settings.tool, Tool::Pen | Tool::Highlighter)
+        self.fresh && matches!(self.chosen, Tool::Pen | Tool::Highlighter)
     }
 
     fn crop_handles_shown(&self) -> bool {

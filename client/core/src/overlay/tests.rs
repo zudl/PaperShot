@@ -146,7 +146,7 @@ fn an_annotated_area_is_finished_in_its_own_pixels() {
     let [
         Effect::Command(Command::Finish {
             area: taken,
-            document,
+            drawn: Drawn { document, .. },
             output,
         }),
     ] = &finished[..]
@@ -186,8 +186,8 @@ fn a_drag_with_crop_takes_another_area_and_gives_the_tool_back() {
     }
     let finished = test.key(Key::Enter, NONE);
     let taken = finished.iter().find_map(|effect| match effect {
-        Effect::Command(Command::Finish { area, document, .. }) => {
-            Some((*area, document.annotations.len()))
+        Effect::Command(Command::Finish { area, drawn, .. }) => {
+            Some((*area, drawn.document.annotations.len()))
         }
         _ => None,
     });

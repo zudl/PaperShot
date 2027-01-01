@@ -403,6 +403,10 @@ impl Title {
         let passing = matches!(self.offered, Some(Offer::Show(_)))
             || self.status == Some(Status::Failed(RENAME_FAILED));
         if passing && !taken {
+            // The name is not there yet: this press was not for it.
+            if self.offered.is_some() && self.naming.is_none() {
+                self.rest = None;
+            }
             self.tell(None, out);
         }
     }

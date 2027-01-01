@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use papershot_core::editor::trim::Stop;
 use papershot_core::geometry::PixelSize;
 use papershot_core::recorder::Encoding;
 use papershot_core::settings::Recording;
@@ -395,6 +396,7 @@ fn remux(path: &Path) -> Result<()> {
             (&video, &video, None),
             audio.as_ref(),
             None,
+            None,
             |writer| {
                 read_tracks(&reader, tracks, |stream, sample| unsafe {
                     writer.WriteSample(stream, sample)?;
@@ -485,6 +487,7 @@ fn write_indexed<T>(
     video: (&IMFMediaType, &IMFMediaType, Option<&Encoding>),
     audio: Option<&IMFMediaType>,
     attributes: Option<&IMFAttributes>,
+    stop: Option<&Stop>,
     fill: impl FnOnce(&IMFSinkWriter) -> windows::core::Result<T>,
 ) -> Result<T> {
     let temp = beside(to, "plain.tmp");
@@ -508,7 +511,7 @@ fn write_indexed<T>(
     // MF_MPEG4SINK_MOOV_BEFORE_MDAT can overwrite the start of mdat.
     let result = written.and_then(|filled| {
         let output = File::create_new(to)?;
-        fast_start::relocate(&temp, output).inspect_err(|_| {
+        fast_start::relocate(&temp, output, stop).inspect_err(|_| {
             let _ = remove_file(to);
         })?;
         Ok(filled)
@@ -524,6 +527,9 @@ fn read_tracks(
     mut consume: impl FnMut(u32, &IMFSample) -> windows::core::Result<bool>,
 ) -> windows::core::Result<[Track; 2]> {
     let slots = slots(reader, tracks)?;
+    let h264 = unsafe {
+        reader.GetCurrentMediaType(VIDEO)?.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_H264
+    };
     let mut remaining = tracks;
     let mut summary = [Track::default(); 2];
     unsafe {
@@ -550,6 +556,13 @@ fn read_tracks(
                 if bytes == 0 {
                     return Err(MF_E_INVALID_FILE_FORMAT.into());
                 }
+                let bytes = if slot == 0 && h264 {
+                    let (idr, bytes) = h264_sample(&sample)?;
+                    sample.SetUINT32(&MFSampleExtension_CleanPoint, u32::from(idr))?;
+                    bytes
+                } else {
+                    bytes
+                };
                 track.start = if track.count == 0 {
                     start
                 } else {
@@ -567,6 +580,36 @@ fn read_tracks(
         }
     }
     Ok(summary)
+}
+
+fn h264_sample(sample: &IMFSample) -> windows::core::Result<(bool, u32)> {
+    let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
+    let (mut data, mut bytes) = (std::ptr::null_mut(), 0);
+    unsafe {
+        buffer.Lock(&mut data, None, Some(&mut bytes))?;
+        let (mut idr, mut payload) = (false, 0);
+        if bytes >= 4 {
+            let data = std::slice::from_raw_parts(data, bytes as usize);
+            let mut nals = data
+                .windows(4)
+                .enumerate()
+                .filter(|(_, nal)| nal[..3] == [0, 0, 1])
+                .peekable();
+            while let Some((at, nal)) = nals.next() {
+                let kind = nal[3] & 31;
+                idr |= kind == 5;
+                // The reader can prepend SPS/PPS at declared clean points.
+                if !matches!(kind, 7 | 8) {
+                    let end = nals.peek().map_or(data.len(), |&(next, _)| {
+                        next - usize::from(next > 0 && data[next - 1] == 0)
+                    });
+                    payload += (end - (at + 3)) as u32;
+                }
+            }
+        }
+        buffer.Unlock()?;
+        Ok((idr, payload))
+    }
 }
 
 fn wide(path: &Path) -> Vec<u16> {

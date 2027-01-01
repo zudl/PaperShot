@@ -268,8 +268,7 @@ fn tool_settings_survive_a_restart() {
     }
     assert_eq!(session.settings().style(Tool::Arrow).color, PALETTE[4]);
 
-    // One opacity for all but the highlighter. Another colour leaves it; in the file only when it
-    // is not full.
+    // Another colour leaves it; in the file only when it is not full.
     assert!(!json.contains("opacity"));
     session.restyle::<()>(|style| style.opacity = 40, &RecordingCanvas::default());
     session.restyle::<()>(
@@ -281,10 +280,7 @@ fn tool_settings_survive_a_restart() {
         let loaded: ToolSettings = serde_json::from_str(&json).unwrap();
         [Tool::Pen, Tool::Label, Tool::Highlighter].map(|tool| loaded.style(tool).opacity)
     };
-    assert_eq!(opacities(&session), [40, 40, 100]);
-    session.set_tool::<()>(Tool::Highlighter);
-    session.restyle::<()>(|style| style.opacity = 70, &RecordingCanvas::default());
-    assert_eq!(opacities(&session), [40, 40, 70]);
+    assert_eq!(opacities(&session), [40; 3]);
 }
 
 #[test]
@@ -295,13 +291,10 @@ fn two_surfaces_change_the_settings_without_undoing_each_other() {
     coloured.restyle::<()>(paint, &RecordingCanvas::default());
     let mut armed = annotator(Tool::Arrow);
     armed.restyle::<()>(|style| style.step_width(true), &RecordingCanvas::default());
-    let mut armed = armed.settings().clone();
-    armed.tool = Tool::Line;
 
     let mut stored = start.clone();
     stored.merge(&[start.clone(), coloured.settings().clone()]);
-    stored.merge(&[start.clone(), armed]);
-    assert_eq!(stored.tool, Tool::Line);
+    stored.merge(&[start.clone(), armed.settings().clone()]);
     assert_eq!(stored.style(Tool::Arrow).color, Color::rgb(1, 2, 3));
     let widths = [&stored, &start].map(|settings| settings.style(Tool::Arrow).width);
     assert!(widths[0] > widths[1]);

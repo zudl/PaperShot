@@ -2,13 +2,17 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use papershot_core::editor::trim::Stop;
 use papershot_core::recorder::mp4::header;
 
-pub(super) fn relocate(input: &Path, output: File) -> io::Result<()> {
+/// Of a large file, which takes seconds.
+const PART: u64 = 16 << 20;
+
+pub(super) fn relocate(input: &Path, output: File, stop: Option<&Stop>) -> io::Result<()> {
     let mut input = BufReader::new(File::open(input)?);
     let length = input.get_ref().metadata()?.len();
     let mut output = BufWriter::new(output);
-    move_index(&mut input, &mut output, length)?;
+    move_index(&mut input, &mut output, length, stop)?;
     output.flush()?;
     output.get_ref().sync_all()
 }
@@ -17,6 +21,7 @@ fn move_index(
     input: &mut (impl Read + Seek),
     output: &mut impl Write,
     length: u64,
+    stop: Option<&Stop>,
 ) -> io::Result<()> {
     let mut position = 0;
     let mut movie = None;
@@ -47,14 +52,15 @@ fn move_index(
     let atom = header(&mut &*root, movie_size)?;
     root = &mut root[atom.header_size..];
     adjust_offsets(root, movie_size, media_at, media_at + media_size)?;
-    copy(input, output, 0, media_at)?;
+    copy(input, output, 0, media_at, stop)?;
     output.write_all(&movie)?;
-    copy(input, output, media_at, movie_at - media_at)?;
+    copy(input, output, media_at, movie_at - media_at, stop)?;
     copy(
         input,
         output,
         movie_at + movie_size,
         length - movie_at - movie_size,
+        stop,
     )
 }
 
@@ -63,10 +69,19 @@ fn copy(
     output: &mut impl Write,
     start: u64,
     size: u64,
+    stop: Option<&Stop>,
 ) -> io::Result<()> {
     input.seek(SeekFrom::Start(start))?;
-    if io::copy(&mut input.take(size), output)? != size {
-        return Err(invalid());
+    let mut left = size;
+    while left > 0 {
+        if stop.is_some_and(Stop::is_asked) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let part = left.min(PART);
+        if io::copy(&mut (&mut *input).take(part), output)? != part {
+            return Err(invalid());
+        }
+        left -= part;
     }
     Ok(())
 }
@@ -172,11 +187,24 @@ mod tests {
             &mut io::Cursor::new(&input),
             &mut output,
             input.len() as u64,
+            None,
         )
         .unwrap();
         assert_eq!(
             output,
             [ftyp, movie(short + shift, long + u64::from(shift)), mdat].concat()
         );
+        let stop = Stop::default();
+        stop.ask();
+        let mut output = Vec::new();
+        let error = move_index(
+            &mut io::Cursor::new(&input),
+            &mut output,
+            input.len() as u64,
+            Some(&stop),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(output.is_empty());
     }
 }

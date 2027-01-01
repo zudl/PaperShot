@@ -16,26 +16,27 @@ use std::time::{Duration, Instant};
 use crate::canvas::{Image, TextMeasure};
 use crate::cloud::List;
 use crate::cloud::sync::Sync;
-use crate::document::{Document, whole};
+use crate::document::whole;
 use crate::editor::trim::{self, Exports, Trim};
 use crate::editor::{Command as EditorCommand, Editor, Output};
 use crate::geometry::PixelRect;
 use crate::history::writer::{
-    self, Capture, Change, Edit, Found, HandedOut, Opened, Order, Stored, changed, drain,
+    self, Capture, Change, Edit, Found, Handed, HandedOut, Opened, Order, Stored, changed, drain,
 };
 use crate::history::{History, Hold, Item, Label, Revision};
 use crate::keymap::Keymap;
 use crate::library::window::Done;
 use crate::library::{Command as LibraryCommand, Entry, Library};
+use crate::overlay::Drawn;
 use crate::recorder;
 use crate::saved::{self, Target, Wanted};
 use crate::settings::window::Account;
 use crate::surface::{Clip, Surface, Window};
 use crate::tools::ToolSettings;
-use crate::upload::Status;
 use crate::upload::flow::{self, Flow};
 use crate::upload::server::{Choice, Server};
 use crate::upload::ways::Ways;
+use crate::upload::{Live, Status, service};
 
 const UPLOAD_CANCELLED: Status = Status::Failed("Upload canceled: capture changed");
 
@@ -200,11 +201,12 @@ struct Ours {
 
 struct Asked<S: Shell> {
     output: Option<Output>,
-    label: Label,
     claim: Option<Claim<S>>,
     copied: Change,
     /// The count of the clipboard when an upload was asked for.
     receipt: Option<isize>,
+    /// Of the sign-in then.
+    live: Option<Live>,
     _promise: Option<Arc<()>>,
 }
 
@@ -316,8 +318,8 @@ impl<S: Shell> Place<S> {
     }
 }
 
-/// Of one press, each with the file of its revision.
-type Files = Vec<(Revision, PathBuf)>;
+/// Of one press, each with the file of its revision, which stays until it is written.
+type Files = Vec<(Revision, PathBuf, Hold)>;
 
 /// The window a Save As… was pressed in.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -339,6 +341,9 @@ pub struct Captures<S: Shell> {
     /// Until its file is in the history.
     pub recording: RefCell<recorder::Flow<S>>,
     pub exports: Exports,
+    /// Each waits for the answers of the exports it has stopped: Windows moves no folder whose files
+    /// are open.
+    pub(crate) deletions: RefCell<Vec<(Vec<u64>, Order<S>)>>,
     ours: RefCell<Option<Ours>>,
     /// Ends the reading of the file the Library shows large.
     pub(crate) look: RefCell<Arc<AtomicBool>>,
@@ -386,6 +391,7 @@ impl<S: Shell> Captures<S> {
             fresh: RefCell::default(),
             trimmers: Windows::default(),
             exports: Exports::default(),
+            deletions: RefCell::default(),
             ours: RefCell::default(),
             look: RefCell::default(),
             previous: Cell::default(),
@@ -418,7 +424,7 @@ impl<S: Shell> Captures<S> {
         frame: Image,
         scale: f64,
         area: PixelRect,
-        document: Document,
+        drawn: Drawn,
         output: Output,
     ) {
         self.shell.cancel();
@@ -432,7 +438,7 @@ impl<S: Shell> Captures<S> {
         }
         let claims = output.copies() || output == Output::Upload;
         let claim = claims.then(|| self.shell.claim()).flatten();
-        self.write_capture(display, frame, (scale, area), document, output, claim);
+        self.write_capture(display, frame, (scale, area), drawn, output, claim);
     }
 
     pub fn keep_window(
@@ -448,7 +454,7 @@ impl<S: Shell> Captures<S> {
             display,
             frame,
             (scale, area),
-            Document::default(),
+            Drawn::default(),
             output,
             Some(claim),
         );
@@ -459,7 +465,7 @@ impl<S: Shell> Captures<S> {
         display: S::Display,
         frame: Image,
         (scale, area): (f64, PixelRect),
-        document: Document,
+        Drawn { document, tool }: Drawn,
         output: Output,
         mut claim: Option<Claim<S>>,
     ) {
@@ -467,6 +473,7 @@ impl<S: Shell> Captures<S> {
         let copy = claim.take_if(|_| output != Output::CopyFile);
         let display = self.shell.display().unwrap_or(display);
         let promise = self.promise_for(Some(output));
+        let live = self.uploads.borrow().live();
         self.send(Order::Capture(Capture {
             frame,
             area,
@@ -480,10 +487,15 @@ impl<S: Shell> Captures<S> {
                     let revision = Revision::from(&opened.item);
                     captures.put(vec![revision.item], change);
                     let copied = change.is_some() || output == Output::CopyFile;
-                    if let Some(editor) = captures.show(display, opened).filter(|_| copied) {
-                        editor.update(Editor::opened_copied);
+                    if let Some(editor) = captures.show(display, opened) {
+                        if let Some(text) = captures.shell.text() {
+                            editor.update(|editor| editor.go_on_with(tool, &*text));
+                        }
+                        if copied {
+                            editor.update(Editor::opened_copied);
+                        }
                     }
-                    captures.deliver(Some(output), revision, claim, change, file);
+                    captures.deliver(Some(output), revision, claim, change, file, live);
                     changed(&captures.shell);
                 });
             }),
@@ -500,7 +512,7 @@ impl<S: Shell> Captures<S> {
                 self.show_film(revision.item, film);
             }
         }
-        self.deliver(Some(Output::CopyFile), revision, claim, None, file);
+        self.deliver(Some(Output::CopyFile), revision, claim, None, file, None);
     }
 
     fn show_film(&self, id: u64, (recording, picture): writer::Film<S>) {
@@ -512,7 +524,8 @@ impl<S: Shell> Captures<S> {
     }
 
     /// What follows once `revision` is in the history. The writer has copied an image already;
-    /// `claim` is for `file`. An upload replaces what is on the clipboard at `change`.
+    /// `claim` is for `file`. An upload replaces what is on the clipboard at `change`, and is for
+    /// the sign-in of `live`.
     pub fn deliver(
         &self,
         output: Option<Output>,
@@ -520,9 +533,10 @@ impl<S: Shell> Captures<S> {
         claim: Option<Claim<S>>,
         mut change: Option<isize>,
         file: HandedOut,
+        live: Option<Live>,
     ) {
         self.refresh_library();
-        if let Some((claim, file)) = claim.zip(file.clone()) {
+        if let Some((claim, (file, _))) = claim.zip(file.clone()) {
             change = self.shell.copy_file(claim, file).unwrap_or_else(|why| {
                 self.copy_refused(why);
                 None
@@ -531,8 +545,10 @@ impl<S: Shell> Captures<S> {
             self.compare_links();
         }
         match (output, file) {
-            (Some(Output::Upload), file) => self.upload(revision, change, true, file),
-            (Some(Output::Save), Some(file)) => self.save(vec![(revision, file)], Asker::Capture),
+            (Some(Output::Upload), file) => self.upload(revision, change, true, file, live),
+            (Some(Output::Save), Some((file, hold))) => {
+                self.save(vec![(revision, file, hold)], Asker::Capture);
+            }
             _ => {}
         }
     }
@@ -540,7 +556,7 @@ impl<S: Shell> Captures<S> {
     /// Asks where, or after what covers the dialog. Each file is of its revision, whatever was stored
     /// since.
     pub(crate) fn save(&self, files: Files, from: Asker) {
-        let ids = files.iter().map(|(revision, _)| revision.item);
+        let ids = files.iter().map(|(revision, ..)| revision.item);
         self.exporting.borrow_mut().extend(ids);
         self.show_exporting(&files);
         self.unplaced.borrow_mut().push_back((files, from));
@@ -550,7 +566,7 @@ impl<S: Shell> Captures<S> {
     }
 
     fn exported(&self, files: &Files) {
-        for (revision, _) in files {
+        for (revision, ..) in files {
             let mut all = self.exporting.borrow_mut();
             if let Some(at) = all.iter().position(|id| *id == revision.item) {
                 all.swap_remove(at);
@@ -560,7 +576,7 @@ impl<S: Shell> Captures<S> {
     }
 
     fn show_exporting(&self, files: &Files) {
-        for (revision, _) in files {
+        for (revision, ..) in files {
             if let Some(place) = self.place(revision.item) {
                 place.may_delete(!self.is_exporting(revision.item));
             }
@@ -604,11 +620,11 @@ impl<S: Shell> Captures<S> {
     }
 
     fn ask_where(&self, files: &Files, from: Asker) -> Option<Target> {
-        let [(revision, file)] = &files[..] else {
+        let [(revision, file, _)] = &files[..] else {
             let folder = self.shell.ask_where(None, &Wanted::Folder(files.len()));
             return folder.map(Target::Folder);
         };
-        let place = self.place_of(*revision);
+        let place = self.place(revision.item);
         let place = place.filter(|place| from == Asker::Capture && place.is_open());
         if let Some(place) = &place {
             place.show();
@@ -619,8 +635,8 @@ impl<S: Shell> Captures<S> {
 
     fn write_files(&self, files: Files, target: Target) {
         // Onto another disk it takes a while.
-        if let [(revision, _)] = files[..]
-            && let Some(place @ Place::Trim(_)) = self.place_of(revision)
+        if let [(revision, ..)] = &files[..]
+            && let Some(place @ Place::Trim(_)) = self.place(revision.item)
         {
             place.tell(Status::Said("Saving…"));
         }
@@ -628,7 +644,7 @@ impl<S: Shell> Captures<S> {
         self.exports.run(move || {
             let turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
             let mut done = Vec::new();
-            for (revision, file) in &files {
+            for (revision, file, _) in &files {
                 let result = saved::save(file, revision.output, &target);
                 let failed = result.is_err();
                 done.push(result.map_err(|error| saved::why_not(&error)));
@@ -641,7 +657,7 @@ impl<S: Shell> Captures<S> {
             system.post(move || {
                 S::with(|captures| {
                     match &files[..] {
-                        [(revision, _)] => captures.saved(*revision, done.remove(0)),
+                        [(revision, ..)] => captures.saved(*revision, done.remove(0)),
                         all => captures.saved_several(all.len(), done),
                     }
                     drop(saves);
@@ -707,7 +723,7 @@ impl<S: Shell> Captures<S> {
 
     /// `false`: there is no window for it.
     fn say_saved(&self, revision: Revision, result: Result<PathBuf, &'static str>) -> bool {
-        let place = self.place_of(revision).filter(Place::is_open);
+        let place = self.place(revision.item).filter(Place::is_open);
         let text = self.shell.text();
         place.zip(text).is_some_and(|(place, text)| match place {
             Place::Editor(editor) => {
@@ -744,11 +760,6 @@ impl<S: Shell> Captures<S> {
         self.editors.each(|editor| editor.update(Editor::stay));
         self.trimmers.each(|trim| trim.update(Trim::stay));
         self.shell.fail("Could not copy the capture.", why);
-    }
-
-    /// A window shows more than `revision` only while its uploads are cancelled.
-    pub(crate) fn place_of(&self, revision: Revision) -> Option<Place<S>> {
-        self.place(revision.item)
     }
 
     pub(crate) fn place(&self, id: u64) -> Option<Place<S>> {
@@ -901,7 +912,7 @@ impl<S: Shell> Captures<S> {
                 output,
                 label,
             } => {
-                let mut asked = self.asked(id, output, label.clone());
+                let mut asked = self.asked(id, output);
                 let copy = asked.claim.take_if(|_| output == Some(Output::Copy));
                 self.send(Order::Edit(Edit {
                     id,
@@ -933,7 +944,8 @@ impl<S: Shell> Captures<S> {
                     Vec::new()
                 });
                 if let Some(revision) = revision {
-                    self.upload(revision, change, false, None);
+                    let live = self.uploads.borrow().live();
+                    self.upload(revision, change, false, None, live);
                 }
             }
             EditorCommand::Drag(_) | EditorCommand::Fit(_) => {}
@@ -989,7 +1001,7 @@ impl<S: Shell> Captures<S> {
     }
 
     pub(crate) fn open_link(&self, url: &str) {
-        if !self.shell.open_browser(url) {
+        if !service::is_web(url) || !self.shell.open_browser(url) {
             let why = "The link is still in the window.".into();
             self.shell.fail("Could not open your browser.", why);
         }
@@ -1003,6 +1015,7 @@ impl<S: Shell> Captures<S> {
                     self.report();
                 }
             }
+            trim::Command::Pressed(output, press) => press.give(self.asked(id, Some(output))),
             trim::Command::Reconnect(change) => {
                 let mut revision = None;
                 host.update(|trim| {
@@ -1010,7 +1023,8 @@ impl<S: Shell> Captures<S> {
                     Vec::new()
                 });
                 if let Some(revision) = revision {
-                    self.upload(revision, change, false, None);
+                    let live = self.uploads.borrow().live();
+                    self.upload(revision, change, false, None, live);
                 }
             }
             trim::Command::Hide(true) => host.hide(),
@@ -1046,7 +1060,8 @@ impl<S: Shell> Captures<S> {
 
     /// A save of the cut of `id`; `write` takes what follows its answer.
     pub fn trim(&self, id: u64, store: &trim::Store, write: impl FnOnce(Stored)) {
-        let asked = self.asked(id, store.output, store.label.clone());
+        let asked = store.press.take();
+        let asked = asked.unwrap_or_else(|| self.asked(id, store.output));
         changed(&self.shell);
         write(Box::new(move |stored| {
             S::with(|captures| captures.stored(id, asked, stored));
@@ -1078,7 +1093,7 @@ impl<S: Shell> Captures<S> {
         Arc::strong_count(&self.promise) > 1 || self.uploads.borrow().has_work()
     }
 
-    fn asked(&self, id: u64, output: Option<Output>, label: Label) -> Asked<S> {
+    fn asked(&self, id: u64, output: Option<Output>) -> Asked<S> {
         let receipt = (output == Some(Output::Upload)).then(|| self.shell.change());
         let claim = output.filter(|output| output.copies());
         let claim = claim.and_then(|_| self.shell.claim());
@@ -1088,31 +1103,59 @@ impl<S: Shell> Captures<S> {
         }
         Asked {
             output,
-            label,
             claim,
             copied,
             receipt,
+            live: self.uploads.borrow().live(),
             _promise: self.promise_for(output),
         }
     }
 
-    fn stored(&self, id: u64, asked: Asked<S>, stored: Result<(Item, HandedOut), &'static str>) {
+    fn stored(&self, id: u64, asked: Asked<S>, stored: Result<(Item, Handed), &'static str>) {
+        if let Some(trim) = self.trimmers.get(id) {
+            let holds = |claim| {
+                let at = self.shell.claimed(claim);
+                at.is_none_or(|at| at == self.shell.change())
+            };
+            let holds = asked.claim.as_ref().is_some_and(holds);
+            let cut = stored.clone().map(|(item, file)| {
+                let copied = file.map(|file| holds && file.is_some());
+                (item, copied)
+            });
+            trim.update(|trim| trim.stored(cut));
+        }
         let (item, file) = match stored {
-            Ok((item, file)) => (Ok(item), file),
-            Err(why) => (Err(why), None),
+            Ok((item, Ok(file))) => (Ok(item), file),
+            Ok((_, Err(why))) | Err(why) => (Err(why), None),
         };
         let revision = item.as_ref().ok().map(Revision::from);
-        if let Some(trim) = self.trimmers.get(id) {
-            trim.update(|trim| trim.stored(item.clone()));
-        }
         if let Some(editor) = self.editors.get(id) {
             editor.update(|editor| editor.stored(item));
         }
         // Its copy began with a claim. After the answer: the window that copied drops its strip.
         self.compare_links();
+        let mut deleted = false;
+        let ready = |(exports, _): &mut (Vec<u64>, _)| {
+            deleted |= exports.contains(&id);
+            exports.retain(|export| *export != id);
+            exports.is_empty()
+        };
+        // Not borrowed below: a refusal is told, and other events can run meanwhile.
+        let ready: Vec<_> = self.deletions.borrow_mut().extract_if(.., ready).collect();
+        for (_, order) in ready {
+            self.send(order);
+        }
         if let Some(revision) = revision {
-            let output = asked.output.filter(|_| !asked.label.is_refused());
-            self.deliver(output, revision, asked.claim, asked.receipt, file);
+            // None was handed out if the name it was asked for with was not stored.
+            let output = asked.output.filter(|_| file.is_some() && !deleted);
+            self.deliver(
+                output,
+                revision,
+                asked.claim,
+                asked.receipt,
+                file,
+                asked.live,
+            );
         }
         changed(&self.shell);
     }
@@ -1155,7 +1198,14 @@ impl<S: Shell> Captures<S> {
         self.recording.borrow_mut().stop();
         let finished = self.recording.borrow().wait(left()) && self.exports.wait(left());
         let written = finished.then(|| drain(&self.writer, left()));
+        // Ordered by the answer to another one, which only this thread can give.
+        let trims = self.trimmers.items();
+        let queued = trims
+            .iter()
+            .any(|id| self.of_trim(*id, Trim::is_queued) == Some(true))
+            || !self.deletions.borrow().is_empty();
         match written.flatten() {
+            Some(true) if queued => self.still_saving(),
             Some(true) if text.is_some() => return true,
             None => self.still_saving(),
             Some(_) => self.shell.fail(
@@ -1194,14 +1244,16 @@ impl<S: Shell> Captures<S> {
     }
 
     pub(crate) fn trimming(&self, id: u64) -> bool {
-        let mut saving = false;
-        if let Some(trim) = self.trimmers.get(id) {
-            trim.update(|trim| {
-                saving = trim.saving();
-                Vec::new()
-            });
-        }
-        saving
+        self.of_trim(id, Trim::saving) == Some(true)
+    }
+
+    pub(crate) fn of_trim<T>(&self, id: u64, what: fn(&Trim) -> T) -> Option<T> {
+        let mut answer = None;
+        self.trimmers.get(id)?.update(|trim| {
+            answer = Some(what(trim));
+            Vec::new()
+        });
+        answer
     }
 
     pub fn still_saving(&self) {

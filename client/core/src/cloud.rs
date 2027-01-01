@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::history::{now, safe_stem, write_atomic};
-use crate::upload::service::{Client, valid_public_id};
+use crate::upload::service::{Client, is_web, valid_public_id};
 use crate::upload::{Failure, Upload};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -168,8 +168,7 @@ impl List {
 
 /// The id becomes a file name, the url goes to the browser.
 fn valid(row: &Row) -> bool {
-    let web = ["https://", "http://"];
-    valid_public_id(&row.public_id) && web.iter().any(|web| row.url.starts_with(web))
+    valid_public_id(&row.public_id) && is_web(&row.url)
 }
 
 /// Writes the file of `row` to `to`, checked. A dropped connection goes on where it was.

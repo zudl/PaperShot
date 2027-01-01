@@ -13,7 +13,7 @@ use super::account::{Connect, Device};
 use super::server::{self, Choice, Info, Server};
 use super::service::{Client, Code};
 use super::ways::{self, Ways};
-use super::{Credentials, Failure, Notice, Order, Request, Status, Target, Track, Upload};
+use super::{Credentials, Failure, Live, Notice, Order, Request, Status, Target, Track, Upload};
 use crate::captures::{self, Captures, Place, Question};
 use crate::geometry::PixelSize;
 use crate::history::writer::{self, HandedOut, Showing};
@@ -79,10 +79,15 @@ pub(crate) struct Batch {
     change: isize,
 }
 
-#[derive(Clone)]
-struct Person {
-    account: String,
+struct Session {
+    credentials: Credentials,
     email: String,
+}
+
+/// Whether the sign-in something was asked for with has ended: it must not go to the next one.
+/// Without one at the press it waits for that.
+pub(crate) fn is_over(live: Option<&Live>) -> bool {
+    live.is_some_and(|live| !live.load(Ordering::Relaxed))
 }
 
 pub(crate) struct Owner {
@@ -107,6 +112,7 @@ type Finished<S> = (Job<S>, Result<Upload, Failure>);
 
 struct Active<S: captures::Shell> {
     target: Target,
+    live: Live,
     job: Job<S>,
     cancelled: bool,
     /// Its links go with the capture: one that still came is among them.
@@ -123,8 +129,7 @@ pub struct Flow<S: captures::Shell> {
     ways: Arc<Ways>,
     broken: bool,
     /// Connected, as it is.
-    person: Option<Person>,
-    credentials: Option<Credentials>,
+    session: Option<Session>,
     note: &'static str,
     orders: Option<Sender<Order>>,
     attempt: u64,
@@ -132,8 +137,8 @@ pub struct Flow<S: captures::Shell> {
     connecting: Option<Sender<()>>,
     waiting: Vec<Job<S>>,
     active: Vec<Active<S>>,
-    /// Orders to delete links without an answer.
-    deleting: usize,
+    /// Shared by what deletes links, from the consent to the answer of the server.
+    deleting: Arc<()>,
     /// Items whose link still came under their deletion: told of when they stay.
     withheld: HashSet<u64>,
     /// By item; what failed stays until the next try.
@@ -182,8 +187,7 @@ impl<S: captures::Shell> Flow<S> {
             server: ways.known().key,
             ways,
             broken: false,
-            person: None,
-            credentials: None,
+            session: None,
             note: "",
             orders,
             attempt: 0,
@@ -191,7 +195,7 @@ impl<S: captures::Shell> Flow<S> {
             connecting: None,
             waiting: Vec::new(),
             active: Vec::new(),
-            deleting: 0,
+            deleting: Arc::default(),
             withheld: HashSet::new(),
             tracks: RefCell::default(),
             batches: RefCell::default(),
@@ -268,8 +272,8 @@ impl<S: captures::Shell> Flow<S> {
     pub fn account(&self) -> (Account, String) {
         let account = if self.connecting.is_some() {
             Account::Connecting
-        } else if let Some(person) = &self.person {
-            Account::Connected(person.email.clone())
+        } else if let Some(session) = &self.session {
+            Account::Connected(session.email.clone())
         } else {
             Account::Disconnected
         };
@@ -288,7 +292,7 @@ impl<S: captures::Shell> Flow<S> {
     }
 
     fn connect(&mut self) {
-        if self.connecting.is_some() || self.person.is_some() || self.origin.is_none() {
+        if self.connecting.is_some() || self.session.is_some() || self.origin.is_none() {
             return;
         }
         let result = self.start_connect();
@@ -364,7 +368,7 @@ impl<S: captures::Shell> Flow<S> {
             Ok((device, server)) => {
                 self.server = server;
                 self.sign_in(device);
-                if self.person.is_some() {
+                if self.session.is_some() {
                     for job in std::mem::take(&mut self.waiting) {
                         if shows(&job.capture.item) {
                             self.start(job);
@@ -383,9 +387,8 @@ impl<S: captures::Shell> Flow<S> {
 
     /// What was begun with this sign-in ends with it.
     fn end(&mut self) {
-        self.person = None;
-        if let Some(credentials) = self.credentials.take() {
-            credentials.live.store(false, Ordering::Relaxed);
+        if let Some(session) = self.session.take() {
+            session.credentials.live.store(false, Ordering::Relaxed);
         }
     }
 
@@ -401,9 +404,8 @@ impl<S: captures::Shell> Flow<S> {
             return;
         }
         self.note = "";
-        self.credentials = Some(credentials);
-        self.person = Some(Person {
-            account: device.account_id,
+        self.session = Some(Session {
+            credentials,
             email: device.email,
         });
     }
@@ -421,9 +423,19 @@ impl<S: captures::Shell> Flow<S> {
 
     /// To ask the server something beside the uploads, on another thread.
     pub(crate) fn credentials(&self) -> Option<Credentials> {
-        self.person.as_ref()?;
+        let session = self.session.as_ref();
         // The tests of the flow have no server.
-        self.credentials.clone().filter(|_| !cfg!(test))
+        let session = session.filter(|_| !cfg!(test));
+        session.map(|session| session.credentials.clone())
+    }
+
+    pub(crate) fn live(&self) -> Option<Live> {
+        let session = self.session.as_ref();
+        session.map(|session| session.credentials.live.clone())
+    }
+
+    pub(crate) fn deleting(&self) -> Arc<()> {
+        self.deleting.clone()
     }
 
     pub(crate) fn client(&self) -> Option<Client> {
@@ -513,7 +525,7 @@ impl<S: captures::Shell> Flow<S> {
     }
 
     fn needs_connect(&self) -> bool {
-        self.person.is_none() && self.connecting.is_none()
+        self.session.is_none() && self.connecting.is_none()
     }
 
     fn request(&mut self, job: Job<S>) {
@@ -522,7 +534,7 @@ impl<S: captures::Shell> Flow<S> {
         }
         let id = job.capture.item.meta.created_at;
         self.tracks.borrow_mut().insert(id, Track::Waiting);
-        if self.person.is_some() {
+        if self.session.is_some() {
             self.start(job);
         } else if self.connecting.is_some() || self.needs_server() {
             if let Some(place) = &job.place {
@@ -536,11 +548,12 @@ impl<S: captures::Shell> Flow<S> {
 
     fn start(&mut self, job: Job<S>) {
         let item = &job.capture.item;
-        let person = self.person.as_ref().expect("signed in");
+        let session = self.session.as_ref().expect("signed in");
+        let live = session.credentials.live.clone();
         let target = Target {
             output: job.capture.snapshot.clone(),
             output_rev: item.meta.output_rev,
-            account: person.account.clone(),
+            account: session.credentials.account.clone(),
         };
         let order = Order::Upload(Request {
             target: target.clone(),
@@ -553,6 +566,7 @@ impl<S: captures::Shell> Flow<S> {
             }
             self.active.push(Active {
                 target,
+                live,
                 job,
                 cancelled: false,
                 deleted: false,
@@ -610,7 +624,11 @@ impl<S: captures::Shell> Flow<S> {
 
     /// `now`: of the server.
     fn cached<'a>(&self, item: &'a Item, now: u64) -> Option<&'a Upload> {
-        item.reusable_upload(&self.person.as_ref()?.account, &self.server, now)
+        item.reusable_upload(
+            &self.session.as_ref()?.credentials.account,
+            &self.server,
+            now,
+        )
     }
 
     fn owns(&self, upload: &Upload) -> bool {
@@ -619,10 +637,10 @@ impl<S: captures::Shell> Flow<S> {
 
     /// What `owns` compares, for the thread of the writer.
     pub(crate) fn owner(&self) -> Option<Owner> {
-        let Person { account, email } = self.person.clone()?;
+        let Session { credentials, email } = self.session.as_ref()?;
         Some(Owner {
-            account,
-            email,
+            account: credentials.account.clone(),
+            email: email.clone(),
             server: self.server.clone(),
             address: self.base().into(),
         })
@@ -643,14 +661,15 @@ impl<S: captures::Shell> Flow<S> {
             | Notice::LinkReady(target, _)
             | Notice::Failed(target, _) => target,
         };
-        if matches!(notice, Notice::Failed(_, Failure::SignInRequired)) && self.is(&target.account)
-        {
-            self.refused();
-        }
         let position = self
             .active
             .iter()
             .position(|active| &active.target == target)?;
+        if matches!(notice, Notice::Failed(_, Failure::SignInRequired))
+            && !is_over(Some(&self.active[position].live))
+        {
+            self.refused();
+        }
         if let Notice::Progress(_, sent, total) = notice {
             let active = &self.active[position];
             if !active.cancelled {
@@ -683,11 +702,6 @@ impl<S: captures::Shell> Flow<S> {
     fn is_deleted(&self, target: &Target) -> bool {
         let mut active = self.active.iter();
         active.any(|active| active.target == *target && active.deleted)
-    }
-
-    fn is(&self, account: &str) -> bool {
-        let person = self.person.as_ref();
-        person.is_some_and(|person| person.account == account)
     }
 
     fn refused(&mut self) {
@@ -729,13 +743,14 @@ impl<S: captures::Shell> Flow<S> {
 impl<S: captures::Shell> Captures<S> {
     /// The link takes the place of what is on the clipboard at `change`. `expected`: only this
     /// revision. `reuse`: an old link will do.
-    /// `file`: of `expected`, under the name it was asked for.
+    /// `file`: of `expected`, under the name it was asked for. `live`: of the sign-in at the press.
     pub(crate) fn upload(
         &self,
         expected: Revision,
         change: Option<isize>,
         reuse: bool,
         file: HandedOut,
+        live: Option<Live>,
     ) {
         if self.uploads.borrow().broken {
             return self.wrong_server();
@@ -743,12 +758,17 @@ impl<S: captures::Shell> Captures<S> {
         let promise = self.promise();
         self.send(writer::Order::UploadItem {
             id: expected.item,
-            shown: self.place_of(expected).is_some(),
+            shown: self.place(expected.item).is_some(),
             found: Box::new(move |found| {
                 let _promise = promise;
                 S::with(|captures| match found {
+                    _ if is_over(live.as_ref()) => {
+                        let why = Failure::SessionChanged.message();
+                        let place = captures.place(expected.item);
+                        captures.uploads.borrow().failed(place.as_ref(), why);
+                    }
                     Ok(Some((mut capture, showing))) => {
-                        capture.snapshot = file.unwrap_or(capture.snapshot);
+                        capture.snapshot = file.map_or(capture.snapshot, |(file, _)| file);
                         captures.request_upload(expected, capture, showing, change, reuse);
                     }
                     Ok(None) | Err(_) => captures
@@ -782,7 +802,7 @@ impl<S: captures::Shell> Captures<S> {
         if expected != revision || !self.shows(item) {
             return self.uploads.borrow().failed(None, CHANGED);
         }
-        let place = self.place_of(revision).or_else(|| {
+        let place = self.place(id).or_else(|| {
             let display = self.shell.display()?;
             Some(match showing? {
                 Showing::Recording(opened) => {
@@ -834,6 +854,7 @@ impl<S: captures::Shell> Captures<S> {
             uploads.uploading(revision.item) || uploads.is_asked(revision.item)
         };
         let revisions: Vec<_> = revisions.into_iter().filter(|one| !busy(one)).collect();
+        let live = self.uploads.borrow().live();
         let ids = revisions.iter().map(|revision| revision.item).collect();
         self.uploads.borrow().begin(ids, self.shell.change());
         let promise = self.promise();
@@ -844,16 +865,23 @@ impl<S: captures::Shell> Captures<S> {
             },
             move |captures, found| {
                 let _promise = promise;
-                captures.sign_in();
+                let over = is_over(live.as_ref());
+                if !over {
+                    captures.sign_in();
+                }
                 for (revision, capture) in found.unwrap_or_default() {
                     let mut uploads = captures.uploads.borrow_mut();
                     match capture {
+                        _ if over => {
+                            let why = Failure::SessionChanged.message();
+                            uploads.settle(revision.item, Some(Err(why)));
+                        }
                         Ok(Some(capture))
                             if captures.shows(&capture.item) && !uploads.stopping(revision) =>
                         {
                             uploads.request(Job {
                                 capture,
-                                place: captures.place_of(revision),
+                                place: captures.place(revision.item),
                                 clipboard: None,
                                 expiry_days: captures.shell.expiry_days(),
                                 listed: true,
@@ -880,7 +908,9 @@ impl<S: captures::Shell> Captures<S> {
                 let copied =
                     (!links.is_empty()).then(|| captures.shell.replace(batch.change, urls(&links)));
                 let copied = copied.and_then(|copied| copied.ok().flatten());
-                let given = asked.iter().filter(|(_, link)| links.contains(link));
+                let given = asked
+                    .iter()
+                    .filter(|(_, link)| links.iter().any(|one| one.is(link)));
                 let ids = given.map(|(revision, _)| Some(revision.as_ref()?.item));
                 if let Some(ids) = ids.collect() {
                     captures.put(ids, copied);
@@ -897,7 +927,8 @@ impl<S: captures::Shell> Captures<S> {
     }
 
     /// The only way of links to the clipboard, but for that of an upload that has just ended: those
-    /// of the account in use that the capture still has, for what it shows now.
+    /// of the account in use that the capture still has, for what it shows now, as the server has
+    /// them now.
     pub(crate) fn current_links(
         &self,
         links: Vec<(Option<Revision>, Upload)>,
@@ -905,38 +936,27 @@ impl<S: captures::Shell> Captures<S> {
     ) {
         self.look_up(
             move |history| {
-                let item = |revision: Revision, link: &Upload| {
-                    // Extended on the web, it is still the same.
-                    let same = |one: &Upload| {
-                        let of = |link: &Upload| {
-                            (
-                                link.server.clone(),
-                                link.account.clone(),
-                                link.public_id.clone(),
-                            )
-                        };
-                        one.output_rev == link.output_rev && of(one) == of(link)
+                let now = |(revision, link): (Option<Revision>, Upload)| {
+                    let Some(revision) = revision else {
+                        return Some((None, link));
                     };
                     let current = |item: &&Item| {
-                        item.meta.rev == item.meta.output_rev
-                            && Revision::from(*item) == revision
-                            && item.meta.uploads.iter().any(same)
+                        item.meta.rev == item.meta.output_rev && Revision::from(*item) == revision
                     };
-                    history.items().iter().find(current).cloned()
+                    let item = history.items().iter().find(current)?;
+                    let same = |one: &&Upload| one.output_rev == link.output_rev && one.is(&link);
+                    let link = item.meta.uploads.iter().find(same)?;
+                    Some((Some(item.clone()), link.clone()))
                 };
-                let found = links.into_iter();
-                Ok(found
-                    .map(|(revision, link)| (revision.map(|one| item(one, &link)), link))
-                    .collect::<Vec<_>>())
+                Ok(links.into_iter().filter_map(now).collect::<Vec<_>>())
             },
             move |captures, found| {
-                let shown = |item: &Option<Option<Item>>| match item {
-                    None => true,
-                    Some(item) => item.as_ref().is_some_and(|item| captures.shows(item)),
-                };
+                let now = captures.list().time(now());
                 let found = found.unwrap_or_default().into_iter();
-                let owned = |link: &Upload| captures.uploads.borrow().owns(link);
-                let links = found.filter(|(item, link)| shown(item) && owned(link));
+                let links = found.filter(|(item, link)| {
+                    let shown = item.as_ref().is_none_or(|item| captures.shows(item));
+                    shown && link.expires_at > now && captures.uploads.borrow().owns(link)
+                });
                 let links = links.map(|(_, link)| link).collect();
                 done(captures, links);
             },
@@ -1122,7 +1142,7 @@ impl<S: captures::Shell> Captures<S> {
                 self.uploaded(&job, link);
                 self.read_cloud();
             }
-            Err(failure) => match self.place_of(Revision::from(&job.capture.item)) {
+            Err(failure) => match self.place(job.capture.item.meta.created_at) {
                 Some(place) if refused => {
                     let id = job.capture.item.meta.created_at;
                     self.uploads
@@ -1155,7 +1175,7 @@ impl<S: captures::Shell> Captures<S> {
         let settled = Some(Ok(link.clone()));
         self.uploads.borrow().settle(revision.item, settled);
         if job.listed {
-            if let Some(place) = self.place_of(revision) {
+            if let Some(place) = self.place(revision.item) {
                 let receipt = None;
                 place.tell(Status::Linked { link, receipt });
             }
@@ -1167,7 +1187,7 @@ impl<S: captures::Shell> Captures<S> {
         let receipt = copied.and_then(|copied| copied.ok().flatten());
         self.put(vec![revision.item], receipt);
         self.compare_links();
-        if let Some(place) = self.place_of(revision) {
+        if let Some(place) = self.place(revision.item) {
             place.tell(Status::Linked { link, receipt });
         } else if receipt.is_none() {
             let file = job.capture.snapshot.clone();
@@ -1238,17 +1258,18 @@ impl<S: captures::Shell> Captures<S> {
         self.current_links(
             vec![(Some(revision), link.clone())],
             move |captures, links| {
-                let place = captures.place_of(revision);
-                if links.is_empty() {
+                let place = captures.place(revision.item);
+                let Some(current) = links.first().cloned() else {
                     let uploads = captures.uploads.borrow();
                     let why = if uploads.owns(&link) { CHANGED } else { MOVED };
                     return uploads.failed(place.as_ref(), why);
-                }
+                };
                 match captures.shell.replace(change, urls(&links)) {
                     Ok(receipt) => {
                         captures.put(vec![revision.item], receipt);
                         captures.compare_links();
                         if let Some(place) = place {
+                            let link = current;
                             place.tell(Status::Linked { link, receipt });
                         }
                     }
@@ -1265,10 +1286,21 @@ impl<S: captures::Shell> Captures<S> {
         }
         let system = self.shell.clone();
         let all = links.clone();
+        let (deleting, live) = {
+            let uploads = self.uploads.borrow();
+            (uploads.deleting(), uploads.live())
+        };
         let done = Box::new(move |left: Vec<Upload>, why| {
-            system.post(move || S::with(|captures| captures.links_deleted(all, left, why)));
+            system.post(move || {
+                drop(deleting);
+                S::with(|captures| {
+                    if let (Some(Failure::SignInRequired), Some(live)) = (&why, &live) {
+                        captures.refused(live);
+                    }
+                    captures.links_deleted(all, left, why);
+                });
+            });
         });
-        self.uploads.borrow_mut().deleting += 1;
         if !self
             .uploads
             .borrow()
@@ -1279,7 +1311,6 @@ impl<S: captures::Shell> Captures<S> {
     }
 
     fn links_deleted(&self, all: Vec<Upload>, left: Vec<Upload>, why: Option<Failure>) {
-        self.uploads.borrow_mut().deleting -= 1;
         let gone: Vec<_> = all
             .into_iter()
             .filter(|link| !left.contains(link))
@@ -1310,19 +1341,14 @@ impl<S: captures::Shell> Captures<S> {
             );
         }
         let Some(why) = why else { return };
-        if matches!(why, Failure::SignInRequired)
-            && let Some(link) = left.first()
-        {
-            self.refused(&link.account);
-        }
         self.shell
             .present(move |captures| captures.offer_deletion(left, &why));
     }
 
-    /// The server does not know the device of `account` any more.
-    pub(crate) fn refused(&self, account: &str) {
+    /// The server does not know the device of this sign-in any more.
+    pub(crate) fn refused(&self, live: &Live) {
         let mut uploads = self.uploads.borrow_mut();
-        if uploads.is(account) {
+        if !is_over(Some(live)) {
             uploads.refused();
             uploads.send(Order::SignIn(None));
         }
@@ -1457,7 +1483,7 @@ impl<S: captures::Shell> Captures<S> {
             self.still_saving();
             return false;
         }
-        let deleting = self.uploads.borrow().deleting > 0;
+        let deleting = Arc::strong_count(&self.uploads.borrow().deleting) > 1;
         let uploading = self.uploading();
         if !uploading && !deleting {
             return true;

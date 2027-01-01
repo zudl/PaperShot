@@ -213,7 +213,7 @@ fn show_strip(host: &Host<Trim>, mtm: MainThreadMarker, opened: Opened) -> io::R
         let shrink = |image: &Image| resize(image, trim::thumb(image.size));
         let strip = match &opened.movie {
             Some(_) => video::strip(&path, &opened.timeline, THUMB),
-            None => gif::strip(&path, &opened.timeline, shrink).unwrap_or_default(),
+            None => gif::strip(&path, &opened.timeline, None, shrink).unwrap_or_default(),
         };
         DispatchQueue::main().exec_async(move || {
             let window = host.get(MainThreadMarker::new().unwrap());

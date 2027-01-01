@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body};
 
 use super::ways::Ways;
-use super::{Credentials, Failure, Request as Upload};
+use super::{Credentials, Failure, Live, Request as Upload};
 use crate::brand::VERSION;
 use crate::cloud::Page;
 use crate::cloud::Space;
@@ -40,7 +40,7 @@ pub(crate) struct Client {
     /// Of this upload: the address in use last, those before it did not work.
     tried: RefCell<Vec<String>>,
     token: String,
-    live: Arc<AtomicBool>,
+    pub live: Live,
     agent: Agent,
 }
 
@@ -267,7 +267,10 @@ impl Client {
     pub fn complete(&self, remote: &Remote, sha256: &str) -> Result<Published, Failure> {
         let path = format!("{}/complete", remote_path(remote));
         let body = serde_json::to_vec(&Complete { sha256 }).map_err(io::Error::from)?;
-        json(self.request(Method::POST, &path, "application/json", &body)?)
+        let published: Published =
+            json(self.request(Method::POST, &path, "application/json", &body)?)?;
+        let is_link = is_web(&published.url);
+        is_link.then_some(published).ok_or(Failure::InvalidResponse)
     }
 
     /// The picture chats show for a video.
@@ -417,6 +420,11 @@ fn body(limit: u64, mut response: Response<Body>) -> Result<Vec<u8>, Failure> {
 
 fn remote_path(remote: &Remote) -> String {
     format!("/media/{}", remote.public_id)
+}
+
+/// The system opens other addresses with other programs.
+pub(crate) fn is_web(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 pub(crate) fn valid_public_id(id: &str) -> bool {

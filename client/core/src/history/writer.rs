@@ -82,7 +82,7 @@ pub struct Capture<S: Shell> {
 type Captured = Box<dyn FnOnce(Opened, HandedOut, Option<isize>) + Send>;
 
 /// A file that later edits and names leave alone, when `hand_out` asked for it.
-pub type HandedOut = Option<PathBuf>;
+pub type HandedOut = Option<(PathBuf, Hold)>;
 
 pub struct Edit<S: Shell> {
     pub id: u64,
@@ -97,7 +97,10 @@ pub struct Edit<S: Shell> {
 
 /// `None`: the edits were not kept.
 /// What the window says instead, when it was not kept.
-pub type Stored = Box<dyn FnOnce(std::result::Result<(Item, HandedOut), &'static str>) + Send>;
+pub type Stored = Box<dyn FnOnce(std::result::Result<(Item, Handed), &'static str>) + Send>;
+
+/// Of what was kept; an error: why there is no file for the output.
+pub type Handed = std::result::Result<HandedOut, &'static str>;
 
 pub enum Found<S: Shell> {
     Nothing,
@@ -300,7 +303,7 @@ impl<S: Shell> Writer<S> {
                     label.refuse();
                     self.kept = false;
                 }
-                let renamed = renamed.map(|item| (item, None));
+                let renamed = renamed.map(|item| (item, Ok(None)));
                 let renamed = renamed.map_err(|_| RENAME_FAILED);
                 self.shell.post(move || stored(renamed));
             }
@@ -336,7 +339,7 @@ impl<S: Shell> Writer<S> {
         self.shell.fail(what, error.to_string());
     }
 
-    fn answer(&mut self, result: Result<(Item, HandedOut)>, stored: Stored, what: &'static str) {
+    fn answer(&mut self, result: Result<(Item, Handed)>, stored: Stored, what: &'static str) {
         self.kept &= result.is_ok();
         let result = result.map_err(|error| {
             let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
@@ -385,6 +388,7 @@ impl<S: Shell> Writer<S> {
         let item = history.items().last().expect("just added").clone();
         let hold = history.hold(item.meta.created_at);
         let file = hand_out.then(|| item.snapshot()).transpose()?;
+        let file = file.map(|file| (file, hold.clone()));
         let opened = Opened {
             item,
             hold,
@@ -407,7 +411,7 @@ impl<S: Shell> Writer<S> {
         let history = self.history()?;
         let item = history.adopt(created_at, file, size)?.clone();
         let hold = history.hold(created_at);
-        let file = Some(item.snapshot()?);
+        let file = Some((item.snapshot()?, hold.clone()));
         let recording = self.shell.open_recording(item.clone(), hold);
         let recording = recording.inspect_err(|error| {
             let what = "Could not show the recording. It is in the history.";
@@ -419,7 +423,7 @@ impl<S: Shell> Writer<S> {
         Ok(())
     }
 
-    fn store_edit(&mut self, edit: Edit<S>) -> (Result<(Item, HandedOut)>, Stored) {
+    fn store_edit(&mut self, edit: Edit<S>) -> (Result<(Item, Handed)>, Stored) {
         let Edit {
             id,
             original,
@@ -452,13 +456,13 @@ impl<S: Shell> Writer<S> {
                 }
                 item
             };
-            let file = handed_out(&item, hand_out.as_ref())?;
-            Ok((item, file))
+            let file = self.history()?.hand_out(&item, hand_out.as_ref());
+            Ok((item, file.map_err(|_| "Could not prepare the file.")))
         };
         (store(), stored)
     }
 
-    fn trim(&mut self, trim: Trim) -> (Result<(Item, HandedOut)>, Stored) {
+    fn trim(&mut self, trim: Trim) -> (Result<(Item, Handed)>, Stored) {
         let Trim {
             id,
             range,
@@ -470,8 +474,10 @@ impl<S: Shell> Writer<S> {
         let store = || {
             let export = export?;
             let rendered = export.as_ref().map(|file| file.0.as_path());
-            let item = self.history()?.trim(id, range, rendered)?;
-            Ok((item.clone(), handed_out(item, hand_out.as_ref())?))
+            let history = self.history()?;
+            let item = history.trim(id, range, rendered)?.clone();
+            let file = history.hand_out(&item, hand_out.as_ref());
+            Ok((item, file.map_err(|_| "Could not prepare the file.")))
         };
         (store(), stored)
     }
@@ -554,11 +560,4 @@ fn draw(shell: &impl Shell, original: Image, document: &Document) -> Option<Imag
 
 fn is_recording(item: &Item) -> bool {
     item.output.extension().is_some_and(|kind| kind != "png")
-}
-
-fn handed_out(item: &Item, hand_out: Option<&Label>) -> io::Result<HandedOut> {
-    Ok(hand_out
-        .map(|label| label.hand_out(item))
-        .transpose()?
-        .flatten())
 }

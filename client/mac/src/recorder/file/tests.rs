@@ -429,7 +429,7 @@ fn a_cut_between_whole_pictures_has_nothing_from_before_it_and_keeps_its_sound_i
     let start = timeline.thumbs().find(|at| *at > 1_300_000_000).unwrap();
     let end = timeline.range().end;
     let range = papershot_core::editor::trim::Range { start, end };
-    video::trim(&path, &cut, range, &samples).unwrap();
+    video::trim(&path, &cut, range, &samples, &Default::default()).unwrap();
     let (first, _) = video::index(&cut).unwrap();
     assert_eq!(first.range().start, 0);
     let left = (end - start) as f64 / 1e9;
@@ -481,7 +481,7 @@ fn nothing_from_after_the_end_gets_into_the_file() {
             video::strip(&path, &timeline, plan.size)
         } else {
             let timeline = gif::timeline(&path).unwrap();
-            gif::strip(&path, &timeline, |image| Some(image.clone())).unwrap()
+            gif::strip(&path, &timeline, None, |image| Some(image.clone())).unwrap()
         };
         assert_eq!(strip.len(), THUMBS);
         let dark = |image: &Image| image.pixels[20 * 4] < 120;

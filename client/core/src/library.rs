@@ -14,6 +14,7 @@ use std::thread;
 use crate::canvas::Image;
 use crate::captures::{Answer, Asker, Captures, Question, Shell};
 use crate::cloud::{List, Row, Space, fetch};
+use crate::editor::trim::Trim;
 use crate::geometry::PixelSize;
 use crate::history::writer::Mine;
 use crate::history::writer::{Change, Order};
@@ -490,7 +491,6 @@ fn deletion(platform: Platform, count: usize, loss: &Loss, asks: bool) -> Option
 const NOT_OURS: &str = "Links from an account that is not signed in stay.";
 const OTHERS_STAY: &str = "Links from another account or server stay.";
 const NOT_COPIED: &str = "Could not copy the selection.";
-const NOT_DRAGGED: &str = "Could not prepare the selection.";
 
 /// What the window can say of the server.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -708,28 +708,21 @@ impl<S: Shell> Captures<S> {
                 });
             }
             Command::Copy(revisions) => self.copy_items(revisions),
-            Command::Save(revisions) => self.look_up(
-                move |history| snapshots(history, revisions),
-                |captures, items| match items {
-                    Ok(items) => {
-                        let file = |one: UploadItem| (Revision::from(&one.item), one.snapshot);
-                        captures.save(items.into_iter().map(file).collect(), Asker::Library);
-                    }
-                    Err(error) => captures
-                        .shell
-                        .fail("Could not save copies.", error.to_string()),
-                },
-            ),
-            Command::Drag(gesture, revisions) => self.look_up(
-                move |history| snapshots(history, revisions),
-                move |captures, items| {
-                    if let Some(library) = captures.library()
-                        && let Some(items) = captures.unchanged(NOT_DRAGGED, items)
-                    {
+            Command::Save(revisions) => {
+                self.hand_out("Could not save copies.", revisions, |captures, items| {
+                    let file =
+                        |one: UploadItem| (Revision::from(&one.item), one.snapshot, one.hold);
+                    captures.save(items.into_iter().map(file).collect(), Asker::Library);
+                });
+            }
+            Command::Drag(gesture, revisions) => {
+                let what = "Could not prepare the selection.";
+                self.hand_out(what, revisions, move |captures, items| {
+                    if let Some(library) = captures.library() {
                         library.update(|library| library.drag_files(gesture, items));
                     }
-                },
-            ),
+                });
+            }
             Command::Show(ids) => self.show_files(ids),
             Command::Keep(ids, keep) => self.look_up(
                 move |history| history.keep(&ids, keep),
@@ -814,20 +807,25 @@ impl<S: Shell> Captures<S> {
         });
     }
 
-    /// `None`: the user is told.
-    fn unchanged(
+    /// The files of all of `revisions`, each as its window shows it, or `what` is told.
+    fn hand_out(
         &self,
         what: &'static str,
-        items: io::Result<Vec<UploadItem>>,
-    ) -> Option<Vec<UploadItem>> {
-        match items {
-            Ok(items) if items.iter().all(|one| self.shows(&one.item)) => return Some(items),
-            Ok(_) => self
-                .shell
-                .fail("A capture changed.", "Close its window first.".into()),
-            Err(error) => self.shell.fail(what, error.to_string()),
-        }
-        None
+        revisions: Vec<Revision>,
+        done: impl FnOnce(&Self, Vec<UploadItem>) + Send + 'static,
+    ) {
+        self.look_up(
+            move |history| snapshots(history, revisions),
+            move |captures, items| match items {
+                Ok(items) if items.iter().all(|one| captures.shows(&one.item)) => {
+                    done(captures, items);
+                }
+                Ok(_) => captures
+                    .shell
+                    .fail("A capture changed.", "Close its window first.".into()),
+                Err(error) => captures.shell.fail(what, error.to_string()),
+            },
+        );
     }
 
     /// One picture as an image, everything else as files.
@@ -841,39 +839,33 @@ impl<S: Shell> Captures<S> {
         let ids: Vec<_> = revisions.iter().map(|revision| revision.item).collect();
         let copied = Change::default();
         self.put_later(ids.clone(), change, copied.clone());
-        self.look_up(
-            move |history| snapshots(history, revisions),
-            move |captures, items| {
-                let Some(items) = captures.unchanged(NOT_COPIED, items) else {
-                    return;
+        self.hand_out(NOT_COPIED, revisions, move |captures, items| {
+            let is_png = |one: &UploadItem| {
+                let kind = one.snapshot.extension();
+                kind.is_some_and(|kind| kind == "png")
+            };
+            if items.len() == 1 && is_png(&items[0]) {
+                let shell = captures.shell.clone();
+                let claim = shell.claim_at(change);
+                let copy = move |_: &mut History| {
+                    let png = fs::read(&items[0].snapshot)?;
+                    let (image, scale) = shell.decode(&png)?;
+                    shell
+                        .copy(claim, &image, scale, Arc::new(png), copied)
+                        .ok_or_else(|| io::ErrorKind::InvalidData.into())
                 };
-                let is_png = |one: &UploadItem| {
-                    let kind = one.snapshot.extension();
-                    kind.is_some_and(|kind| kind == "png")
-                };
-                if items.len() == 1 && is_png(&items[0]) {
-                    let shell = captures.shell.clone();
-                    let claim = shell.claim_at(change);
-                    let copy = move |_: &mut History| {
-                        let png = fs::read(&items[0].snapshot)?;
-                        let (image, scale) = shell.decode(&png)?;
-                        shell
-                            .copy(claim, &image, scale, Arc::new(png), copied)
-                            .ok_or_else(|| io::ErrorKind::InvalidData.into())
-                    };
-                    return captures.look_up(copy, |captures, copied: io::Result<()>| {
-                        if let Err(error) = copied {
-                            captures.shell.fail(NOT_COPIED, error.to_string());
-                        }
-                    });
-                }
-                let files = items.iter().map(|one| one.snapshot.clone()).collect();
-                match captures.shell.replace(change, Clip::Files(files)) {
-                    Ok(change) => captures.put(ids, change),
-                    Err(why) => captures.shell.fail(NOT_COPIED, why),
-                }
-            },
-        );
+                return captures.look_up(copy, |captures, copied: io::Result<()>| {
+                    if let Err(error) = copied {
+                        captures.shell.fail(NOT_COPIED, error.to_string());
+                    }
+                });
+            }
+            let files = items.iter().map(|one| one.snapshot.clone()).collect();
+            match captures.shell.replace(change, Clip::Files(files)) {
+                Ok(change) => captures.put(ids, change),
+                Err(why) => captures.shell.fail(NOT_COPIED, why),
+            }
+        });
     }
 
     /// `rows`: of files only on the server.
@@ -1026,6 +1018,7 @@ impl<S: Shell> Captures<S> {
     /// By its own window. `silently`: with its files on the server, and no question.
     pub(crate) fn delete_here(&self, id: u64, silently: bool) {
         let at_press = self.uploads.borrow().owner();
+        let deleting = silently.then(|| self.uploads.borrow().deleting());
         self.look_up(
             move |history| {
                 let mut items = history.items().iter();
@@ -1034,6 +1027,7 @@ impl<S: Shell> Captures<S> {
             },
             move |captures, item: io::Result<Option<Item>>| {
                 captures.shell.present(move |captures| {
+                    let _deleting = deleting;
                     let Ok(Some(item)) = item else {
                         return captures.not_deleted(id);
                     };
@@ -1069,10 +1063,16 @@ impl<S: Shell> Captures<S> {
             links: Self::links(items, owner.as_ref()),
             edits: items.iter().any(|item| !self.shows(item)),
             upload: ids.iter().any(|id| self.uploads.borrow().uploading(*id)),
-            trim: ids.iter().any(|id| self.trimming(*id)),
+            trim: ids
+                .iter()
+                .any(|id| self.of_trim(*id, Trim::gives_out) == Some(true)),
             elsewhere: rows.len(),
         };
-        let answer = if by == By::First {
+        let answer = if ids.iter().any(|id| self.is_exporting(*id)) {
+            let why = "A copy is still being saved.".into();
+            self.shell.fail("Nothing was deleted.", why);
+            Answer::Leave
+        } else if by == By::First {
             Answer::More
         } else {
             let question = deletion(S::PLATFORM, ids.len(), &loss, by == By::Window);
@@ -1093,6 +1093,8 @@ impl<S: Shell> Captures<S> {
         self.take_back(&ids);
         let owner = owner.filter(|_| everywhere);
         let rows = if everywhere { rows } else { Vec::new() };
+        let mut exports = ids.clone();
+        exports.retain(|id| self.of_trim(*id, Trim::stop_export) == Some(true));
         for &id in &ids {
             self.uploads.borrow_mut().discard(id, everywhere);
             match self.place(id) {
@@ -1109,7 +1111,9 @@ impl<S: Shell> Captures<S> {
         });
         let own = ids.first().copied().filter(|_| by != By::Library);
         let asked = ids.clone();
+        let deleting = owner.is_some().then(|| self.uploads.borrow().deleting());
         let done = move |deleted: io::Result<()>, mut links: Vec<Upload>| {
+            let _deleting = deleting;
             S::with(|captures| {
                 // What was on its way at the press has landed by now.
                 captures.take_back(&asked);
@@ -1139,7 +1143,11 @@ impl<S: Shell> Captures<S> {
             });
         };
         let mine = owner.map(|owner| Box::new(move |link: &Upload| owner.owns(link)) as Mine);
-        self.send(Order::Delete(ids, mine, Box::new(done)));
+        let order = Order::Delete(ids, mine, Box::new(done));
+        if exports.is_empty() {
+            return self.send(order);
+        }
+        self.deletions.borrow_mut().push((exports, order));
     }
 }
 

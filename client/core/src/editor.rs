@@ -520,7 +520,7 @@ const ZOOMED: Duration = Duration::from_secs(1);
 /// Logical: around the picture while its corners can be pulled.
 const GRIP_ROOM: f64 = 14.0;
 const NOTICE: Duration = Duration::from_secs(3);
-/// After the last edit, and after the first one that waits.
+/// After the last edit, in Trim too, and after the first one that waits.
 const STORE_AFTER: Duration = Duration::from_secs(1);
 const STORE_WITHIN: Duration = Duration::from_secs(5);
 
@@ -575,6 +575,8 @@ pub struct Editor {
     waiting: Option<Waiting>,
     pending: VecDeque<Ordered>,
     pulled: bool,
+    /// That of the last press on the tab.
+    dragged: Label,
     /// What the clipboard got last, as far as this window knows.
     copied: Document,
     /// Else the capture has a shadow of its own, transparent at the corner.
@@ -644,6 +646,7 @@ impl Editor {
             waiting: None,
             pending: VecDeque::new(),
             pulled: false,
+            dragged: Label::default(),
             copied: Document::default(),
             framed,
             touched: false,
@@ -725,6 +728,7 @@ impl Editor {
             ear::Command::Pressed => {
                 self.touched = true;
                 self.store(None, text, &mut out);
+                self.dragged = self.title.label();
                 self.refresh(text, &mut out);
             }
             ear::Command::Pulled => {
@@ -801,7 +805,6 @@ impl Editor {
     pub fn renamed(&mut self, item: Result<Item, &'static str>) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
         if item.is_err() {
-            self.pulled = false;
             out.extend(self.come_back());
         }
         self.title.renamed(&mut self.item, item, &mut out);
@@ -856,12 +859,14 @@ impl Editor {
 
     /// A file without the last edits, a redaction too, is not dragged: then `stored` starts it.
     fn start_drag(&mut self, out: &mut Vec<Effect<Command>>) {
+        self.pulled &= !self.dragged.is_refused();
         if !self.pulled || !self.is_kept() {
             return;
         }
         self.pulled = false;
-        match self.item.snapshot() {
-            Ok(file) => out.extend([
+        match self.dragged.hand_out(&self.item) {
+            Ok(None) => {}
+            Ok(Some(file)) => out.extend([
                 Effect::Command(Command::Hide(true)),
                 Effect::Command(Command::Drag(file)),
             ]),
@@ -1127,6 +1132,13 @@ impl Editor {
         let mut out = Vec::new();
         self.title.stays(failed, &mut out);
         self.plan_store(&mut out);
+        out
+    }
+
+    /// The tool of the overlay where the capture was annotated.
+    pub fn go_on_with(&mut self, tool: Tool, text: &dyn TextMeasure) -> Vec<Effect<Command>> {
+        let mut out = self.session.annotator.set_tool(tool);
+        self.refresh(text, &mut out);
         out
     }
 
@@ -1533,9 +1545,6 @@ impl Surface for Editor {
                 if close {
                     // With the keyboard until the copy is there: a paste before it finds nothing.
                     self.closing = true;
-                    if !output.copies() {
-                        out.push(Effect::Command(Command::Leave));
-                    }
                 }
             }
             Some(Ask::Close) if escape && self.title.dismiss(&mut out) => {}

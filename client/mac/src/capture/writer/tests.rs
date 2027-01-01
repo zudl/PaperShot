@@ -215,8 +215,7 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
     overlay.drag((30.0, 20.0), (279.0, 179.0));
     overlay.key(Key::KeyB, NONE);
     overlay.drag((90.0, 50.0), (110.0, 62.0));
-    let Some(overlay::Command::Finish { area, document, .. }) = overlay.key(Key::Enter, NONE)
-    else {
+    let Some(overlay::Command::Finish { area, drawn, .. }) = overlay.key(Key::Enter, NONE) else {
         panic!("not finished");
     };
     let item = answer(&mut writer, |send| {
@@ -224,7 +223,7 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
             frame: frame(),
             area,
             scale: 2.0,
-            document,
+            document: drawn.document,
             copy: Some(()),
             hand_out: false,
             stored: Box::new(move |opened, _, _| send.send(opened.item).unwrap()),

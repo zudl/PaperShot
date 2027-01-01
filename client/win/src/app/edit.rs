@@ -469,13 +469,19 @@ impl App {
 
     fn store_trim(&self, recording: &trim::Opened, store: Store) {
         let id = recording.item.meta.created_at;
+        let timeline = &recording.timeline;
+        let pictures = store.range.map_or(0, |range| {
+            timeline.frame_at(range.end - 1) + 1 - timeline.frame_at(range.start)
+        });
         self.captures.trim(id, &store.clone(), |stored| {
             self.captures.exports.write(
                 self.system.clone(),
                 self.captures.writer.clone(),
                 recording,
                 store,
-                |from, to, range, movie| file::trim(from, to, range, movie),
+                move |from, to, range, movie, stop| {
+                    file::trim(from, to, range, movie, pictures, stop)
+                },
                 stored,
             );
         });

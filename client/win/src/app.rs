@@ -12,14 +12,14 @@ use std::time::Duration;
 use papershot_core::brand::{FOLDER, NAME};
 use papershot_core::canvas::Image;
 use papershot_core::captures::{Busy, Captures, QUIT_TIMEOUT};
-use papershot_core::document::{Document, whole};
+use papershot_core::document::whole;
 use papershot_core::editor::Output;
 use papershot_core::event::{Key, Modifiers};
 use papershot_core::geometry::{PixelRect, Point};
 use papershot_core::history::has_captures;
 use papershot_core::history::writer::{Shell as _, changed, drain};
 use papershot_core::keymap::{Action, Binding, DISCARD, MENU, Platform};
-use papershot_core::overlay::{self, Command, Overlay, WindowTarget};
+use papershot_core::overlay::{self, Command, Drawn, Overlay, WindowTarget};
 use papershot_core::tools::ToolSettings;
 use papershot_core::update as updates;
 use windows::Win32::Foundation::{
@@ -516,13 +516,12 @@ impl App {
             }
             Command::Finish {
                 area,
-                document,
+                drawn,
                 output,
             } => {
                 if let Some(frame) = self.frozen(monitor) {
                     let monitor = monitor.0 as isize;
-                    self.captures
-                        .keep(monitor, frame, 1.0, area, document, output);
+                    self.captures.keep(monitor, frame, 1.0, area, drawn, output);
                 }
             }
             Command::Remember(tools) => self.settings.remember(&tools),
@@ -543,9 +542,8 @@ impl App {
             None => capture::frames(Some(monitor))?.remove(0).image,
         };
         let area = area.unwrap_or_else(|| whole(frame.size));
-        let (monitor, document) = (monitor.0 as isize, Document::default());
-        self.captures
-            .keep(monitor, frame, 1.0, area, document, output);
+        let (monitor, drawn) = (monitor.0 as isize, Drawn::default());
+        self.captures.keep(monitor, frame, 1.0, area, drawn, output);
         Ok(())
     }
 
@@ -570,17 +568,17 @@ impl App {
         // First: with the keyboard back, its title bar is that of an active window again.
         self.cancel();
         let picture = capture::window::window(&device, window, host::scale_of(monitor)?);
-        let (display, document) = (monitor.0 as isize, Document::default());
+        let (display, drawn) = (monitor.0 as isize, Drawn::default());
         match (picture, frozen) {
             (Ok(picture), _) => {
                 self.captures.previous.set(Some((display, area)));
                 let all = whole(picture.size);
                 self.captures
-                    .keep(display, picture, 1.0, all, document, output);
+                    .keep(display, picture, 1.0, all, drawn, output);
             }
             (Err(_), Some(frozen)) => {
                 self.captures
-                    .keep(display, frozen, 1.0, area, document, output);
+                    .keep(display, frozen, 1.0, area, drawn, output);
             }
             (Err(error), None) => return Err(error),
         }

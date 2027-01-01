@@ -1,16 +1,19 @@
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path as FilePath, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{NOTICE, Output};
+use super::{NOTICE, Output, STORE_AFTER};
 use crate::canvas::{Canvas, Color, Image, Path, Sampling, Stroke, TextMeasure};
 use crate::ear;
 use crate::event::{Button as Pointer, Event, Key, Modifiers, View};
@@ -110,6 +113,48 @@ impl<M> Opened<M> {
     }
 }
 
+/// Clones ask the same work to stop.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    pub fn ask(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_asked(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl PartialEq for Stop {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What the answer to `Command::Pressed` took at the press of an output: its turn can come after an
+/// export. Clones are of the same press.
+#[derive(Clone, Debug, Default)]
+pub struct Press(Rc<RefCell<Option<Box<dyn Any>>>>);
+
+impl Press {
+    pub fn give(&self, taken: impl Any) {
+        self.0.replace(Some(Box::new(taken)));
+    }
+
+    pub fn take<T: Any>(&self) -> Option<T> {
+        let taken = self.0.take()?.downcast().ok()?;
+        Some(*taken)
+    }
+}
+
+impl PartialEq for Press {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Store {
     pub range: Option<Range>,
@@ -117,6 +162,8 @@ pub struct Store {
     pub changed: bool,
     pub output: Option<Output>,
     pub label: Label,
+    pub press: Press,
+    pub stop: Stop,
 }
 
 /// Threads that write files; quitting waits for them.
@@ -151,7 +198,7 @@ impl Exports {
         orders: Sender<Order<S>>,
         recording: &Opened<M>,
         store: Store,
-        cut: impl FnOnce(&FilePath, &FilePath, Range, &M) -> io::Result<()> + Send + 'static,
+        cut: impl FnOnce(&FilePath, &FilePath, Range, &M, &Stop) -> io::Result<()> + Send + 'static,
         stored: Stored,
     ) {
         let Store {
@@ -159,10 +206,18 @@ impl Exports {
             output,
             changed,
             label,
+            stop,
+            ..
         } = store;
         let hand_out = output.is_some_and(Output::hands_out).then_some(label);
         let (id, hold) = (recording.item.meta.created_at, recording.hold.clone());
-        let order = move |export| {
+        let stopped = stop.clone();
+        let order = move |export: io::Result<Option<Export>>| {
+            if stopped.is_asked() {
+                // Before the answer: the next export has the same temporary file.
+                drop(export);
+                return shell.post(move || stored(Err("The cut has changed.")));
+            }
             let trim = writer::Trim {
                 id,
                 range,
@@ -183,11 +238,12 @@ impl Exports {
             return order(Ok(None));
         };
         let (source, movie) = (recording.item.source(), recording.movie.clone());
+        let timeline = recording.timeline.clone();
         self.run(move || {
             let export = Export(source.with_file_name(".trim-export.tmp"));
             let written = match &movie {
-                Some(movie) => cut(&source, &export.0, range, movie),
-                None => gif::trim(&source, &export.0, range),
+                Some(movie) => cut(&source, &export.0, range, movie, &stop),
+                None => gif::trim(&source, &export.0, range, &timeline, &stop),
             };
             // Windows flushes only a writable handle.
             let file = || File::options().write(true).open(&export.0);
@@ -203,6 +259,8 @@ pub enum Command {
     Play(Range, u64),
     Pause,
     Tick,
+    /// Before its `Store`, which can wait for an export.
+    Pressed(Output, Press),
     Store(Store),
     /// The cut is another one: what was published is not it.
     Edited,
@@ -309,8 +367,13 @@ enum Grab {
     Picture,
 }
 
-/// With the name of the moment it was wanted.
-type Wanted = (Option<Range>, Option<Output>, Label);
+/// As it was at the moment it was wanted.
+struct Wanted {
+    range: Option<Range>,
+    output: Option<Output>,
+    label: Label,
+    press: Press,
+}
 
 pub struct Trim {
     timeline: Timeline,
@@ -330,7 +393,11 @@ pub struct Trim {
     saved: Option<Range>,
     /// One export at a time: they share a temporary file.
     busy: Option<Wanted>,
+    /// Of `busy`.
+    stop: Stop,
     queue: VecDeque<Wanted>,
+    /// When a changed cut is stored by itself.
+    waiting: Option<Instant>,
     /// A Save As… has its file.
     exporting: bool,
     /// What the clipboard got last, as far as this window knows.
@@ -341,6 +408,8 @@ pub struct Trim {
     /// As the player was told.
     cover: Option<(Rect, f64)>,
     pulled: bool,
+    /// That of the last press on the tab.
+    dragged: Label,
     /// Else the next capture takes the place of the window.
     touched: bool,
     /// The user has closed the window; it goes when the cut is kept.
@@ -421,13 +490,16 @@ impl Trim {
             playing: false,
             saved,
             busy: None,
+            stop: Stop::default(),
             queue: VecDeque::new(),
+            waiting: None,
             exporting: false,
             copied: None,
             cursor: Cursor::Arrow,
             until: None,
             cover: None,
             pulled: false,
+            dragged: Label::default(),
             touched: false,
             closing: false,
             theme: Theme::new(View::default()),
@@ -454,6 +526,11 @@ impl Trim {
 
     pub fn saving(&self) -> bool {
         self.busy.is_some() || !self.queue.is_empty()
+    }
+
+    /// Ordered only after the answer to what is ordered now.
+    pub fn is_queued(&self) -> bool {
+        !self.queue.is_empty()
     }
 
     pub fn is_untouched(&self) -> bool {
@@ -515,6 +592,7 @@ impl Trim {
                 self.touched = true;
                 self.stop(&mut out);
                 self.store(None, &mut out);
+                self.dragged = self.title.label();
             }
             ear::Command::Pulled => {
                 self.pulled = true;
@@ -535,12 +613,14 @@ impl Trim {
 
     /// A file without the cut on the screen is not dragged: then `stored` starts it.
     fn start_drag(&mut self, out: &mut Vec<Effect<Command>>) {
+        self.pulled &= !self.dragged.is_refused();
         if !self.pulled || !self.is_kept() {
             return;
         }
         self.pulled = false;
-        match self.item.snapshot() {
-            Ok(file) => out.extend([
+        match self.dragged.hand_out(&self.item) {
+            Ok(None) => {}
+            Ok(Some(file)) => out.extend([
                 Effect::Command(Command::Hide(true)),
                 Effect::Command(Command::Drag(file)),
             ]),
@@ -552,51 +632,71 @@ impl Trim {
         !self.is_answering() && self.saved == self.trim()
     }
 
-    /// What was ordered last, else what is there.
-    fn ordered(&self) -> Option<Range> {
-        let last = self.queue.back().or(self.busy.as_ref());
-        last.map_or(self.saved, |(range, ..)| *range)
+    /// Whether the history has `range` once all is answered.
+    fn is_ordered(&self, range: Option<Range>) -> bool {
+        match (self.queue.back(), &self.busy) {
+            (Some(last), _) => last.range == range,
+            // Asked to stop, it can still have been kept.
+            (None, Some(last)) => last.range == range && !self.stop.is_asked(),
+            (None, None) => self.saved == range,
+        }
     }
 
     fn is_on_disk(&self) -> bool {
         let trim = self.trim();
         let mut ordered = self.busy.iter().chain(&self.queue);
-        self.saved == trim && ordered.all(|(range, ..)| *range == trim)
+        self.saved == trim && ordered.all(|one| one.range == trim)
     }
 
-    /// The answer to `Command::Store`: the item, or nothing when the cut was not kept.
-    pub fn stored(&mut self, item: Result<Item, &'static str>) -> Vec<Effect<Command>> {
+    /// The answer to `Command::Store`: the item, and whether it went to the clipboard or why there is
+    /// no file for the output; else why the cut was not kept.
+    pub fn stored(
+        &mut self,
+        cut: Result<(Item, Result<bool, &'static str>), &'static str>,
+    ) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
-        let Some((range, output, label)) = self.busy.take() else {
+        let Some(Wanted { range, .. }) = self.busy.take() else {
             return out;
         };
         if self.title.status() == Some(&SAVING) {
             self.title.tell(None, &mut out);
         }
-        let written = item.is_ok();
-        match item {
-            Ok(item) => {
+        let written = cut.is_ok();
+        let stands = written || self.stop.is_asked();
+        let failed = match cut {
+            Ok((item, copied)) => {
                 self.bytes = bytes(&item);
                 self.item = item;
                 self.saved = range;
-                if output == Some(Output::CopyFile) && !label.is_refused() {
+                if copied == Ok(true) {
                     self.copied = range;
                     if !self.closing {
                         self.say("Copied", &mut out);
                     }
                 }
+                copied.err()
             }
-            Err(why) => {
-                self.queue.clear();
-                self.pulled = false;
-                out.extend(self.stay());
-                self.title.tell(Some(Status::Failed(why)), &mut out);
-            }
+            Err(why) => (!stands).then_some(why),
+        };
+        if let Some(why) = failed {
+            self.queue.clear();
+            self.pulled = false;
+            out.extend(self.stay());
+            self.title.tell(Some(Status::Failed(why)), &mut out);
         }
         self.store_next(&mut out);
+        // An output was of another cut, or a stopped export of this one.
+        if stands && !self.saving() && self.saved != self.trim() {
+            if self.closing {
+                self.keep(None, &mut out);
+            } else {
+                self.waiting.get_or_insert(Instant::now() + STORE_AFTER);
+            }
+        }
         self.start_drag(&mut out);
         self.title.keep(self.is_on_disk(), written, &mut out);
         self.show_title(&mut out);
+        self.arm(&mut out);
         if self.closing && !self.is_answering() {
             out.push(Effect::Close);
         }
@@ -611,7 +711,6 @@ impl Trim {
     pub fn renamed(&mut self, item: Result<Item, &'static str>) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
         if item.is_err() {
-            self.pulled = false;
             out.extend(self.stay());
         }
         self.title.renamed(&mut self.item, item, &mut out);
@@ -664,33 +763,67 @@ impl Trim {
 
     fn store(&mut self, output: Option<Output>, out: &mut Vec<Effect<Command>>) {
         self.title.keep_name(&self.item, Command::Rename, out);
+        self.keep(output, out);
+    }
+
+    fn keep(&mut self, output: Option<Output>, out: &mut Vec<Effect<Command>>) {
+        self.waiting = None;
         let range = self.trim();
-        if output.is_some() || self.ordered() != range {
-            let label = self.title.label();
-            self.queue.push_back((range, output, label));
+        if output.is_some() || !self.is_ordered(range) {
+            let press = Press::default();
+            if let Some(output) = output {
+                out.push(Effect::Command(Command::Pressed(output, press.clone())));
+            }
+            self.queue.push_back(Wanted {
+                range,
+                output,
+                label: self.title.label(),
+                press,
+            });
             self.store_next(out);
         }
     }
 
     fn store_next(&mut self, out: &mut Vec<Effect<Command>>) {
-        if self.busy.is_some() {
-            return;
+        // First what needs no export any more.
+        let ready = self.queue.iter().position(|next| next.range == self.saved);
+        if self.busy.is_none()
+            && let Some(next) = self.queue.remove(ready.unwrap_or(0))
+        {
+            self.stop = Stop::default();
+            out.push(Effect::Command(Command::Store(Store {
+                range: next.range,
+                changed: next.range != self.saved,
+                output: next.output,
+                label: next.label.clone(),
+                press: next.press.clone(),
+                stop: self.stop.clone(),
+            })));
+            self.busy = Some(next);
         }
-        let Some((range, output, label)) = self.queue.pop_front() else {
-            return;
-        };
-        self.busy = Some((range, output, label.clone()));
-        let changed = range != self.saved;
-        if changed {
+        if let Some(status) = self.progress() {
             self.until = None;
-            self.title.tell(Some(SAVING), out);
+            self.title.tell(Some(status), out);
         }
-        out.push(Effect::Command(Command::Store(Store {
-            range,
-            changed,
-            output,
-            label,
-        })));
+    }
+
+    /// While an output waits for an export.
+    fn progress(&self) -> Option<Status> {
+        let busy = self.busy.as_ref();
+        let exports = busy.is_some_and(|busy| busy.range != self.saved);
+        (exports && self.gives_out()).then_some(SAVING)
+    }
+
+    /// An output waits, for an export or for the history.
+    pub fn gives_out(&self) -> bool {
+        let mut ordered = self.busy.iter().chain(&self.queue);
+        ordered.any(|one| one.output.is_some())
+    }
+
+    /// For a deletion. `true`: `stored` is still to come.
+    pub fn stop_export(&self) -> bool {
+        self.stop.ask();
+        self.busy.is_some()
     }
 
     fn say(&mut self, what: &'static str, out: &mut Vec<Effect<Command>>) {
@@ -700,10 +833,23 @@ impl Trim {
 
     fn wake_after(&mut self, delay: Duration, out: &mut Vec<Effect<Command>>) {
         self.until = Some(Instant::now() + delay);
-        // The playback wakes often enough, and there is one wake-up only.
-        if !self.playing {
-            out.push(Effect::WakeAfter(delay));
+        self.arm(out);
+    }
+
+    /// The window has one timer, and the playback wakes often enough.
+    fn arm(&self, out: &mut Vec<Effect<Command>>) {
+        let first = self.until.into_iter().chain(self.store_at()).min();
+        if let Some(first) = first.filter(|_| !self.playing) {
+            let left = first.saturating_duration_since(Instant::now());
+            out.push(Effect::WakeAfter(left));
         }
+    }
+
+    /// What ends the reason to wait calls `arm`.
+    fn store_at(&self) -> Option<Instant> {
+        let moving = matches!(self.grab, Some(Grab::Handle(..)));
+        let waits = self.saving() || moving || self.title.is_deleting();
+        self.waiting.filter(|_| !waits)
     }
 
     fn serve_slip(&mut self, out: &mut Vec<Effect<Command>>) {
@@ -730,7 +876,7 @@ impl Trim {
         let uncopied = self.trim() != self.copied;
         self.title.show(undo, redo, uncopied, out);
         self.title.keep(self.is_on_disk(), false, out);
-        let free = !self.saving() && !self.exporting;
+        let free = !self.gives_out() && !self.exporting;
         self.title.may_delete(free, out);
     }
 
@@ -738,6 +884,7 @@ impl Trim {
     pub fn stays(&mut self, failed: Option<&'static str>) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
         self.title.stays(failed, &mut out);
+        self.arm(&mut out);
         out
     }
 
@@ -752,10 +899,7 @@ impl Trim {
         if std::mem::take(&mut self.playing) {
             out.push(Effect::Command(Command::Pause));
             out.push(Effect::Redraw(self.row()));
-            if let Some(until) = self.until {
-                let left = until.saturating_duration_since(Instant::now());
-                out.push(Effect::WakeAfter(left));
-            }
+            self.arm(out);
         }
     }
 
@@ -792,7 +936,7 @@ impl Trim {
 
     fn commit(&mut self, before: [usize; 2], out: &mut Vec<Effect<Command>>) {
         if self.handles == before {
-            return;
+            return self.arm(out);
         }
         self.undo.push(before);
         self.redo.clear();
@@ -805,6 +949,17 @@ impl Trim {
         }
         self.title.let_go(out);
         out.push(Effect::Command(Command::Edited));
+        // Only outputs still wait for an older cut.
+        self.queue.retain(|one| one.output.is_some());
+        if let Some(busy) = &self.busy
+            && busy.output.is_none()
+            && busy.range != self.trim()
+            && self.queue.iter().all(|one| one.range != busy.range)
+        {
+            self.stop.ask();
+        }
+        self.waiting = Some(Instant::now() + STORE_AFTER);
+        self.arm(out);
     }
 
     fn perform(&mut self, id: &str, out: &mut Vec<Effect<Command>>) {
@@ -847,9 +1002,6 @@ impl Trim {
         if close {
             self.stop(out);
             self.closing = true;
-            if !output.copies() {
-                out.push(Effect::Command(Command::Leave));
-            }
         }
     }
 
@@ -1200,22 +1352,23 @@ impl Surface for Trim {
                 self.lay_out(text);
             }
             Event::Wake => {
-                let over = |until: Instant| !self.playing || Instant::now() >= until;
-                if self.until.is_some_and(over) {
-                    self.until = None;
+                let now = Instant::now();
+                if self.until.take_if(|at| *at <= now).is_some() {
                     if self.title.slip.expires() {
                         self.title.let_go(&mut out);
                     } else if !self.title.slip.is_copied()
                         && matches!(self.title.status(), Some(Status::Said(_)))
                     {
-                        let exports = |(range, ..): &Wanted| *range != self.saved;
-                        let status = self.busy.as_ref().is_some_and(exports).then_some(SAVING);
-                        self.title.tell(status, &mut out);
+                        self.title.tell(self.progress(), &mut out);
                     }
+                }
+                if self.store_at().is_some_and(|at| at <= now) {
+                    self.keep(None, &mut out);
                 }
                 if self.playing {
                     out.push(Effect::Command(Command::Tick));
                 }
+                self.arm(&mut out);
             }
             Event::Frame(passed) => self.title.step(passed, text, &mut out),
             Event::Focus(false) => self.stop(&mut out),
@@ -1374,24 +1527,72 @@ mod tests {
     fn an_output_has_the_cut_it_was_asked_for_and_an_uncut_one_is_the_original() {
         let root = tempfile::tempdir().unwrap();
         let mut trim = window(root.path());
-        let store = |range, changed| Store {
-            range,
-            changed,
-            output: Some(Output::CopyFile),
-            label: Label::new("a".into()),
-        };
+        let of = |store: Option<Store>| store.map(|store| (store.range, store.changed));
         let copied = asked(&press(&mut trim, Key::KeyC));
-        assert_eq!(copied, Some(store(None, false)));
+        assert_eq!(of(copied), Some((None, false)));
         cut(&mut trim, 0, 1);
         // One at a time; the second has its own cut however the handles move meanwhile.
         assert_eq!(asked(&press(&mut trim, Key::KeyC)), None);
         press(&mut trim, Key::KeyZ);
-        let next = asked(&trim.stored(Ok(trim.item.clone())));
+        let next = asked(&trim.stored(Ok((trim.item.clone(), Ok(false)))));
         let cut = Some(Range {
             start: 40,
             end: 140,
         });
-        assert_eq!(next, Some(store(cut, true)));
+        assert_eq!(of(next), Some((cut, true)));
+    }
+
+    /// The timer after the pause.
+    fn pause(trim: &mut Trim) -> Vec<Effect<Command>> {
+        if let Some(at) = &mut trim.waiting {
+            *at -= STORE_AFTER;
+        }
+        trim.event(&Event::Wake, &RecordingCanvas::default())
+    }
+
+    #[test]
+    fn a_cut_is_stored_after_a_pause_and_an_output_right_after_a_change_has_the_newest() {
+        let root = tempfile::tempdir().unwrap();
+        let mut trim = window(root.path());
+        let from = |start| Some(Range { start, end: 140 });
+        cut(&mut trim, 0, 1);
+        let early = trim.event(&Event::Wake, &RecordingCanvas::default());
+        assert_eq!(asked(&early), None);
+        // Another handle is being moved.
+        trim.grab = Some(Grab::Handle(1, 0.0));
+        assert_eq!(asked(&pause(&mut trim)), None);
+        trim.grab = None;
+        let first = asked(&pause(&mut trim)).unwrap();
+        assert_eq!((first.range, first.output), (from(40), None));
+        assert!(!trim.title.is_kept());
+
+        cut(&mut trim, 0, 2);
+        assert!(first.stop.is_asked());
+        assert_eq!(asked(&press(&mut trim, Key::KeyC)), None);
+        let second = asked(&trim.stored(Err("Stopped"))).unwrap();
+        assert_eq!(second.range, from(100));
+        assert_eq!(second.output, Some(Output::CopyFile));
+        assert!(!trim.title.is_kept());
+        trim.stored(Ok((trim.item.clone(), Ok(false))));
+        assert!(trim.title.is_kept());
+        assert_eq!(asked(&pause(&mut trim)), None);
+    }
+
+    #[test]
+    fn a_change_while_an_output_waits_leaves_it_the_cut_of_its_press() {
+        let root = tempfile::tempdir().unwrap();
+        let mut trim = window(root.path());
+        cut(&mut trim, 0, 1);
+        let export = asked(&pause(&mut trim)).unwrap();
+        press(&mut trim, Key::KeyC);
+        cut(&mut trim, 0, 2);
+        assert!(!export.stop.is_asked());
+        let copied = asked(&trim.stored(Ok((trim.item.clone(), Ok(false))))).unwrap();
+        assert_eq!(copied.output, Some(Output::CopyFile));
+        assert_eq!((copied.range, copied.changed), (export.range, false));
+        trim.stored(Ok((trim.item.clone(), Ok(false))));
+        let last = asked(&pause(&mut trim)).unwrap();
+        assert_eq!(last.range.unwrap().start, 100);
     }
 
     #[test]
@@ -1406,7 +1607,7 @@ mod tests {
         cut(&mut trim, 0, 1);
         assert!(asked(&trim.pull(ear::Command::Pressed, &text)).is_some());
         assert!(!dragged(&trim.pull(ear::Command::Pulled, &text)));
-        assert!(dragged(&trim.stored(Ok(trim.item.clone()))));
+        assert!(dragged(&trim.stored(Ok((trim.item.clone(), Ok(false))))));
 
         cut(&mut trim, 1, 2);
         trim.pull(ear::Command::Pressed, &text);
@@ -1449,11 +1650,13 @@ mod tests {
             changed: true,
             output: None,
             label: Label::default(),
+            press: Press::default(),
+            stop: Stop::default(),
         };
         let exports = Exports::default();
         let mut trim = |store, fails: bool| {
             let (answer, answers) = mpsc::channel();
-            let cut = move |from: &FilePath, to: &FilePath, asked, movie: &&str| {
+            let cut = move |from: &FilePath, to: &FilePath, asked, movie: &&str, _: &Stop| {
                 assert_eq!((asked, *movie), (range, "samples"));
                 assert_eq!(fs::read(from)?, b"movie");
                 fs::write(to, "cut")?;

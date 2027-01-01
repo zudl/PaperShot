@@ -244,7 +244,7 @@ mod bed {
         ] {
             let range = Range { start, end };
             let cut = file(name);
-            media::trim(&movie, &cut, range, &index).unwrap();
+            media::trim(&movie, &cut, range, &index, &Default::default()).unwrap();
             near(
                 name,
                 seconds(&cut),

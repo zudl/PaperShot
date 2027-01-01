@@ -16,6 +16,7 @@ use crate::cloud::{List, Row};
 use crate::document::Document;
 use crate::editor::trim::Range;
 use crate::geometry::PixelSize;
+use crate::recorder;
 use crate::upload::{Save, Upload};
 
 pub mod writer;
@@ -318,12 +319,15 @@ impl Item {
     /// Whether the server had the same bytes when `list` was read, and has them for long enough to
     /// need none here.
     fn is_online(&self, list: &List, now: u64) -> bool {
-        let rows = list.by_id();
-        let mut links = self.online(list.time(now) + SAFE_MS);
+        let until = list.time(now) + SAFE_MS;
+        let mut links = self.online(until);
         links.any(|link| {
-            let row = rows.get(link.public_id.as_str());
+            let mut rows = list.rows.iter();
+            let row = rows.find(|row| row.public_id == link.public_id);
             list.owns(link)
-                && row.is_some_and(|row| hash(&self.output).is_ok_and(|own| own == row.sha256))
+                && row.is_some_and(|row| {
+                    row.expires_at > until && hash(&self.output).is_ok_and(|own| own == row.sha256)
+                })
         })
     }
 
@@ -463,7 +467,7 @@ impl History {
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let dir = entry.path();
-            if !dir.is_dir() {
+            if !dir.is_dir() || recorder::is_begun(&dir) {
                 continue;
             }
             let name = entry.file_name();
@@ -605,12 +609,24 @@ impl History {
         Ok(true)
     }
 
+    /// `None` for `label`: nobody asked for a file.
+    pub(crate) fn hand_out(
+        &mut self,
+        item: &Item,
+        label: Option<&Label>,
+    ) -> io::Result<Option<(PathBuf, Hold)>> {
+        let file = label.map(|label| label.hand_out(item)).transpose()?;
+        let held = |file| (file, self.hold(item.meta.created_at));
+        Ok(file.flatten().map(held))
+    }
+
     /// The items that had one of `gone`.
     pub fn forget_links(&mut self, gone: &[Upload]) -> io::Result<Vec<u64>> {
         let mut changed = Vec::new();
         for item in &mut self.items {
             let mut meta = item.meta.clone();
-            meta.uploads.retain(|link| !gone.contains(link));
+            meta.uploads
+                .retain(|link| !gone.iter().any(|one| one.is(link)));
             if meta.is_newer() || meta.uploads.len() == item.meta.uploads.len() {
                 continue;
             }
@@ -636,6 +652,7 @@ impl History {
                 }
                 if let Some(row) = rows.get(link.public_id.as_str()) {
                     link.expires_at = row.expires_at;
+                    link.url.clone_from(&row.url);
                     return true;
                 }
                 link.expires_at <= list.time(now)
@@ -884,7 +901,13 @@ impl History {
         let output = commit().inspect_err(|_| {
             let _ = fs::remove_dir_all(&dir);
         })?;
-        *item = Item { output, meta };
+        let before = std::mem::replace(item, Item { output, meta });
+        // What was given away of it has a link of its own.
+        if before.meta.trim.is_some()
+            && let Some(dir) = before.output.parent()
+        {
+            let _ = fs::remove_dir_all(dir);
+        }
         Ok(item)
     }
 
@@ -1048,6 +1071,13 @@ fn load(
     let mut meta = if let Some(meta) = known {
         meta
     } else {
+        // A folder of a revision can hold what a redaction has hidden since.
+        let rev = first_free(dir)?;
+        let is_png = output.extension().is_some_and(|kind| kind == "png");
+        if !is_png && rev > 1 {
+            // It was trimmed, and which cut was the last is lost: the whole take is not for others.
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         if path.exists() {
             fs::rename(&path, path.with_extension("kept"))?;
         }
@@ -1060,7 +1090,7 @@ fn load(
         let modified = fs::metadata(&output)?.modified()?;
         let modified = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
         let id = dir.file_name().and_then(|name| name.to_str()?.parse().ok());
-        let size = if output.extension().is_some_and(|kind| kind == "png") {
+        let size = if is_png {
             let Some(size) = png_size(&output)? else {
                 return Ok(None);
             };
@@ -1077,8 +1107,6 @@ fn load(
             }
         };
         let created_at = id.unwrap_or(modified.as_millis() as u64);
-        // A folder of a revision can hold what a redaction has hidden since.
-        let rev = first_free(dir)?;
         let meta = Meta {
             rev,
             output_rev: rev,
@@ -1575,6 +1603,32 @@ mod tests {
     }
 
     #[test]
+    fn a_trimmed_recording_without_its_metadata_is_not_offered_whole() {
+        let root = Root::new("rebuilt-trim");
+        let mut history = root.open(1);
+        for id in [1, 2] {
+            history.add(id, "a.mp4", SIZE, b"playable").unwrap();
+            history.upload_item(id).unwrap();
+        }
+        let temp = root.0.join("1/.trim-export.tmp");
+        fs::write(&temp, b"trimmed").unwrap();
+        let range = Range { start: 5, end: 15 };
+        history.trim(1, Some(range), Some(&temp)).unwrap();
+        for id in ["1", "2"] {
+            fs::write(root.0.join(id).join(META), "{").unwrap();
+        }
+        let history = root.open(1);
+        let ids: Vec<_> = history
+            .items()
+            .iter()
+            .map(|item| item.meta.created_at)
+            .collect();
+        assert_eq!(ids, [2], "never trimmed");
+        assert_eq!(fs::read(root.0.join("1/a.mp4")).unwrap(), b"playable");
+        assert_eq!(fs::read(root.0.join("1/1/a.mp4")).unwrap(), b"trimmed");
+    }
+
+    #[test]
     fn deletion_moves_the_whole_trimmed_item_and_ignores_repeated_delete() {
         let root = Root::new("trash-source");
         let mut history = root.open(3);
@@ -1821,7 +1875,7 @@ mod tests {
         let mut history = root.open(1);
         let png = &png()[..];
         let safe = SAFE_MS + 100;
-        for id in 1..=4 {
+        for id in 1..=5 {
             history.add(id, "a.png", SIZE, png).unwrap();
         }
         for item in &mut history.items[..2] {
@@ -1858,7 +1912,12 @@ mod tests {
             output_rev: 0,
             expires_at: safe,
         }];
+        history.items[2].meta.uploads = history.items[1].meta.uploads.clone();
         let freed = history.free(&[Revision { item: 4, output: 1 }], Some(&list), 5);
+        assert_eq!((freed.erased, freed.trashed), (0, 1));
+        // The web has made it end sooner than is known here.
+        let soon = cloud(5, &[("same", png, 6)]);
+        let freed = history.free(&[Revision { item: 5, output: 0 }], Some(&soon), 5);
         assert_eq!((freed.erased, freed.trashed), (0, 1));
         assert!(!root.trash().join("1").exists() && root.trash().join("2").exists());
     }
@@ -1898,6 +1957,8 @@ mod tests {
             .map(|link| (link.public_id.as_str(), link.expires_at))
             .collect();
         assert_eq!(left, [("extended", 90), ("foreign", 50), ("new", 50)]);
+        let chosen_before = link("extended", "a");
+        assert_eq!(history.forget_links(&[chosen_before]).unwrap(), [1]);
     }
 
     #[test]

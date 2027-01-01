@@ -27,7 +27,7 @@ use papershot_core::brand::{FOLDER, NAME};
 use papershot_core::canvas::{Image, TextMeasure};
 use papershot_core::captures::{self, Answer, Busy, Captures, Place, QUIT_TIMEOUT, Question};
 use papershot_core::cloud::List;
-use papershot_core::document::{Document, cut, whole};
+use papershot_core::document::{cut, whole};
 use papershot_core::editor::trim::{Command as TrimCommand, Store, Trim};
 use papershot_core::editor::{Command as EditorCommand, Editor, Output};
 use papershot_core::event::{Key, Modifiers};
@@ -36,7 +36,7 @@ use papershot_core::history::writer::{Opened, changed};
 use papershot_core::history::{History, has_captures};
 use papershot_core::keymap::{ACTIONS, Action, Binding, DISCARD, MENU, key_label};
 use papershot_core::library::{Command as LibraryCommand, Entry, Library};
-use papershot_core::overlay::{Command, Overlay, escape};
+use papershot_core::overlay::{Command, Drawn, Overlay, escape};
 use papershot_core::recorder::{self as lifecycle, Command as RecorderCommand, Job, Plan};
 use papershot_core::saved::Wanted;
 use papershot_core::settings::Format;
@@ -683,7 +683,7 @@ impl App {
         };
         if let Some((display, frame)) = self.frozen(display.id) {
             let area = whole(frame.size);
-            return self.keep(display, frame, area, Document::default(), Output::Copy);
+            return self.keep(display, frame, area, Drawn::default(), Output::Copy);
         }
         if self.may_capture() {
             self.cancel();
@@ -694,7 +694,7 @@ impl App {
                         shot.display,
                         shot.image,
                         area,
-                        Document::default(),
+                        Drawn::default(),
                         Output::Copy,
                     );
                 }
@@ -722,7 +722,7 @@ impl App {
         if self.chooses_recording() {
             self.open_stage(display, area);
         } else if let Some((display, frame)) = self.frozen(display.id) {
-            self.keep(display, frame, area, Document::default(), output);
+            self.keep(display, frame, area, Drawn::default(), output);
         } else if self.may_capture() {
             self.cancel();
             self.take_live(display, area, output);
@@ -740,7 +740,7 @@ impl App {
     fn take_live(&self, display: Display, area: PixelRect, output: Output) {
         self.capture(vec![display], move |app, shots| {
             for shot in shots {
-                app.keep(shot.display, shot.image, area, Document::default(), output);
+                app.keep(shot.display, shot.image, area, Drawn::default(), output);
             }
         });
     }
@@ -773,17 +773,10 @@ impl App {
         });
     }
 
-    fn keep(
-        &self,
-        display: Display,
-        frame: Image,
-        area: PixelRect,
-        document: Document,
-        output: Output,
-    ) {
+    fn keep(&self, display: Display, frame: Image, area: PixelRect, drawn: Drawn, output: Output) {
         let scale = display.scale;
         self.captures
-            .keep(display, frame, scale, area, document, output);
+            .keep(display, frame, scale, area, drawn, output);
     }
 
     fn store_trim(&self, recording: &trim::Opened, store: Store) {
@@ -795,8 +788,8 @@ impl App {
                 writer,
                 recording,
                 store,
-                |from, to, range, samples| {
-                    autoreleasepool(|_| trim::video::trim(from, to, range, samples))
+                |from, to, range, samples, stop| {
+                    autoreleasepool(|_| trim::video::trim(from, to, range, samples, stop))
                 },
                 stored,
             );
@@ -1230,7 +1223,7 @@ fn chosen(display: Display, command: Command) {
             }
             Command::Commit { area, .. } => {
                 if let Some((display, frame)) = app.frozen(display.id) {
-                    app.keep(display, frame, area, Document::default(), capture_output);
+                    app.keep(display, frame, area, Drawn::default(), capture_output);
                 }
             }
             Command::PreviousArea => app.take_previous(capture_output),
@@ -1241,11 +1234,11 @@ fn chosen(display: Display, command: Command) {
             }
             Command::Finish {
                 area,
-                document,
+                drawn,
                 output,
             } => {
                 if let Some((display, frame)) = app.frozen(display.id) {
-                    app.keep(display, frame, area, document, output);
+                    app.keep(display, frame, area, drawn, output);
                 }
             }
             Command::Remember(tools) => app.settings.remember(&tools),

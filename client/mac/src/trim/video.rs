@@ -1,6 +1,8 @@
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::AnyThread;
@@ -14,7 +16,7 @@ use objc2_core_foundation::{CFDictionary, CFString, CGSize};
 use objc2_core_media::{CMTime, CMTimeRange, kCMSampleAttachmentKey_NotSync};
 use objc2_foundation::{NSString, NSURL};
 use papershot_core::canvas::Image;
-use papershot_core::editor::trim::{Range, SECOND, Timeline};
+use papershot_core::editor::trim::{Range, SECOND, Stop, THUMBS, Timeline};
 use papershot_core::geometry::PixelSize;
 
 use crate::library::pixels;
@@ -120,12 +122,22 @@ pub fn strip(path: &Path, timeline: &Timeline, size: PixelSize) -> Vec<Image> {
         let generator =
             AVAssetImageGenerator::initWithAsset(AVAssetImageGenerator::alloc(), &asset);
         generator.setMaximumSize(CGSize::new(size.width.into(), size.height.into()));
+        let Range { start, end } = timeline.range();
+        let tolerance = time((end - start) / (2 * THUMBS as u64));
+        generator.setRequestedTimeToleranceBefore(tolerance);
+        generator.setRequestedTimeToleranceAfter(tolerance);
         let times = timeline.thumbs();
         times.filter_map(|at| picture(&generator, at)).collect()
     })
 }
 
-pub fn trim(from: &Path, to: &Path, range: Range, samples: &[Sample]) -> io::Result<()> {
+pub fn trim(
+    from: &Path,
+    to: &Path,
+    range: Range,
+    samples: &[Sample],
+    stop: &Stop,
+) -> io::Result<()> {
     let find = |time| {
         sample(time, samples).ok_or_else(|| io::Error::other("The trim is outside the video."))
     };
@@ -136,15 +148,15 @@ pub fn trim(from: &Path, to: &Path, range: Range, samples: &[Sample]) -> io::Res
         duration: unsafe { end.time.subtract(start.time) },
     };
     if start.key {
-        pass(from, to, range)
+        pass(from, to, range, stop)
     } else {
-        autoreleasepool(|_| file::copy(from, to, Some(range)).map(drop))
+        autoreleasepool(|_| file::copy(from, to, Some((range, stop))).map(drop))
     }
 }
 
 /// The samples as they are.
 #[allow(deprecated)]
-fn pass(from: &Path, to: &Path, range: CMTimeRange) -> io::Result<()> {
+fn pass(from: &Path, to: &Path, range: CMTimeRange, stop: &Stop) -> io::Result<()> {
     unsafe {
         let asset = AVURLAsset::URLAssetWithURL_options(&url(from), None);
         let session = AVAssetExportSession::exportSessionWithAsset_presetName(
@@ -161,7 +173,14 @@ fn pass(from: &Path, to: &Path, range: CMTimeRange) -> io::Result<()> {
             let _ = done.send(());
         });
         session.exportAsynchronouslyWithCompletionHandler(&completion);
-        finished.recv().map_err(io::Error::other)?;
+        while let Err(ended) = finished.recv_timeout(Duration::from_millis(50)) {
+            if ended == RecvTimeoutError::Disconnected {
+                return Err(io::Error::other(ended));
+            }
+            if stop.is_asked() {
+                session.cancelExport();
+            }
+        }
         if session.status() == AVAssetExportSessionStatus::Completed {
             Ok(())
         } else {

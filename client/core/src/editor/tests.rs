@@ -956,6 +956,7 @@ fn a_name_is_typed_after_a_click_and_given_away_only_once_stored() {
             |effect| matches!(effect, Effect::Command(Command::Drag(file)) if file.ends_with(name)),
         )
     };
+    test.0.pull(ear::Command::Pressed, &text);
     assert!(!drags(&test.0.pull(ear::Command::Pulled, &text), "a.png"));
     let mut item = test.1.clone();
     item.meta.name = Some("Orders".into());
@@ -985,4 +986,32 @@ fn a_name_is_typed_after_a_click_and_given_away_only_once_stored() {
     }));
     // Hovered, and without room now.
     test.0.paint(&mut RecordingCanvas::default());
+}
+
+#[test]
+fn a_name_refused_under_a_press_on_the_tab_ends_that_drag_alone() {
+    let mut test = Test::new();
+    let text = RecordingCanvas::default();
+    let drags = |effects: &[Effect<Command>]| {
+        let drag = |effect: &_| matches!(effect, Effect::Command(Command::Drag(_)));
+        effects.iter().any(drag)
+    };
+    let at = Point::new(409.0, 17.0);
+    test.press(at);
+    test.release(at);
+    test.send(Event::Text("Public".into()));
+    let pressed = test.0.pull(ear::Command::Pressed, &text);
+    let asked = pressed.iter().find_map(|effect| match effect {
+        Effect::Command(Command::Rename(label)) => Some(label.clone()),
+        _ => None,
+    });
+    asked.expect("a new name").refuse();
+    test.0.renamed(Err(RENAME_FAILED));
+    assert!(!drags(&test.0.pull(ear::Command::Pulled, &text)));
+    test.0.pull(ear::Command::Released, &text);
+    let failed = Some(&Status::Failed(RENAME_FAILED));
+    assert_eq!(test.0.title.status(), failed);
+
+    test.0.pull(ear::Command::Pressed, &text);
+    assert!(drags(&test.0.pull(ear::Command::Pulled, &text)));
 }

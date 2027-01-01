@@ -103,7 +103,7 @@ fn show_strip(opened: Opened, id: u64) -> io::Result<()> {
         let shrink = |image: &Image| canvas::shrink(image, THUMB).ok();
         let strip = match &opened.movie {
             Some(_) => media::strip(&path, &opened.timeline),
-            None => gif::strip(&path, &opened.timeline, shrink),
+            None => gif::strip(&path, &opened.timeline, None, shrink),
         };
         let strip = strip.unwrap_or_default();
         System.post(move || update(id, |surface| surface.show_strip(strip)));

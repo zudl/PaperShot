@@ -100,7 +100,7 @@ impl Annotator {
         } else {
             let hit = self.hit(at, text);
             // A click with a label tool edits a label, so it could never be selected first.
-            let grabs = |index: usize| match self.settings.tool {
+            let grabs = |index: usize| match self.chosen {
                 Tool::Select => true,
                 Tool::Label | Tool::LabelWithArrow => matches!(
                     self.document().annotations[index].shape,
@@ -136,7 +136,7 @@ impl Annotator {
     }
 
     fn empty_action(&self, at: Point, adds: bool) -> Action {
-        if self.settings.tool == Tool::Select {
+        if self.chosen == Tool::Select {
             Action::Marquee {
                 before: self.selection.clone(),
                 adds,
@@ -400,7 +400,7 @@ impl Annotator {
                 Vec::new()
             };
         }
-        let tool = self.settings.tool;
+        let tool = self.chosen;
         let hit = self.hit(at, text);
         if self.is_command(modifiers) {
             if let Some(index) = hit {
@@ -458,7 +458,7 @@ impl Annotator {
     fn click_takes(&self, hit: Option<usize>) -> Option<usize> {
         hit.filter(|&index| {
             let shape = &self.document().annotations[index].shape;
-            match self.settings.tool {
+            match self.chosen {
                 Tool::Label | Tool::LabelWithArrow => matches!(shape, Shape::Label { .. }),
                 Tool::Steps => matches!(shape, Shape::Step { .. }),
                 _ => true,
@@ -467,9 +467,9 @@ impl Annotator {
     }
 
     fn drawn(&self, start: Point, at: Point, points: &[Point], modifiers: Modifiers) -> Annotation {
-        let tool = self.settings.tool;
+        let tool = self.chosen;
         let chosen = self.settings.style(tool);
-        let style = chosen.style(self.density);
+        let style = chosen.style(tool, self.density);
         let stretch = self.stretch();
         let end = if modifiers.shift {
             constrain(start, at, stretch)

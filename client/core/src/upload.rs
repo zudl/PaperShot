@@ -41,6 +41,18 @@ pub struct Upload {
     pub expires_at: u64,
 }
 
+impl Upload {
+    /// The server can change the address and the end of a link.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.public_id == other.public_id
+            && self.account == other.account
+            && self.server == other.server
+    }
+}
+
+/// Of one sign-in; `false` once that has ended.
+pub(crate) type Live = Arc<AtomicBool>;
+
 #[derive(Clone)]
 pub struct Credentials {
     pub account: String,
@@ -50,7 +62,7 @@ pub struct Credentials {
     pub ways: Arc<Ways>,
     pub token: String,
     /// Ends with the sign-in, and every job begun with it too.
-    pub live: Arc<AtomicBool>,
+    pub live: Live,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

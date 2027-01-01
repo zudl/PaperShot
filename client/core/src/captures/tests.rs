@@ -10,7 +10,7 @@ use super::*;
 use crate::canvas::Canvas;
 use crate::canvas::recording::{Op, RecordingCanvas};
 use crate::cloud::{List as Cloud, Row};
-use crate::document::Shape;
+use crate::document::{Document, Shape};
 use crate::editor::trim::{Range, Timeline};
 use crate::event::{Button, Event, Key, Modifiers, View};
 use crate::geometry::{PixelSize, Point, Size};
@@ -23,7 +23,7 @@ use crate::settings::{Format, Recording, window};
 use crate::surface::Effect;
 use crate::upload::account::Device;
 use crate::upload::ways::Known;
-use crate::upload::{self, Failure, Notice, Target, Upload};
+use crate::upload::{self, Failure, Live, Notice, Target, Upload};
 
 const FRAME: PixelSize = PixelSize {
     width: 40,
@@ -425,9 +425,9 @@ impl Test {
     }
 
     fn keep(&mut self, area: PixelRect, output: Output) {
-        let document = Document::default();
+        let drawn = Drawn::default();
         self.captures
-            .keep(7, blank(FRAME), 1.0, area, document, output);
+            .keep(7, blank(FRAME), 1.0, area, drawn, output);
         self.write();
     }
 
@@ -483,6 +483,10 @@ impl Test {
             panic!("one upload");
         };
         target.clone()
+    }
+
+    fn live(&self) -> Live {
+        self.captures.uploads.borrow().live().unwrap_or_default()
     }
 
     fn window(&self) -> (Revision, Host<Editor>) {
@@ -545,10 +549,10 @@ impl Test {
     }
 }
 
-fn said(editor: &Host<Editor>, text: &str) -> bool {
+fn said<S: Surface + 'static>(window: &Host<S>, text: &str) -> bool {
     let mut canvas = RecordingCanvas::default();
-    editor.update(|editor| editor.event(&Event::Frame(Duration::MAX), &canvas));
-    editor.0.borrow_mut().paint(&mut canvas);
+    window.update(|surface| surface.event(&Event::Frame(Duration::MAX), &canvas));
+    window.0.borrow_mut().paint(&mut canvas);
     let said = |op: &Op| matches!(op, Op::Text(said, ..) if said == text);
     canvas.0.iter().any(said)
 }
@@ -632,6 +636,8 @@ fn only_a_copy_puts_edits_on_the_clipboard() {
         changed: true,
         output: None,
         label: Label::default(),
+        press: trim::Press::default(),
+        stop: trim::Stop::default(),
     };
     test.captures.trim(id, &store.clone(), |stored| {
         let export = test.root.path().join("export");
@@ -724,7 +730,11 @@ fn save_as_writes_the_revision_of_the_press_where_the_person_says_and_nothing_wh
     );
 
     let item = test.writer.history().unwrap().items()[0].clone();
-    let press = vec![(Revision::from(&item), item.snapshot().unwrap())];
+    let press = vec![(
+        Revision::from(&item),
+        item.snapshot().unwrap(),
+        Hold::default(),
+    )];
     test.edit(5, None);
     MEANWHILE.replace(Some(|| {
         System::with(|captures| {
@@ -759,6 +769,13 @@ fn save_as_writes_the_revision_of_the_press_where_the_person_says_and_nothing_wh
 
     test.captures.open_library();
     test.library(LibraryCommand::Delete(vec![id], vec![]));
+    assert!(
+        test.has(id),
+        "the answers of the thread that writes do not arrive here"
+    );
+    test.captures.exporting.take();
+    test.library(LibraryCommand::Delete(vec![id], vec![]));
+    assert!(!test.has(id));
     assert_eq!(contents().len(), 4, "and nothing half done");
 }
 
@@ -771,6 +788,8 @@ fn several_are_saved_with_one_question_and_never_over_a_file() {
     test.capture();
     test.edit(2, None);
     let edited = test.shown();
+    // This Editor does not draw the edit: its draft would hide the item.
+    test.captures.editors.forget(edited.item);
     test.capture();
     let revisions = vec![edited, test.shown()];
     test.captures.open_library();
@@ -811,8 +830,8 @@ fn quitting_waits_for_the_writer_and_stops_after_a_loss() {
         root: _root,
         ..
     } = Test::new();
-    let document = Document::default();
-    captures.keep(7, blank(FRAME), 1.0, whole(FRAME), document, Output::Copy);
+    let drawn = Drawn::default();
+    captures.keep(7, blank(FRAME), 1.0, whole(FRAME), drawn, Output::Copy);
     assert!(!captures.saved_all(Duration::ZERO));
     assert_eq!(
         TOLD.take(),
@@ -985,6 +1004,7 @@ fn an_edit_ends_the_upload_of_the_older_revision() {
         None,
         false,
         None,
+        None,
     );
     assert!(test.uploads().is_empty());
     assert_eq!(TOLD.take(), ["The previous upload is still stopping."]);
@@ -1005,6 +1025,7 @@ fn an_edit_ends_the_upload_of_the_older_revision() {
         },
         None,
         false,
+        None,
         None,
     );
     assert!(test.uploads().is_empty());
@@ -1094,7 +1115,7 @@ fn a_refused_sign_in_uploads_again_only_when_asked_and_connected() {
     let revision = test.shown();
     let again = |test: &mut Test| {
         let change = Some(System.change());
-        test.captures.upload(revision, change, false, None);
+        test.captures.upload(revision, change, false, None, None);
         assert!(test.uploads().is_empty());
         assert!(matches!(ACCOUNT.take(), Some(Account::Connecting)));
     };
@@ -1172,9 +1193,9 @@ fn a_link_from_before_an_edit_or_of_another_press_never_reaches_the_clipboard() 
         test.uploads()
     };
     let ready = |target: &Target, url: &str| {
-        let url = url.into();
         let link = Upload {
-            url,
+            public_id: url.into(),
+            url: url.into(),
             ..link(target)
         };
         kept(target, &link);
@@ -1223,6 +1244,7 @@ fn a_link_from_before_an_edit_or_of_another_press_never_reaches_the_clipboard() 
 
     // The Library shows the old link until it is told of the edit.
     let old = Upload {
+        public_id: "unredacted".into(),
         url: "unredacted".into(),
         ..link(&targets[1])
     };
@@ -1237,8 +1259,9 @@ fn a_link_from_before_an_edit_or_of_another_press_never_reaches_the_clipboard() 
 #[test]
 fn only_what_the_server_confirms_for_this_act_is_erased_the_rest_goes_to_the_trash() {
     let mine = "test@example.test";
-    // Asked for this act and the same; disconnected; no answer; the link deleted elsewhere.
-    for case in 0..4 {
+    // Asked for this act and the same; disconnected; no answer; the link deleted elsewhere; a later
+    // question without an answer.
+    for case in 0..5 {
         TRASHED.set(0);
         let mut test = Test::new();
         test.captures.open_library();
@@ -1250,13 +1273,14 @@ fn only_what_the_server_confirms_for_this_act_is_erased_the_rest_goes_to_the_tra
             list
         };
         test.captures
-            .cloud_read(1, mine, Default::default(), Ok(same()));
+            .cloud_read(1, &test.live(), Default::default(), Ok(same()));
         test.write();
         let file = test.root.path().join("first123-new.png");
         fs::write(&file, [40, 30]).unwrap();
         let known = test.captures.list();
         let row = same().rows.remove(0);
-        test.captures.downloaded(&known, row, Ok((file, FRAME)));
+        test.captures
+            .downloaded(&known, &test.live(), row, Ok((file, FRAME)));
         test.write();
         let all = System::entries(test.writer.history().unwrap(), &known);
         assert!(all[0].safe);
@@ -1264,7 +1288,7 @@ fn only_what_the_server_confirms_for_this_act_is_erased_the_rest_goes_to_the_tra
         let read = |list| {
             let safe = safe.clone();
             test.captures
-                .clean_read(2, mine, Default::default(), list, safe, vec![]);
+                .clean_read(2, &test.live(), Default::default(), list, safe, vec![]);
         };
         match case {
             0 => read(Ok(same())),
@@ -1280,7 +1304,13 @@ fn only_what_the_server_confirms_for_this_act_is_erased_the_rest_goes_to_the_tra
                 }));
             }
             2 => read(Err(Failure::Network)),
-            _ => read(Ok(list(mine, &[]))),
+            3 => read(Ok(list(mine, &[]))),
+            _ => {
+                let away = Err(Failure::Network);
+                test.captures
+                    .cloud_read(3, &test.live(), Default::default(), away);
+                read(Ok(same()));
+            }
         }
         test.write();
         assert!(test.writer.history().unwrap().items().is_empty());
@@ -1313,7 +1343,7 @@ fn links_and_the_sign_in_stay_when_the_server_or_the_person_gets_another_address
     let mut read = list("test@example.test", &["first123"]);
     read.rows[0].public_id = "capture".into();
     test.captures
-        .cloud_read(1, "test@example.test", Default::default(), Ok(read));
+        .cloud_read(1, &test.live(), Default::default(), Ok(read));
     test.write();
     let places = |test: &mut Test| -> Vec<_> {
         let list = test.captures.list();
@@ -1339,7 +1369,7 @@ fn links_and_the_sign_in_stay_when_the_server_or_the_person_gets_another_address
     let mut read = list("test@example.test", &["first123"]);
     read.rows[0].public_id = "capture".into();
     test.captures
-        .cloud_read(2, "test@example.test", Default::default(), Ok(read));
+        .cloud_read(2, &test.live(), Default::default(), Ok(read));
     test.write();
     assert!(
         matches!(ACCOUNT.take(), Some(Account::Connected(email)) if email == "married@example.test")
@@ -1411,10 +1441,13 @@ fn the_files_of_an_account_are_seen_and_brought_here_only_while_it_is_connected(
     test.captures.open_library();
     test.write();
     let read = |test: &mut Test, account, rows: &[&str]| {
+        let live = match account == "test@example.test" {
+            true => test.live(),
+            false => Live::default(),
+        };
         let list = Ok(list(account, rows));
-        let turn = u64::MAX;
         test.captures
-            .cloud_read(turn, account, Default::default(), list);
+            .cloud_read(u64::MAX, &live, Default::default(), list);
         test.write();
     };
     let mine = "test@example.test";
@@ -1437,7 +1470,7 @@ fn the_files_of_an_account_are_seen_and_brought_here_only_while_it_is_connected(
         let file = test.root.path().join(format!("{id}-new.png"));
         fs::write(&file, [40, 30]).unwrap();
         test.captures
-            .downloaded(&of_mine, row(id), Ok((file.clone(), FRAME)));
+            .downloaded(&of_mine, &test.live(), row(id), Ok((file.clone(), FRAME)));
         test.write();
         assert!(!file.exists());
     };
@@ -1446,7 +1479,7 @@ fn the_files_of_an_account_are_seen_and_brought_here_only_while_it_is_connected(
     bring(&mut test, "first123");
     assert_eq!(places(&mut test)[1], Where::Both);
     test.captures
-        .cloud_read(u64::MAX, mine, known, Ok(list(mine, &["second12"])));
+        .cloud_read(u64::MAX, &test.live(), known, Ok(list(mine, &["second12"])));
     test.write();
     assert_eq!(
         places(&mut test),
@@ -1614,7 +1647,10 @@ fn the_copy_on_the_server_goes_only_when_chosen_and_is_not_called_deleted_before
     let (gone, link) = test.linked(|_| {});
     let (foreign, _) = test.linked(|link| link.account = "other@example.test".into());
     // By the date known here: the web can have extended it.
-    let (past, extended) = test.linked(|link| link.expires_at = 1);
+    let (past, extended) = test.linked(|link| {
+        link.public_id = "extended".into();
+        link.expires_at = 1;
+    });
 
     test.library(LibraryCommand::Delete(vec![kept], vec![]));
     assert!(ASKED.take()[0].ends_with(
@@ -1726,8 +1762,68 @@ fn quitting_waits_for_a_trim_whose_upload_has_not_begun() {
         TOLD.take(),
         [concat!(env!("APP_NAME"), " is still saving.")]
     );
+    // The system does not ask first; the second one is ordered by the answer to the first.
+    trim.update(|trim| trim.event(&Event::Perform("edit.copy"), &RecordingCanvas::default()));
+    assert!(!test.captures.saved_all(QUIT_TIMEOUT));
+    TOLD.take();
     trim.update(|trim| trim.stored(Err("Not saved")));
     assert!(test.captures.may_quit());
+}
+
+#[test]
+fn an_upload_asked_for_during_an_export_is_not_for_the_account_that_came_since() {
+    let mut test = Test::new();
+    let job = test.record();
+    test.finish(job);
+    let trim = test.recording();
+    let item = test.writer.history().unwrap().items()[0].clone();
+    let id = item.meta.created_at;
+    let asks = |effects: Vec<Effect<trim::Command>>| {
+        let mut stores = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Command(trim::Command::Store(store)) => stores.push(store),
+                Effect::Command(asked) => {
+                    System::with(|captures| captures.trimmed(&trim, id, asked));
+                }
+                _ => {}
+            }
+        }
+        stores.pop()
+    };
+    let press = |id| {
+        let event = Event::Perform(id);
+        let effects = trim
+            .0
+            .borrow_mut()
+            .event(&event, &RecordingCanvas::default());
+        asks(effects)
+    };
+    assert!(press("edit.save").is_some());
+    assert!(press("edit.upload").is_none());
+    test.captures.account(&window::Command::Disconnect);
+    test.captures.account(&window::Command::Connect);
+    let other = Device {
+        account_id: "other@example.test".into(),
+        ..device()
+    };
+    test.captures
+        .heard(flow::Event::Connected(1, Ok((other, SERVER_A.into()))));
+    assert!(test.captures.uploads.borrow().live().is_some());
+    let answered = trim.0.borrow_mut().stored(Ok((item, Ok(false))));
+    let store = asks(answered).unwrap();
+    test.captures.trim(id, &store, |stored| {
+        test.captures.send(Order::Trim(TrimOrder {
+            id,
+            range: store.range,
+            export: Ok(None),
+            hand_out: Some(store.label.clone()),
+            hold: Hold::default(),
+            stored,
+        }));
+    });
+    assert!(test.uploads().is_empty());
+    assert!(said(&trim, "Account changed"));
 }
 
 #[test]
@@ -1844,7 +1940,7 @@ fn the_server_changes_after_its_answer_and_never_under_an_upload() {
     assert!(answered(0, first, true));
 
     let revision = test.shown();
-    test.captures.upload(revision, None, false, None);
+    test.captures.upload(revision, None, false, None, None);
     assert!(!answered(0, second, true), "the history is being read");
     let target = test.uploads().remove(0);
     keep(&test, &target, first);
@@ -1862,13 +1958,13 @@ fn the_server_changes_after_its_answer_and_never_under_an_upload() {
     assert!(answered(0, second, true));
 
     // The same account there: the link is not of this server.
-    test.captures.upload(revision, None, true, None);
+    test.captures.upload(revision, None, true, None, None);
     let target = test.uploads().remove(0);
     keep(&test, &target, second);
     test.write();
     // Older than the link of the other one.
     assert!(answered(0, first, true));
-    test.captures.upload(revision, None, true, None);
+    test.captures.upload(revision, None, true, None, None);
     assert!(test.uploads().is_empty());
 }
 
@@ -1878,9 +1974,9 @@ fn a_redaction_just_drawn_is_in_the_history_when_its_window_closes() {
     let text = RecordingCanvas::default();
     let (width, height) = (400, 200);
     let frame = PixelSize { width, height };
-    let document = Document::default();
+    let drawn = Drawn::default();
     let captures = &test.captures;
-    captures.keep(7, blank(frame), 1.0, whole(frame), document, Output::Copy);
+    captures.keep(7, blank(frame), 1.0, whole(frame), drawn, Output::Copy);
     test.write();
     let (Revision { item: id, .. }, host) = test.window();
     let modifiers = Modifiers::default();
@@ -2108,7 +2204,8 @@ fn a_capture_is_not_deleted_under_its_save_as() {
     // The answer of the thread that writes does not arrive here.
     assert!(!deletes(&test));
     let shown = test.shown();
-    test.captures.exported(&vec![(shown, PathBuf::new())]);
+    test.captures
+        .exported(&vec![(shown, PathBuf::new(), Hold::default())]);
     assert!(deletes(&test), "written");
 }
 
@@ -2280,4 +2377,208 @@ fn a_name_that_was_not_stored_stops_its_outputs_and_no_edit() {
         test.write();
         assert_eq!(test.writer.history().unwrap().items()[0].meta.rev, 1);
     }
+}
+
+/// For the `attempt`th time.
+fn connect(attempt: u64, account: &str) {
+    System::with(|captures| {
+        captures.account(&window::Command::Disconnect);
+        captures.account(&window::Command::Connect);
+        let device = Device {
+            account_id: account.into(),
+            token: "another".into(),
+            ..device()
+        };
+        let connected = Ok((device, SERVER_A.into()));
+        captures.heard(flow::Event::Connected(attempt, connected));
+    });
+}
+
+#[test]
+fn an_upload_is_only_for_the_sign_in_it_was_asked_for_with() {
+    let mut test = Test::new();
+    let id = test.capture();
+    test.captures.open_library();
+    test.write();
+    let upload = || {
+        let revision = Revision {
+            item: id,
+            output: 0,
+        };
+        let asked = LibraryCommand::Upload(vec![revision]);
+        LIBRARY.with_borrow(|library| library.as_ref().unwrap()(asked));
+    };
+    upload();
+    connect(1, "other@example.test");
+    assert!(test.uploads().is_empty());
+
+    // From the window, its edit not written yet.
+    test.order(2, Some(Output::Upload));
+    connect(2, "test@example.test");
+    assert!(test.uploads().is_empty());
+    assert!(test.says("Account changed"));
+    // Nor does it open a new sign-in.
+    test.order(3, Some(Output::Upload));
+    test.captures.account(&window::Command::Disconnect);
+    ACCOUNT.take();
+    assert!(test.uploads().is_empty());
+    assert!(!matches!(ACCOUNT.take(), Some(Account::Connecting)));
+}
+
+/// What the person does in a window of 800 × 500.
+fn act(editor: &Host<Editor>, events: Vec<Event>) -> Vec<EditorCommand> {
+    let size = Size {
+        width: 800.0,
+        height: 500.0,
+    };
+    let view = Event::View(View {
+        size,
+        ..View::default()
+    });
+    let mut asked = Vec::new();
+    editor.update(|editor| {
+        for event in [view].into_iter().chain(events) {
+            asked.extend(editor.event(&event, &RecordingCanvas::default()));
+        }
+        Vec::new()
+    });
+    let commands = asked.into_iter().filter_map(|effect| match effect {
+        Effect::Command(command) => Some(command),
+        _ => None,
+    });
+    commands.collect()
+}
+
+fn drag(from: Point, to: Point) -> Vec<Event> {
+    let (button, modifiers) = (Button::Primary, Modifiers::default());
+    vec![
+        Event::PointerDown {
+            at: from,
+            button,
+            clicks: 1,
+            modifiers,
+        },
+        Event::PointerMove { at: to, modifiers },
+        Event::PointerUp {
+            at: to,
+            button,
+            modifiers,
+        },
+    ]
+}
+
+#[test]
+fn the_library_saves_only_what_the_window_shows() {
+    let folder = tempfile::tempdir().unwrap();
+    SAVE_TO.replace(Some(folder.path().into()));
+    let mut test = Test::new();
+    test.capture();
+    test.captures.open_library();
+    test.write();
+    let (revision, host) = test.window();
+    // Drawn, and not stored yet.
+    act(
+        &host,
+        drag(Point::new(390.0, 240.0), Point::new(410.0, 255.0)),
+    );
+    assert!(!host.0.borrow().shows(&Document::default()));
+    test.library(LibraryCommand::Save(vec![revision]));
+    assert_eq!(TOLD.take(), ["A capture changed."]);
+    assert!(files(folder.path()).is_empty());
+}
+
+#[test]
+fn a_capture_stays_until_its_copy_is_written() {
+    let folder = tempfile::tempdir().unwrap();
+    SAVE_TO.replace(Some(folder.path().into()));
+    let mut test = Test::new();
+    let old = now() - 2 * 24 * 60 * 60 * 1000;
+    let history = test.writer.history().unwrap();
+    history.add(old, "a.png", FRAME, &[40, 30]).unwrap();
+    test.captures.open_library();
+    let turn = test.captures.turn.clone();
+    let slow = turn.lock().unwrap();
+    let asked = LibraryCommand::Save(vec![Revision {
+        item: old,
+        output: 0,
+    }]);
+    LIBRARY.with_borrow(|library| library.as_ref().unwrap()(asked));
+    while let Ok(order) = test.orders.try_recv() {
+        test.writer.run(order);
+    }
+    test.writer.history().unwrap().set_retention(1, now());
+    assert!(test.has(old));
+    LIBRARY.with_borrow(|library| {
+        library.as_ref().unwrap()(LibraryCommand::Delete(vec![old], Vec::new()));
+    });
+    while let Ok(order) = test.orders.try_recv() {
+        test.writer.run(order);
+    }
+    assert!(test.has(old));
+    assert_eq!(TOLD.take(), ["Nothing was deleted."]);
+    drop(slow);
+    assert!(test.captures.exports.wait(QUIT_TIMEOUT));
+    assert_eq!(files(folder.path())["a.png"], [40, 30]);
+    test.writer.history().unwrap().set_retention(1, now());
+    assert!(!test.has(old));
+}
+
+#[test]
+fn quitting_asks_from_the_consent_to_delete_a_link_to_the_answer_of_the_server() {
+    let mut test = Test::new();
+    let (id, _) = test.linked(|_| {});
+    let editor = test.window().1;
+    ANSWER.set(false);
+    let quits = || System::with(|captures| assert!(!captures.may_quit()));
+    test.captures
+        .edited(&editor, id, &blank(FRAME), 1.0, EditorCommand::Delete);
+    while let Ok(order) = test.orders.try_recv() {
+        quits();
+        test.writer.run(order);
+    }
+    quits();
+    let [(_, done)] = <[_; 1]>::try_from(test.deletions()).ok().unwrap();
+    done(Vec::new(), None);
+    assert!(test.captures.may_quit());
+}
+
+#[test]
+fn a_link_is_copied_as_the_server_has_it_now_and_not_past_its_end() {
+    let mut test = Test::new();
+    let (id, old) = test.linked(|_| {});
+    test.captures.open_library();
+    test.write();
+    let read = |test: &mut Test, turn, expires_at| {
+        let mut list = list("test@example.test", &["capture"]);
+        list.rows[0].url = "https://new.example.test/m/capture".into();
+        list.rows[0].expires_at = expires_at;
+        let known = ["capture".to_owned()].into();
+        test.captures
+            .cloud_read(turn, &test.live(), known, Ok(list));
+        test.write();
+    };
+    let (revision, host) = test.window();
+    let copy = |test: &mut Test| {
+        let asked = EditorCommand::CopyLink(revision, old.clone());
+        EDIT.with_borrow(|edit| edit[&id](&host, asked));
+        test.write();
+    };
+    read(&mut test, 1, now() + 1_000_000);
+    copy(&mut test);
+    assert_eq!(paste(), text("https://new.example.test/m/capture"));
+
+    // The writer has not forgotten it yet.
+    read(&mut test, 2, now() - 1);
+    foreign();
+    copy(&mut test);
+    assert_eq!(paste(), text("foreign"));
+}
+
+#[test]
+fn only_a_web_address_is_opened() {
+    let test = Test::new();
+    test.captures.open_link("file:///etc/hosts");
+    assert_eq!(TOLD.take(), ["Could not open your browser."]);
+    test.captures.open_link(URL);
+    assert!(TOLD.take().is_empty());
 }

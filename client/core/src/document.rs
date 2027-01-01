@@ -901,8 +901,8 @@ pub struct Edits {
     document: Document,
     undo: Vec<Document>,
     redo: Vec<Document>,
-    /// Committed since `fit`.
-    unfitted: bool,
+    /// The first undo step committed since `fit`.
+    unfitted: Option<usize>,
     /// How many undo steps there are after the crop that gives its tool back when it is undone.
     crop: Option<usize>,
 }
@@ -924,20 +924,21 @@ impl Edits {
         if document == self.document {
             return false;
         }
+        self.unfitted.get_or_insert(self.undo.len());
         self.undo
             .push(std::mem::replace(&mut self.document, document));
         self.redo.clear();
         self.crop = None;
-        self.unfitted = true;
         true
     }
 
-    /// `fit` completes the last commit, given the document before it.
-    pub fn fit(&mut self, fit: impl FnOnce(&mut Document, &Document)) {
-        if std::mem::take(&mut self.unfitted)
-            && let Some(before) = self.undo.last()
-        {
-            fit(&mut self.document, before);
+    /// `fit` completes each new commit, given the document before it: one event can make two.
+    pub fn fit(&mut self, fit: impl Fn(&mut Document, &Document)) {
+        let first = self.unfitted.take().unwrap_or(self.undo.len());
+        for before in first..self.undo.len() {
+            let (done, rest) = self.undo.split_at_mut(before + 1);
+            let document = rest.first_mut().unwrap_or(&mut self.document);
+            fit(document, &done[before]);
         }
     }
 
@@ -967,7 +968,7 @@ impl Edits {
         };
         self.redo
             .push(std::mem::replace(&mut self.document, previous));
-        self.unfitted = false;
+        self.unfitted = None;
         true
     }
 
@@ -976,7 +977,7 @@ impl Edits {
             return false;
         };
         self.undo.push(std::mem::replace(&mut self.document, next));
-        self.unfitted = false;
+        self.unfitted = None;
         true
     }
 }
