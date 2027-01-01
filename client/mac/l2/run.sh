@@ -25,7 +25,7 @@ if [ "${1:-}" = --resume ]; then
 fi
 case "${1:-core}" in
     core) [ $# -le 1 ] || exit 2; set -- capture-core window-core drag-core record-core ;;
-    full) [ $# -eq 1 ] || exit 2; set -- capture latency drag editor switching crop zoom annotate window record seen folders trim discard close library deletion ;;
+    full) [ $# -eq 1 ] || exit 2; set -- capture latency drag editor switching crop zoom annotate window record seen folders trim discard close library orders refused deletion ;;
 esac
 if [ -n "$resume" ]; then
     while [ $# -gt 0 ] && [ "$1" != "$resume" ]; do shift; done

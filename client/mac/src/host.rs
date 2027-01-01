@@ -123,6 +123,17 @@ impl<S: Surface + 'static> Host<S> {
     pub fn window(&self) -> Option<Retained<NSWindow>> {
         self.view.load()?.window()
     }
+
+    /// As `leave`, but the keyboard goes to another application only with `close`: given away
+    /// before, it could not be taken back from there.
+    pub fn step_aside(&self) {
+        if let Some(window) = self.window() {
+            window.orderOut(None);
+        }
+        if let Some(view) = self.view.load() {
+            view.rest();
+        }
+    }
 }
 
 impl<S: Surface + 'static> Window<S> for Host<S> {
@@ -166,12 +177,9 @@ impl<S: Surface + 'static> Window<S> for Host<S> {
     }
 
     fn leave(&self) {
+        self.step_aside();
         if let Some(window) = self.window() {
-            window.orderOut(None);
             front::left(&window);
-        }
-        if let Some(view) = self.view.load() {
-            view.rest();
         }
     }
 
@@ -1192,7 +1200,7 @@ impl SurfaceView {
             };
             unsafe { item.setTarget(Some(self)) };
             item.setTag(index as isize);
-            item.setState(isize::from(menu.checked == Some(index)));
+            item.setState(isize::from(menu.checked.contains(&index)));
         }
         self.ivars().picked.set(None);
         let scale = self.scale();

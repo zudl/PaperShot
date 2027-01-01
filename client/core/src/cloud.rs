@@ -25,10 +25,23 @@ pub struct Row {
     pub size_bytes: u64,
     pub sha256: String,
     pub created_at: u64,
+    /// A server that does not know it says nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
     pub expires_at: u64,
 }
 
 impl Row {
+    pub fn captured(&self) -> u64 {
+        self.captured_at.unwrap_or(self.created_at)
+    }
+
+    pub fn updated(&self) -> u64 {
+        self.updated_at.unwrap_or(self.created_at)
+    }
+
     /// `None`: nothing the history can hold.
     pub fn extension(&self) -> Option<&'static str> {
         match self.content_type.as_str() {

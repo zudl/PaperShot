@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use rusqlite::Connection;
 
+use crate::changes::Changes;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::key::Key;
@@ -17,6 +18,7 @@ pub const DAY: i64 = 24 * 60 * 60 * 1000;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/1.sql"),
     include_str!("../migrations/2.sql"),
+    include_str!("../migrations/3.sql"),
 ];
 
 fn open_database(path: &Path) -> Result<Connection> {
@@ -57,6 +59,7 @@ pub struct Inner {
     pub thumbs: Arc<tokio::sync::Mutex<()>>,
     pub codes: devices::Codes,
     pub refusals: auth::Refusals,
+    pub changes: Changes,
     db: Mutex<Connection>,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -87,6 +90,7 @@ impl App {
             thumbs: Arc::default(),
             codes: devices::Codes::default(),
             refusals: auth::Refusals::default(),
+            changes: Changes::new(clock()),
             db: Mutex::new(db),
             clock: Box::new(clock),
         })))

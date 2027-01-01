@@ -64,12 +64,12 @@ pub struct Slip {
     pub outlined: bool,
 }
 
-fn soft(part: f64) -> f64 {
+pub(crate) fn soft(part: f64) -> f64 {
     1.0 - (1.0 - part).powi(3)
 }
 
 /// The first `part` of the length of `lines`.
-fn drawn(lines: [Point; 3], part: f64) -> Path {
+pub(crate) fn drawn(lines: [Point; 3], part: f64) -> Path {
     let [a, b, c] = lines;
     let length = |from: Point, to: Point| (to.x - from.x).hypot(to.y - from.y);
     let along = |from: Point, to: Point, part: f64| {

@@ -3,6 +3,7 @@ mod app;
 mod auth;
 #[cfg(test)]
 mod auth_tests;
+mod changes;
 mod client;
 mod config;
 mod devices;
@@ -133,11 +134,13 @@ async fn run(config: Config) -> Result<()> {
         })?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let stopping = app.clone();
     let stop = async move {
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
         }
+        stopping.changes.stop();
         tokio::spawn(async {
             tokio::time::sleep(STOP_TIMEOUT).await;
             println!("WARN stopped with open connections");

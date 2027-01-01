@@ -16,7 +16,7 @@ const LINE: f64 = 9.0;
 
 pub struct List {
     items: Vec<String>,
-    checked: Option<usize>,
+    checked: Vec<usize>,
     lines: Vec<usize>,
     chosen: Option<usize>,
     theme: Theme,
@@ -107,7 +107,7 @@ impl Surface for List {
                 canvas.fill(&Path::rounded_rect(row, theme.px(5.0)), theme.accent);
                 ink = theme.on_accent;
             }
-            if self.checked == Some(index) {
+            if self.checked.contains(&index) {
                 let point = |x: f64, y: f64| {
                     Point::new(row.x + theme.px(6.0) + theme.px(x), middle + theme.px(y))
                 };
@@ -160,13 +160,14 @@ impl Surface for List {
             }
             Event::KeyDown { key, .. } => {
                 let last = self.items.len().saturating_sub(1);
+                let from = self.chosen.or(self.checked.first().copied());
                 match key {
                     Key::ArrowDown => {
-                        let next = self.chosen.or(self.checked).map_or(0, |at| at + 1);
+                        let next = from.map_or(0, |at| at + 1);
                         self.choose(Some(next.min(last)), &mut out);
                     }
                     Key::ArrowUp => {
-                        let next = self.chosen.or(self.checked).unwrap_or(last + 1);
+                        let next = from.unwrap_or(last + 1);
                         self.choose(Some(next.saturating_sub(1)), &mut out);
                     }
                     Key::Enter | Key::NumpadEnter | Key::Space => out.push(picked(self.chosen)),

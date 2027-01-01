@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, Request};
@@ -15,6 +16,7 @@ use tower::ServiceExt;
 
 use crate::app::{App, DAY, hex};
 use crate::config::Config;
+use crate::library::{self, Cursor, Order};
 use crate::{jobs, router};
 
 const MEDIA: &str = "/api/1/media";
@@ -281,8 +283,11 @@ async fn the_library_deletes_the_ticked_files_of_the_person_and_no_others() {
     let page = server.page(1, "/library").await;
     let page = String::from_utf8(page.body.to_vec()).unwrap();
     // The tick of a card carries the id of this card.
-    for card in page.split("<li class=\"card\" id=\"").skip(1) {
-        let id = card.split('"').next().unwrap();
+    let cards: Vec<_> = page.split("<li class=\"card\" ").skip(1).collect();
+    assert_eq!(cards.len(), 3);
+    for card in cards {
+        let id = card.split("href=\"/m/").nth(1).unwrap();
+        let id = id.split('"').next().unwrap();
         assert!(card.contains(&format!("form=\"delete\" name=\"id\" value=\"{id}\"")));
     }
     let request = Request::post("/library/delete")
@@ -298,12 +303,101 @@ async fn the_library_deletes_the_ticked_files_of_the_person_and_no_others() {
 }
 
 #[tokio::test]
+async fn an_open_library_hears_only_of_the_files_of_its_person_and_nothing_when_signed_out() {
+    let server = Fixture::new();
+    server.page(1, "/library").await;
+    server.page(2, "/library").await;
+    let version = |account: i64| {
+        let sql = "SELECT public_id FROM account WHERE id = ?";
+        let person = (server.app.conn()).query_row(sql, [account], |row| row.get::<_, String>(0));
+        format!(
+            "{}-{}",
+            person.unwrap(),
+            server.app.changes.version(account)
+        )
+    };
+    let seen = |account| format!("/library/changes?seen={}", version(account));
+    let (own, foreign) = (seen(1), seen(2));
+    // The page of one person with the session of another, both without a change yet.
+    let other = server.page(2, &own).await;
+    assert_eq!((other.status, other.body), (200, version(2).into()));
+    server.publish().await;
+    let heard = server.page(1, &own).await;
+    assert_eq!(heard.status, 200);
+    assert_eq!(heard.body, version(1));
+    let wait = Duration::from_millis(50);
+    let other = tokio::time::timeout(wait, server.page(2, &foreign)).await;
+    assert!(other.is_err());
+    assert_eq!(server.get(&own, &[]).await.status, 303);
+    // A stop of the server is not held up.
+    server.app.changes.stop();
+    assert_eq!(server.page(2, &foreign).await.status, 204);
+}
+
+#[tokio::test]
+async fn pages_of_one_type_in_each_order_skip_and_repeat_nothing() {
+    let server = Fixture::new();
+    let mut ids = Vec::new();
+    for (size, captured_at) in [(5, 10), (9, 30), (5, 20), (5, 20), (1, 40)] {
+        server.pass(1);
+        let id = server.publish().await;
+        server.sql(&format!(
+            "UPDATE media SET size_bytes = {size}, captured_at = {captured_at} WHERE public_id = '{id}'"
+        ));
+        ids.push(id);
+    }
+    server.publish_file("image/gif", b"GIF89a clip").await;
+    let walk = |order| {
+        let (mut found, mut before) = (Vec::new(), None::<Cursor>);
+        loop {
+            let (only, place) = (Some("image/png"), before.as_ref());
+            let page = library::page(&server.app.conn(), 1, only, order, place, 1, START);
+            let (items, next) = page.unwrap();
+            found.extend(items.into_iter().map(|media| media.public_id));
+            let Some(next) = next else { return found };
+            let text = next.to_string();
+            let other = [Order::Captured, Order::Updated, Order::Largest];
+            let read = other.map(|other| Cursor::read(other, &text).is_some());
+            assert_eq!(read.iter().filter(|read| **read).count(), 1);
+            before = Cursor::read(order, &text);
+            assert!(before.is_some());
+        }
+    };
+    let (high, low) = if ids[2] > ids[3] { (2, 3) } else { (3, 2) };
+    let named = |order: [usize; 5]| order.map(|at| ids[at].clone());
+    assert_eq!(walk(Order::Largest), named([1, high, low, 0, 4]));
+    assert_eq!(walk(Order::Captured), named([4, 1, high, low, 0]));
+    assert_eq!(walk(Order::Updated), named([4, 3, 2, 1, 0]));
+}
+
+#[tokio::test]
+async fn a_time_of_capture_that_cannot_be_is_the_time_of_the_upload() {
+    let server = Fixture::new();
+    for (told, kept) in [
+        (json!(5), 5),
+        (json!(0), START),
+        (json!(START + 1), START),
+        (json!(null), START),
+    ] {
+        let new = json!({"fileName": "a.png", "contentType": "image/png", "sizeBytes": PNG.len(), "capturedAt": told});
+        let id = server.call(Method::POST, "", new.to_string()).await.json()["publicId"].clone();
+        let id = id.as_str().unwrap();
+        server.put(id, 0, PNG.to_vec()).await;
+        assert_eq!(server.complete(id, PNG).await.status, 200);
+        let item = &server.library("owner", "").await.json()["items"][0];
+        let item = (&item["createdAt"], &item["capturedAt"]);
+        assert_eq!(item, (&json!(START), &json!(kept)));
+        server.call(Method::DELETE, &format!("/{id}"), "").await;
+    }
+}
+
+#[tokio::test]
 async fn a_page_names_its_assets_by_their_content() {
     let server = Fixture::new();
     let library = server.page(1, "/library").await;
     assert_eq!(library.header("cache-control"), "no-store");
     let mut texts = vec![String::from_utf8(library.body.to_vec()).unwrap()];
-    for name in ["app.css", "app.js", "icon.svg"] {
+    for name in ["app.css", "app.js", "theme.js", "icon.svg"] {
         let bare = format!("/assets/{name}");
         assert_eq!(
             server.get(&bare, &[]).await.header("cache-control"),
@@ -1052,7 +1146,7 @@ async fn a_device_lists_and_opens_only_the_live_published_files_of_its_person() 
         json!({
             "publicId": id, "url": format!("https://shots.example.test/m/{id}"),
             "fileName": "x \"1\" é.png", "contentType": kind, "sizeBytes": bytes.len(),
-            "sha256": hex(&Sha256::digest(bytes)), "createdAt": START + at,
+            "sha256": hex(&Sha256::digest(bytes)), "createdAt": START + at, "capturedAt": START + at, "updatedAt": START + at,
             "expiresAt": START + at + 30 * DAY,
         })
     };
@@ -1359,7 +1453,7 @@ async fn a_lowered_limit_deletes_nothing_and_the_own_one_goes_before_the_common_
 }
 
 #[tokio::test]
-async fn a_database_of_before_keeps_the_limits_of_persons_and_takes_the_common_one_from_the_settings()
+async fn a_database_of_before_keeps_files_and_limits_of_persons_and_takes_the_common_one_from_the_settings()
  {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
@@ -1369,6 +1463,8 @@ async fn a_database_of_before_keeps_the_limits_of_persons_and_takes_the_common_o
     db.execute_batch(
         "UPDATE setting SET space_limit_bytes = 9000;
          INSERT INTO account (id, space_limit_bytes, created_at) VALUES (1, 5000, 0), (2, 0, 0), (3, NULL, 0);
+         INSERT INTO media (public_id, account_id, file_name, content_type, size_bytes, created_at, received_at, expires_at)
+         VALUES ('one', 1, 'a', 'image/png', 1, 7, 8, 9), ('two', 1, 'b', 'image/png', 1, 5, 8, 9);
          PRAGMA user_version = 1;",
     )
     .unwrap();
@@ -1381,4 +1477,9 @@ async fn a_database_of_before_keeps_the_limits_of_persons_and_takes_the_common_o
             .limit
     });
     assert_eq!(limits, [Some(5000), None, Some(GB)]);
+    let captured = "SELECT group_concat(captured_at ORDER BY id) FROM media";
+    let captured: String = (app.conn())
+        .query_row(captured, [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(captured, "7,5");
 }

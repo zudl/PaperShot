@@ -1356,6 +1356,8 @@ fn row(id: &str) -> Row {
         size_bytes: 2,
         sha256: String::new(),
         created_at: 5,
+        captured_at: None,
+        updated_at: None,
         expires_at: now() + 100_000_000_000,
     }
 }
@@ -1369,6 +1371,27 @@ fn list(account: &str, rows: &[&str]) -> Cloud {
         space: Default::default(),
         rows: rows.iter().map(|id| row(id)).collect(),
     }
+}
+
+#[test]
+fn an_edited_old_capture_is_uploaded_with_the_date_of_its_creation() {
+    let mut test = Test::new();
+    let old = now() - 9 * 24 * 60 * 60 * 1000;
+    let history = test.writer.history().unwrap();
+    history.add(old, "a.png", FRAME, &[40, 30]).unwrap();
+    history.edit(old, Document::default(), &[3, 1]).unwrap();
+    test.captures.open_library();
+    test.write();
+    let revision = Revision {
+        item: old,
+        output: 1,
+    };
+    test.library(LibraryCommand::Upload(vec![revision]));
+    let sent = test.uploads.try_iter().find_map(|order| match order {
+        upload::Order::Upload(request) => Some(request.captured_at),
+        _ => None,
+    });
+    assert_eq!(sent, Some(old));
 }
 
 #[test]
@@ -1658,6 +1681,7 @@ fn a_deleted_link_is_forgotten_only_after_the_server_deleted_it() {
     test.library(LibraryCommand::DeleteLinks {
         links: vec![link.clone()],
         older: false,
+        stay: 0,
     });
     let [(links, done)] = <[_; 1]>::try_from(test.deletions()).ok().unwrap();
     ANSWER.set(false);
@@ -1669,6 +1693,7 @@ fn a_deleted_link_is_forgotten_only_after_the_server_deleted_it() {
     test.library(LibraryCommand::DeleteLinks {
         links: vec![link.clone()],
         older: false,
+        stay: 0,
     });
     let [(_, done)] = <[_; 1]>::try_from(test.deletions()).ok().unwrap();
     done(Vec::new(), None);

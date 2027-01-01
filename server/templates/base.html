@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex, nofollow">
 <title>{% block title %}{{ name }}{% endblock %}</title>
+<script src="{{ crate::pages::asset("theme.js") }}"></script>
 <link rel="icon" href="{{ crate::pages::asset("icon.svg") }}">
 <link rel="stylesheet" href="{{ crate::pages::asset("app.css") }}">
 <script src="{{ crate::pages::asset("app.js") }}" defer></script>

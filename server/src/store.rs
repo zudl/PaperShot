@@ -29,6 +29,7 @@ pub struct Media {
     pub content_type: String,
     pub size_bytes: u64,
     pub created_at: i64,
+    pub captured_at: i64,
     pub uploaded_at: Option<i64>,
     pub expires_at: i64,
     /// Lowercase; None while the upload is in progress.
@@ -46,6 +47,7 @@ impl Media {
             content_type: row.get("content_type")?,
             size_bytes: row.get::<_, i64>("size_bytes")? as u64,
             created_at: row.get("created_at")?,
+            captured_at: row.get("captured_at")?,
             uploaded_at: row.get("uploaded_at")?,
             expires_at: row.get("expires_at")?,
             sha256: row.get("sha256")?,
@@ -83,6 +85,8 @@ pub struct NewUpload {
     content_type: String,
     size_bytes: u64,
     expires_in_days: Option<i64>,
+    /// When the capture was made.
+    captured_at: Option<i64>,
 }
 
 pub struct Part {
@@ -167,6 +171,8 @@ impl App {
             return Err(NO_SPACE);
         }
         let now = self.now();
+        let known = new.captured_at.filter(|at| (1..=now).contains(at));
+        let captured_at = known.unwrap_or(now);
         loop {
             let id = draw();
             let db = self.conn();
@@ -176,12 +182,12 @@ impl App {
                 return Err(Error::Full(space));
             }
             let added = db.execute(
-                "INSERT INTO media (public_id, account_id, file_name, content_type, size_bytes, created_at, received_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
+                "INSERT INTO media (public_id, account_id, file_name, content_type, size_bytes, created_at, received_at, expires_at, captured_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)
                  ON CONFLICT DO NOTHING",
                 params![
                     id, account_id, new.file_name, new.content_type, new.size_bytes as i64, now,
-                    now + days * DAY,
+                    now + days * DAY, captured_at,
                 ],
             )?;
             if added == 1 {
@@ -325,6 +331,7 @@ impl App {
         if published == 0 {
             return Err(NOT_FOUND);
         }
+        self.changes.add(account_id);
         media.uploaded_at = Some(now);
         media.sha256 = Some(sha256);
         Ok(media)
@@ -429,8 +436,9 @@ impl App {
 
     fn remove(&self, id: &str) -> Result<()> {
         // First: after a stop on the way a row without its file would be listed until its link ends.
-        let gone = "UPDATE media SET expires_at = 0 WHERE public_id = ?";
-        self.conn().execute(gone, [id])?;
+        let gone = "UPDATE media SET expires_at = 0 WHERE public_id = ? RETURNING account_id";
+        let account = self.conn().query_row(gone, [id], |row| row.get(0))?;
+        self.changes.add(account);
         let path = self.path(id);
         for path in [
             &path,

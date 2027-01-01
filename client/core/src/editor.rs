@@ -3,6 +3,7 @@ pub mod trim;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -514,6 +515,22 @@ const ZOOMED: Duration = Duration::from_secs(1);
 /// Logical: around the picture while its corners can be pulled.
 const GRIP_ROOM: f64 = 14.0;
 const NOTICE: Duration = Duration::from_secs(3);
+/// After the last edit, and after the first one that waits.
+const STORE_AFTER: Duration = Duration::from_secs(1);
+const STORE_WITHIN: Duration = Duration::from_secs(5);
+
+/// Edits to store when their time comes.
+struct Waiting {
+    document: Document,
+    at: Instant,
+    by: Instant,
+}
+
+/// A `Store` without an answer.
+struct Ordered {
+    document: Document,
+    copies: bool,
+}
 
 pub struct Editor {
     session: Session,
@@ -541,17 +558,18 @@ pub struct Editor {
     scale: (f64, f64),
     /// The point of `shown` in the middle of `area`.
     centre: Point,
-    /// What the history has or is about to have; `None`: the last edits were not kept.
+    /// What the history has by its last answer; `None`: not known after a failure.
     saved: Option<Document>,
-    /// Not kept: only the user asks for it again, else every alert about it would cause the next.
+    /// The last finished step when it was not kept: not stored again by itself.
     refused: Option<Document>,
+    /// What the title row says of a failed store.
+    failed: Option<&'static str>,
     visible: Document,
-    /// Its output shows `saved` once nothing is `pending`.
+    /// Its output shows `saved`.
     item: Item,
-    /// `Store` without an answer.
-    pending: usize,
+    waiting: Option<Waiting>,
+    pending: VecDeque<Ordered>,
     pulled: bool,
-    copying: Option<Document>,
     /// What the clipboard got last, as far as this window knows.
     copied: Document,
     /// Else the capture has a shadow of its own, transparent at the corner.
@@ -615,11 +633,12 @@ impl Editor {
             centre: Point::default(),
             saved: (item.meta.rev == item.meta.output_rev).then(|| item.meta.document.clone()),
             refused: None,
+            failed: None,
             visible: item.meta.document.clone(),
             item,
-            pending: 0,
+            waiting: None,
+            pending: VecDeque::new(),
             pulled: false,
-            copying: None,
             copied: Document::default(),
             framed,
             touched: false,
@@ -646,7 +665,7 @@ impl Editor {
     }
 
     pub fn is_untouched(&self) -> bool {
-        !self.touched && self.pending == 0
+        !self.touched && self.pending.is_empty()
     }
 
     pub fn tell(&mut self, status: Status) -> Vec<Effect<Command>> {
@@ -673,7 +692,10 @@ impl Editor {
 
     /// The window has one timer: for the first of them.
     fn arm(&self, out: &mut Vec<Effect<Command>>) {
-        let all = [self.zoom_until, self.strip_until, self.said_until];
+        // One store at a time: `stored` arms it again.
+        let waiting = self.waiting.as_ref().filter(|_| self.pending.is_empty());
+        let store_at = waiting.map(|waiting| waiting.at);
+        let all = [self.zoom_until, self.strip_until, self.said_until, store_at];
         if let Some(first) = all.into_iter().flatten().min() {
             let left = first.saturating_duration_since(Instant::now());
             out.push(Effect::WakeAfter(left));
@@ -721,15 +743,15 @@ impl Editor {
     pub fn stored(&mut self, item: Result<Item, &'static str>) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
         // Not asked by this window: the item may show other edits than it does.
-        if self.pending == 0 {
+        let Some(Ordered { document, copies }) = self.pending.pop_front() else {
             return out;
-        }
-        self.pending -= 1;
-        let copying = self.copying.take();
+        };
+        let written = item.is_ok();
         match item {
             Ok(item) => {
+                self.saved = Some(item.meta.document.clone());
                 self.item = item;
-                if let Some(document) = copying {
+                if copies {
                     self.copied = document;
                     if !self.closing {
                         self.say("Copied", &mut out);
@@ -737,16 +759,31 @@ impl Editor {
                 }
             }
             Err(why) => {
-                self.refused = self.saved.take();
-                out.extend(self.stay());
+                self.saved = None;
+                // Else what was ordered later decides.
+                if self.pending.is_empty() {
+                    self.refused = Some(document);
+                    out.extend(self.stay());
+                }
+                self.failed = Some(why);
                 self.title.tell(Some(Status::Failed(why)), &mut out);
             }
         }
         self.start_drag(&mut out);
-        self.show_title(&mut out);
-        if self.closing && self.pending == 0 {
+        if self.closing && self.pending.is_empty() {
             out.push(Effect::Close);
+            return out;
         }
+        if written
+            && let Some(why) = self.failed.take()
+            && self.title.status() == Some(&Status::Failed(why))
+        {
+            self.title.tell(None, &mut out);
+        }
+        self.title.keep(self.is_on_disk(), written, &mut out);
+        self.show_title(&mut out);
+        self.plan_store(&mut out);
+        self.arm(&mut out);
         out
     }
 
@@ -774,7 +811,9 @@ impl Editor {
     }
 
     pub fn stay(&mut self) -> Vec<Effect<Command>> {
-        self.copying = None;
+        self.pending
+            .iter_mut()
+            .for_each(|order| order.copies = false);
         let closing = std::mem::take(&mut self.closing);
         let shown = closing.then_some(Effect::Command(Command::Hide(false)));
         shown.into_iter().collect()
@@ -804,7 +843,64 @@ impl Editor {
     }
 
     fn is_kept(&self) -> bool {
-        self.pending == 0 && self.saved.as_ref() == Some(self.session.annotator.document())
+        self.pending.is_empty() && self.saved.as_ref() == Some(self.session.annotator.document())
+    }
+
+    /// Also while an output of what is there already is made.
+    fn is_on_disk(&self) -> bool {
+        let document = self.session.annotator.document();
+        let mut ordered = self.pending.iter().map(|order| &order.document);
+        self.saved.as_ref() == Some(document) && ordered.all(|ordered| ordered == document)
+    }
+
+    /// What the history has once all is answered.
+    fn ordered(&self) -> Option<&Document> {
+        let last = self.pending.back().map(|order| &order.document);
+        last.or(self.saved.as_ref())
+    }
+
+    fn order(
+        &mut self,
+        document: Document,
+        output: Option<Output>,
+        out: &mut Vec<Effect<Command>>,
+    ) {
+        self.waiting = None;
+        self.pending.push_back(Ordered {
+            document: document.clone(),
+            copies: output.is_some_and(Output::copies),
+        });
+        out.push(Effect::Command(Command::Store { document, output }));
+    }
+
+    fn plan_store(&mut self, out: &mut Vec<Effect<Command>>) {
+        let finished = self.session.annotator.finished();
+        self.refused.take_if(|refused| refused != finished);
+        if self.refused.is_some() || self.ordered() == Some(finished) || self.title.is_deleting() {
+            self.waiting = None;
+            return;
+        }
+        let waiting = self.waiting.as_ref();
+        if waiting.is_some_and(|waiting| waiting.document == *finished) {
+            return;
+        }
+        let now = Instant::now();
+        let by = waiting.map_or(now + STORE_WITHIN, |waiting| waiting.by);
+        self.waiting = Some(Waiting {
+            document: finished.clone(),
+            at: by.min(now + STORE_AFTER),
+            by,
+        });
+        self.arm(out);
+    }
+
+    fn store_waiting(&mut self, now: Instant, out: &mut Vec<Effect<Command>>) {
+        if !self.pending.is_empty() {
+            return;
+        }
+        if let Some(Waiting { document, .. }) = self.waiting.take_if(|waiting| waiting.at <= now) {
+            self.order(document, None, out);
+        }
     }
 
     pub fn save(&mut self, text: &dyn TextMeasure) -> Vec<Effect<Command>> {
@@ -851,11 +947,8 @@ impl Editor {
     fn keep(&mut self, output: Option<Output>, out: &mut Vec<Effect<Command>>) {
         self.notice_edit(out);
         let document = self.session.annotator.document();
-        if output.is_some() || self.saved.as_ref() != Some(document) {
-            let document = document.clone();
-            self.saved = Some(document.clone());
-            self.pending += 1;
-            out.push(Effect::Command(Command::Store { document, output }));
+        if output.is_some() || self.ordered() != Some(document) {
+            self.order(document.clone(), output, out);
         }
     }
 
@@ -969,6 +1062,7 @@ impl Editor {
         self.notice_edit(out);
         self.session.show(Dock::Bottom, true, text, out);
         self.show_title(out);
+        self.plan_store(out);
     }
 
     fn show_title(&mut self, out: &mut Vec<Effect<Command>>) {
@@ -976,6 +1070,7 @@ impl Editor {
         let (undo, redo) = (annotator.can_undo(), annotator.can_redo());
         let uncopied = *annotator.document() != self.copied;
         self.title.show(undo, redo, uncopied, out);
+        self.title.keep(self.is_on_disk(), false, out);
     }
 
     #[cfg(test)]
@@ -991,9 +1086,9 @@ impl Editor {
 
     /// After `Command::Delete`: what waits here is stored again.
     pub fn stays(&mut self, failed: Option<&'static str>) -> Vec<Effect<Command>> {
-        self.refused = None;
         let mut out = Vec::new();
         self.title.stays(failed, &mut out);
+        self.plan_store(&mut out);
         out
     }
 
@@ -1162,7 +1257,8 @@ impl Editor {
         text: &dyn TextMeasure,
         out: &mut Vec<Effect<Command>>,
     ) -> Option<Ask> {
-        if self.pan(event, text, out) {
+        let timed = matches!(event, Event::Wake | Event::Frame(_));
+        if !timed && self.pan(event, text, out) {
             return None;
         }
         match *event {
@@ -1238,8 +1334,6 @@ impl Editor {
             Event::PointerUp { .. } => match self.title.event(event, out) {
                 Some(Clicked::Action(id)) => return self.session.perform(id, text, out),
                 Some(Clicked::Delete) => {
-                    // What waits here is not stored for that, when a question takes the keyboard.
-                    self.refused = Some(self.session.annotator.document().clone());
                     out.push(Effect::Command(Command::Delete));
                 }
                 Some(Clicked::Show(file)) => out.push(Effect::Command(Command::Reveal(file))),
@@ -1265,6 +1359,7 @@ impl Editor {
                 {
                     self.title.tell(None, out);
                 }
+                self.store_waiting(now, out);
                 self.arm(out);
                 return None;
             }
@@ -1276,9 +1371,8 @@ impl Editor {
         }
         let ask = self.session.event(event, text, out);
         self.session.annotator.fit_canvas(text);
-        if matches!(event, Event::Focus(false))
-            && self.refused.as_ref() != Some(self.session.annotator.document())
-        {
+        // What waits is not stored for a deletion, whose question takes the keyboard.
+        if matches!(event, Event::Focus(false)) && !self.title.is_deleting() {
             self.keep(None, out);
         }
         ask
@@ -1292,7 +1386,7 @@ impl Surface for Editor {
     /// item. Hidden meanwhile, it comes back when the edits are not kept.
     fn close(&mut self, text: &dyn TextMeasure) -> Vec<Effect<Command>> {
         let mut out = self.save(text);
-        self.closing = self.pending > 0;
+        self.closing = !self.pending.is_empty();
         out.push(if self.closing {
             Effect::Command(Command::Leave)
         } else {
@@ -1381,9 +1475,6 @@ impl Surface for Editor {
                         out.push(Effect::Command(Command::Reconnect(*receipt)));
                     }
                     _ => self.keep(Some(output), &mut out),
-                }
-                if output.copies() {
-                    self.copying = Some(self.session.annotator.document().clone());
                 }
                 if close {
                     // With the keyboard until the copy is there: a paste before it finds nothing.

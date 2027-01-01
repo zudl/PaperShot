@@ -28,9 +28,17 @@ pub struct Meta {
     /// Epoch ms. Of a download: when it came here. Kept only as the name of the folder.
     #[serde(skip)]
     pub created_at: u64,
-    /// Of a download: when the server got it.
+    /// Of a download: the date of creation it came with. Older versions know only when the server
+    /// got it, hence the key.
+    #[serde(
+        rename = "uploadedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub captured_at: Option<u64>,
+    /// The last edit, of a download until then the one on the server. Older versions drop it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uploaded_at: Option<u64>,
+    pub updated_at: Option<u64>,
     /// Of the capture before edits.
     pub size: PixelSize,
     #[serde(default)]
@@ -54,7 +62,8 @@ impl Meta {
         Self {
             format: FORMAT,
             created_at,
-            uploaded_at: None,
+            captured_at: None,
+            updated_at: None,
             size,
             document: Document::default(),
             rev: 0,
@@ -88,7 +97,8 @@ impl Meta {
         let trim = value.get("trim").filter(|trim| !trim.is_null());
         Self {
             format: FORMAT + 1,
-            uploaded_at: field(value, "uploadedAt"),
+            captured_at: field(value, "uploadedAt"),
+            updated_at: field(value, "updatedAt"),
             rev: field(value, "rev").unwrap_or_default(),
             output_rev: field(value, "outputRev").unwrap_or_default(),
             uploads: uploads
@@ -99,6 +109,11 @@ impl Meta {
             keep: field(value, "keep").unwrap_or_default(),
             ..Self::new(0, field(value, "size").unwrap_or_default())
         }
+    }
+
+    /// The earliest date known.
+    pub fn captured(&self) -> u64 {
+        self.captured_at.unwrap_or(self.created_at)
     }
 
     pub fn is_newer(&self) -> bool {
@@ -144,6 +159,19 @@ pub struct Item {
 }
 
 impl Item {
+    /// The last edit, never an upload; without one the creation.
+    pub fn updated(&self) -> u64 {
+        // Edited by a version that did not store when.
+        let written = || {
+            let file = fs::metadata(&self.output).ok()?;
+            let at = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+            Some(at.as_millis() as u64)
+        };
+        let edited = || (self.meta.rev > 0).then(written).flatten();
+        let updated = self.meta.updated_at.or_else(edited);
+        updated.unwrap_or_else(|| self.meta.captured())
+    }
+
     pub(crate) fn directory(&self) -> Option<&Path> {
         let parent = self.output.parent()?;
         if self.meta.trim.is_some() {
@@ -231,11 +259,12 @@ impl Item {
 
     /// The document goes first: from then on a start renders the output again, so a redaction is
     /// never lost while the old output stays.
-    fn replace(&mut self, document: Document, contents: &[u8]) -> io::Result<()> {
+    fn replace(&mut self, document: Document, contents: &[u8], at: u64) -> io::Result<()> {
         let path = self.output.with_file_name(META);
         let mut meta = Meta {
             document,
             rev: self.meta.rev + 1,
+            updated_at: Some(at),
             ..self.meta.clone()
         };
         meta.save(&path)?;
@@ -521,7 +550,8 @@ impl History {
         let dir = self.root.join(created_at.to_string());
         let output = dir.join(name);
         let meta = Meta {
-            uploaded_at: Some(row.created_at),
+            captured_at: Some(row.captured()),
+            updated_at: Some(row.updated()),
             uploads: link.into_iter().collect(),
             ..Meta::new(created_at, size)
         };
@@ -634,7 +664,7 @@ impl History {
             output: dir.join(name),
             meta: Meta::new(created_at, size),
         };
-        item.replace(document, contents)?;
+        item.replace(document, contents, created_at)?;
         self.items.push(item);
         Ok(())
     }
@@ -659,7 +689,7 @@ impl History {
         if !original.exists() {
             write_atomic(&original, &fs::read(&item.output)?)?;
         }
-        item.replace(document, contents)?;
+        item.replace(document, contents, now())?;
         Ok(item)
     }
 
@@ -698,6 +728,7 @@ impl History {
         meta.rev += 1;
         meta.output_rev = meta.rev;
         meta.trim = range;
+        meta.updated_at = Some(now());
         let dir = original.with_file_name(meta.rev.to_string());
         // An interrupted export may have used this revision before metadata selected it.
         match fs::remove_dir_all(&dir) {
@@ -1507,6 +1538,8 @@ mod tests {
             size_bytes: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(bytes)),
             created_at: 1,
+            captured_at: None,
+            updated_at: None,
             expires_at: *expires_at,
         };
         List {

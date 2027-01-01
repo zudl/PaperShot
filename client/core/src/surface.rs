@@ -125,7 +125,7 @@ pub struct Menu {
     pub at: Point,
     /// A tab comes before a shortcut.
     pub items: Vec<String>,
-    pub checked: Option<usize>,
+    pub checked: Vec<usize>,
     /// The items that have a line above them.
     pub lines: Vec<usize>,
 }

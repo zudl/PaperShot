@@ -3,30 +3,50 @@
 {% block title %}Library · {{ name }}{% endblock %}
 {% block body %}
 {% include "header.html" %}
-<main class="library">
+<main class="library" data-version="{{ version }}">
+  <div class="tools">
+    {% if space.used > 0 || space.limit.is_some() %}
+    <div class="space{% if space.is_full() %} full{% else if space.is_near() %} near{% endif %}">
+      {% call space_bar::bar(space) %}{% endcall %}
+      <p>{% if space.is_full() %}<b>{{ space.text() }}: storage full.</b> New uploads are blocked. Delete files to free space, or ask an administrator for more.{% else %}{{ space.text() }}{% if space.limit.is_none() %} used{% endif %}{% endif %}</p>
+    </div>
+    {% endif %}
+    {% if !filters.is_empty() %}
+    <div class="filter">
+      <button popovertarget="filter">{% for (title, _, chosen) in filters %}{% if *chosen %}{% if loop.first %}Filter{% else %}{{ title }}{% endif %}{% endif %}{% endfor %}</button>
+      <nav popover id="filter" aria-label="Filter">
+        {% for (title, address, chosen) in filters %}
+        <a href="{{ address }}"{% if *chosen %} aria-current="true"{% endif %}>{{ title }}</a>
+        {% endfor %}
+        <hr>
+        {% for (title, address, chosen) in orders %}
+        <a href="{{ address }}"{% if *chosen %} aria-current="true"{% endif %}>{{ title }}</a>
+        {% endfor %}
+      </nav>
+    </div>
+    {% endif %}
+  </div>
+
   {% if items.is_empty() %}
   <div class="empty">
-    <h1>{% if !paged %}Nothing here yet{% else %}No files here{% endif %}</h1>
+    <h1>{{ nothing }}</h1>
     {% if newcomer %}
     <p>Screenshots and recordings you upload from the app appear here.</p>
     <p class="get-app"><a class="button" href="/devices">Get the App</a></p>
     <p>macOS, Windows, Linux</p>
-    {% else if !paged %}
+    {% else if filters.is_empty() && !paged %}
     <p>Take a screenshot in the app and click Upload — it will appear here.</p>
     {% endif %}
   </div>
   {% endif %}
 
-  {% if space.used > 0 || space.limit.is_some() %}
-  <div class="space{% if space.is_full() %} full{% endif %}">
-    <p>{% if space.is_full() %}<b>{{ space.text() }}: storage full.</b> New uploads are blocked. Delete files to free space, or ask an administrator for more.{% else %}{{ space.text() }}{% if space.limit.is_none() %} used{% endif %}{% endif %}</p>
-    {% if space.is_near() %}{% call space_bar::bar(space) %}{% endcall %}{% endif %}
-  </div>
+  {% if let Some(heading) = self.heading() && !items.is_empty() %}
+  <h2 class="order">{{ heading }} <a class="button quiet" href="{{ newest_first }}" aria-label="Newest first" title="Newest first  Esc">✕</a></h2>
   {% endif %}
 
   <ul class="grid">
     {% for (item, poster) in items %}
-    <li class="card">
+    <li class="card" data-rank="{{ order.rank(item) }}">
       <a class="picture" href="/m/{{ item.public_id }}" title="{{ item.file_name }}">
         {% if *poster %}
         <img src="/f/{{ item.public_id }}/poster" alt="" loading="lazy" decoding="async">
@@ -35,11 +55,11 @@
         {% else %}
         <img src="/f/{{ item.public_id }}" alt="" loading="lazy" decoding="async">
         {% endif %}
-        {% if item.content_type != "image/png" %}<span class="kind">{% if item.content_type == "image/gif" %}GIF{% else %}Video{% endif %}</span>{% endif %}
+        {% if item.content_type == "video/mp4" %}<span class="play" role="img" aria-label="Video"></span>{% else if item.content_type == "image/gif" %}<span class="kind">GIF</span>{% endif %}
       </a>
       <input type="checkbox" form="delete" name="id" value="{{ item.public_id }}" autocomplete="off" aria-label="Select {{ item.file_name }}">
       <div class="caption">
-        <span title="{{ item.file_name }}">{{ self::moment(item.created_at, "time")|safe }} <span>· {{ crate::admin::size(item.size_bytes) }}</span></span>
+        <span title="{{ item.file_name }}">{% match order %}{% when Order::Largest %}<b>{{ crate::admin::size(item.size_bytes) }}</b> <span>· {{ self::moment(item.captured_at, "day")|safe }}</span>{% when Order::Updated %}{{ self::recent(item.uploaded_at)|safe }} <span>· {{ crate::admin::size(item.size_bytes) }}</span>{% when _ %}{{ self::moment(item.captured_at, "time")|safe }} <span>· {{ crate::admin::size(item.size_bytes) }}</span>{% endmatch %}</span>
         <button class="quiet{% if item.soon(now) %} soon{% endif %}" popovertarget="expiry-{{ item.public_id }}">{{ self::until(item.expires_at)|safe }}</button>
         <button class="quiet" data-copy="{{ base_url }}/m/{{ item.public_id }}">Copy Link</button>
       </div>
@@ -59,7 +79,7 @@
   </ul>
 
   {% if let Some(older) = older %}
-  <p class="more"><a class="button" href="{{ older }}">Older</a></p>
+  <p class="more"><a class="button" href="{{ older }}">{% match order %}{% when Order::Largest %}Smaller{% when _ %}Older{% endmatch %}</a></p>
   {% endif %}
 
   <div class="bar selection" hidden>
@@ -79,4 +99,16 @@
     </div>
   </form>
 </main>
+
+<dialog class="viewer" aria-labelledby="viewed">
+  <header class="bar">
+    <a class="button mark" href="/library" data-back>Library</a>
+    <h1 id="viewed"></h1>
+    <span class="who"></span>
+    <button type="button" data-copy>Copy Link</button>
+    <a class="button" data-download>Download</a>
+    {% include "theme.html" %}
+  </header>
+  <figure></figure>
+</dialog>
 {% endblock %}

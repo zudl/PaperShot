@@ -544,6 +544,18 @@ impl Trim {
         !self.saving() && self.saved == self.trim()
     }
 
+    /// What was ordered last, else what is there.
+    fn ordered(&self) -> Option<Range> {
+        let last = self.queue.back().or(self.busy.as_ref());
+        last.map_or(self.saved, |(range, _)| *range)
+    }
+
+    fn is_on_disk(&self) -> bool {
+        let trim = self.trim();
+        let mut ordered = self.busy.iter().chain(&self.queue);
+        self.saved == trim && ordered.all(|(range, _)| *range == trim)
+    }
+
     /// The answer to `Command::Store`: the item, or nothing when the cut was not kept.
     pub fn stored(&mut self, item: Result<Item, &'static str>) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
@@ -553,6 +565,7 @@ impl Trim {
         if self.title.status() == Some(&SAVING) {
             self.title.tell(None, &mut out);
         }
+        let written = item.is_ok();
         match item {
             Ok(item) => {
                 self.bytes = bytes(&item);
@@ -574,6 +587,7 @@ impl Trim {
         }
         self.store_next(&mut out);
         self.start_drag(&mut out);
+        self.title.keep(self.is_on_disk(), written, &mut out);
         self.show_title(&mut out);
         if self.closing && !self.saving() {
             out.push(Effect::Close);
@@ -623,8 +637,7 @@ impl Trim {
 
     fn store(&mut self, output: Option<Output>, out: &mut Vec<Effect<Command>>) {
         let range = self.trim();
-        let last = self.queue.back().or(self.busy.as_ref());
-        if output.is_some() || last.map_or(self.saved, |(range, _)| *range) != range {
+        if output.is_some() || self.ordered() != range {
             self.queue.push_back((range, output));
             self.store_next(out);
         }
@@ -686,6 +699,7 @@ impl Trim {
         let (undo, redo) = (!self.undo.is_empty(), !self.redo.is_empty());
         let uncopied = self.trim() != self.copied;
         self.title.show(undo, redo, uncopied, out);
+        self.title.keep(self.is_on_disk(), false, out);
         let free = !self.saving() && !self.exporting;
         self.title.may_delete(free, out);
     }

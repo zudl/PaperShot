@@ -43,6 +43,9 @@ fn entry(key: Key, linked: bool) -> Entry {
         at: 1,
         day: "Today".into(),
         time: "14:05".into(),
+        date: String::new(),
+        updated: 1,
+        updated_date: String::new(),
         kind: Kind::Screenshot,
         bytes: 1,
         undo: 0,
@@ -50,6 +53,7 @@ fn entry(key: Key, linked: bool) -> Entry {
         link: linked.then(|| (link("current1"), String::new())),
         older: Vec::new(),
         ended: false,
+        linked,
         kept: false,
         safe: false,
         same: false,
@@ -506,7 +510,7 @@ fn a_click_on_the_bookmark_keeps_and_neither_selects_nor_drags() {
         _ => None,
     });
     let asked = asked.unwrap();
-    assert_eq!(asked.checked, None);
+    assert!(asked.checked.is_empty());
     let keep = asked
         .items
         .iter()
@@ -725,4 +729,27 @@ fn a_look_says_what_it_could_not_load_and_offers_only_what_can_be_done() {
     let offline = button(&mut grid);
     assert_eq!(offline.0, online.0);
     assert_ne!(offline.1, online.1, "grey");
+}
+
+#[test]
+fn a_list_without_the_newer_dates_is_read_and_shown_by_the_date_of_the_upload() {
+    let folder = tempfile::tempdir().unwrap();
+    let old = r#"{"accountId":"a","serverKey":"s","readAt":9,"serverNow":9,
+        "space":{"usedBytes":2,"limitBytes":null},"rows":[{"publicId":"first123",
+        "url":"https://example.test/m/first123","fileName":"a.png","contentType":"image/png",
+        "sizeBytes":2,"sha256":"","createdAt":5,"expiresAt":90}]}"#;
+    fs::write(folder.path().join("list.json"), old).unwrap();
+    let list = List::load(folder.path());
+    let history = History::open(
+        folder.path().join("history"),
+        9,
+        30,
+        |_| Ok(()),
+        |_, _| Ok(Vec::new()),
+        |_| Ok(PixelSize::default()),
+    );
+    let day = |_| (String::new(), String::new());
+    let all = entries(&history.unwrap(), &list, 9, day, |_| String::new());
+    let dates: Vec<_> = all.iter().map(|one| (one.at, one.updated)).collect();
+    assert_eq!(dates, [(5, 5)]);
 }

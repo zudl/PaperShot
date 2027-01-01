@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::thread;
 
@@ -57,6 +58,12 @@ pub struct Entry {
     pub at: u64,
     pub day: String,
     pub time: String,
+    /// `at` in few letters.
+    pub date: String,
+    /// Epoch ms: the last edit, of what is only on the server its last upload.
+    pub updated: u64,
+    /// That day in few letters, today the time.
+    pub updated_date: String,
     pub kind: Kind,
     /// Of what is shown.
     pub bytes: u64,
@@ -70,6 +77,8 @@ pub struct Entry {
     pub older: Vec<Upload>,
     /// It had a link that is past its date.
     pub ended: bool,
+    /// It has links, also ended ones and those of other accounts.
+    pub linked: bool,
     pub kept: bool,
     /// The server had the same when the list was read, for longer than a week. It is asked again
     /// before anything is erased.
@@ -146,6 +155,10 @@ pub fn entries(
         let (day, time) = date(at);
         (name(day), time)
     };
+    let recent = |at| match date(at) {
+        (day, time) if day == "Today" => time,
+        _ => short(at),
+    };
     let size = |file: &Path| fs::metadata(file).map_or(0, |file| file.len());
     let mut known = HashSet::new();
     let (rows, online) = (list.by_id(), list.time(now));
@@ -161,7 +174,7 @@ pub fn entries(
             let link = own().rev().filter(is_live).find(is_current);
             let written = item.meta.rev == item.meta.output_rev;
             let source = item.source();
-            let at = item.meta.uploaded_at.unwrap_or(item.meta.created_at);
+            let (at, updated) = (item.meta.captured(), item.updated());
             let (day, time) = date(at);
             let listed =
                 |link: &Upload| list.owns(link) && rows.contains_key(link.public_id.as_str());
@@ -173,6 +186,9 @@ pub fn entries(
                 at,
                 day,
                 time,
+                date: short(at),
+                updated,
+                updated_date: recent(updated),
                 kind: kind_of(item.output.extension().and_then(|kind| kind.to_str())),
                 bytes: size(&item.output),
                 undo: if source == item.output {
@@ -186,6 +202,7 @@ pub fn entries(
                     .filter(|one| link.is_none_or(|link| link.public_id != one.public_id))
                     .cloned()
                     .collect(),
+                linked: !item.meta.uploads.is_empty(),
                 ended: link.is_none() && own().any(|link| is_current(&link)),
                 link: link.map(|link| (link.clone(), short(link.expires_at))),
                 kept: item.meta.keep,
@@ -196,13 +213,17 @@ pub fn entries(
         .collect();
     let elsewhere = |row: &&Row| row.expires_at > online && !known.contains(row.public_id.as_str());
     entries.extend(list.rows.iter().filter(elsewhere).map(|row| {
-        let (day, time) = date(row.created_at);
+        let (at, updated) = (row.captured(), row.updated());
+        let (day, time) = date(at);
         Entry {
             key: Key::Cloud(row.public_id.clone()),
             output: 0,
-            at: row.created_at,
+            at,
             day,
             time,
+            date: short(at),
+            updated,
+            updated_date: recent(updated),
             kind: kind_of(row.extension()),
             bytes: row.size_bytes,
             undo: 0,
@@ -210,6 +231,7 @@ pub fn entries(
             link: Some((list.link(row, 0), short(row.expires_at))),
             older: Vec::new(),
             ended: false,
+            linked: false,
             kept: false,
             safe: false,
             same: false,
@@ -217,7 +239,7 @@ pub fn entries(
             ends: ends(row.expires_at),
         }
     }));
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+    entries.sort_by(|a, b| (b.at, &a.key).cmp(&(a.at, &b.key)));
     entries
 }
 
@@ -356,6 +378,14 @@ struct Loss {
     elsewhere: usize,
 }
 
+impl Loss {
+    /// `count`: of captures here.
+    fn asks(&self, count: usize) -> bool {
+        let loses = self.linked > 0 || self.edits || self.upload || self.trim;
+        count != 1 || self.elsewhere > 0 || loses
+    }
+}
+
 #[derive(Default)]
 struct Links {
     /// Whose links can be deleted from here; `None`: there are none.
@@ -383,8 +413,7 @@ fn deletion(platform: Platform, count: usize, loss: &Loss, asks: bool) -> Option
             careful: true,
         });
     }
-    let asks = asks || loss.linked > 0 || loss.edits || loss.upload || loss.trim || more > 0;
-    if count == 1 && !asks {
+    if !asks && !loss.asks(count) {
         return None;
     }
     let bin = platform.bin();
@@ -518,10 +547,12 @@ impl<S: Shell> Captures<S> {
             || {
                 S::with(|captures| {
                     captures.library.take();
+                    captures.look_away();
                 });
             },
         );
         self.library.replace(library);
+        self.show_open();
         self.look_at_folder(true);
         self.show_cloud();
         self.look_at_cloud();
@@ -562,6 +593,14 @@ impl<S: Shell> Captures<S> {
     pub(crate) fn tell_library(&self, done: Done) {
         if let Some(library) = self.library() {
             library.update(|library| library.done(done));
+        }
+    }
+
+    pub(crate) fn show_open(&self) {
+        if let Some(library) = self.library() {
+            let open = self.editors.items().into_iter();
+            let open = open.chain(self.trimmers.items()).collect();
+            library.update(|library| library.opened(open));
         }
     }
 
@@ -628,6 +667,7 @@ impl<S: Shell> Captures<S> {
             Command::Open(id) => self.open_editor(Some(id)),
             Command::Browse(url) => self.open_link(&url),
             Command::Look(id, size) => self.look(id, size),
+            Command::LookAway => self.look_away(),
             Command::Upload(revisions) => self.upload_all(revisions),
             Command::Download(ids) => self.download(&ids),
             Command::Cancel(keys) => {
@@ -702,15 +742,20 @@ impl<S: Shell> Captures<S> {
                 },
             ),
             Command::Delete(ids, rows) => self.ask_about(ids, rows),
-            Command::DeleteLinks { links, older } => {
+            Command::DeleteLinks { links, older, stay } => {
                 self.shell
-                    .present(move |captures| captures.ask_to_delete_links(links, older));
+                    .present(move |captures| captures.ask_to_delete_links(links, older, stay));
             }
             Command::Thumbnails(..) => unreachable!("sent to the thread"),
         }
     }
 
-    /// First what is here of it, then the picture itself; a video stays at its first one.
+    fn look_away(&self) {
+        self.look.take().store(true, Ordering::Relaxed);
+    }
+
+    /// First what is here of it, then the picture itself. Of a video its first one is enough, and
+    /// the file is read only when the server has none.
     fn look(&self, id: String, size: PixelSize) {
         let list = self.list();
         let row = list.rows.iter().find(|row| row.public_id == id).cloned();
@@ -719,30 +764,37 @@ impl<S: Shell> Captures<S> {
         };
         let client = self.uploads.borrow().credentials().map(Client::new);
         let system = self.shell.clone();
+        self.look_away();
+        let stop = self.look.borrow().clone();
         thread::spawn(move || {
             let show = |image: Option<Image>, seen| {
-                let id = row.public_id.clone();
+                let (id, stop) = (row.public_id.clone(), stop.clone());
                 system.post(move || {
                     S::with(|captures| {
-                        if let Some(library) = captures.library() {
+                        let open = !stop.load(Ordering::Relaxed);
+                        if let Some(library) = captures.library().filter(|_| open) {
                             library.update(|library| library.looked(&id, image, seen));
                         }
                     });
                 });
             };
-            let whole = row.extension() != Some("mp4");
+            let video = row.extension() == Some("mp4");
             let first = small::<S>(&folder, &row.public_id, client.as_ref(), size).image;
-            let seen = match &first {
-                _ if whole => Seen::Loading,
-                Some(_) => Seen::Whole,
-                None => Seen::Failed,
-            };
-            show(first, seen);
-            let (Some(client), Some(kind)) = (client.filter(|_| whole), row.extension()) else {
+            let done = video && first.is_some();
+            show(first, if done { Seen::Whole } else { Seen::Loading });
+            let (Some(client), Some(kind)) = (client.filter(|_| !done), row.extension()) else {
                 return;
             };
-            let file = folder.join(format!("{}-look.{kind}", row.public_id));
-            let got = fetch(&client, &row, &file, &Default::default(), |_| {});
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            // Opened again, it is read again while the first reading still ends.
+            let file = folder.join(format!("{}-{}-look.{kind}", row.public_id, now()));
+            let got = fetch(&client, &row, &file, &stop, |_| {});
+            if stop.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(file);
+                return;
+            }
             if got.is_err() {
                 // Is the server still there?
                 system.post(|| {
@@ -750,12 +802,15 @@ impl<S: Shell> Captures<S> {
                 });
             }
             let image = got.ok().and_then(|()| S::thumbnail(&file, size).image);
+            let _ = fs::remove_file(file);
+            if let Some(jpeg) = image.as_ref().filter(|_| video).and_then(S::jpeg) {
+                let _ = write_atomic(&folder.join(format!("{}.jpg", row.public_id)), &jpeg);
+            }
             let seen = match &image {
                 Some(_) => Seen::Whole,
                 None => Seen::Failed,
             };
             show(image, seen);
-            let _ = fs::remove_file(file);
         });
     }
 
@@ -936,8 +991,8 @@ impl<S: Shell> Captures<S> {
         }
     }
 
-    /// `older`: only those of earlier versions.
-    fn ask_to_delete_links(&self, links: Vec<Upload>, older: bool) {
+    /// `older`: only those of earlier versions. `stay`: current ones of the same captures.
+    fn ask_to_delete_links(&self, links: Vec<Upload>, older: bool, stay: usize) {
         let one = links.len() == 1;
         let title = match (older, one) {
             (true, true) => "Delete this older link?".into(),
@@ -950,10 +1005,10 @@ impl<S: Shell> Captures<S> {
         } else {
             "The links stop working permanently."
         });
-        details.push_str(if older {
-            " The current link stays."
-        } else {
-            " Local copies stay."
+        details.push_str(match stay {
+            0 => " Local copies stay.",
+            1 => " The current link stays.",
+            _ => " The current links stay.",
         });
         let asked = self.shell.ask(&Question {
             title,
@@ -1043,7 +1098,7 @@ impl<S: Shell> Captures<S> {
             match self.place(id) {
                 Some(place) if by == By::Library => place.close(),
                 // It comes back when the Trash refuses.
-                Some(place) => place.leave(),
+                Some(place) => self.shell.step_aside(&place),
                 None => {}
             }
         }
@@ -1130,6 +1185,7 @@ pub enum Command {
     Open(u64),
     Browse(String),
     Look(String, PixelSize),
+    LookAway,
     Copy(Vec<Revision>),
     Save(Vec<Revision>),
     /// The revision: of a capture here.
@@ -1147,6 +1203,7 @@ pub enum Command {
     DeleteLinks {
         links: Vec<Upload>,
         older: bool,
+        stay: usize,
     },
     Thumbnails(PixelSize, Vec<(Picture, Option<PathBuf>)>),
 }

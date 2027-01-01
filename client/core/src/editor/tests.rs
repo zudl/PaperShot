@@ -66,17 +66,18 @@ impl Test {
     }
 
     /// The timer after some seconds.
-    fn pass(&mut self, seconds: u64) {
+    fn pass(&mut self, seconds: u64) -> Vec<Effect<Command>> {
         let editor = &mut self.0;
         let all = [
             &mut editor.zoom_until,
             &mut editor.strip_until,
             &mut editor.said_until,
         ];
-        for until in all.into_iter().flatten() {
+        let waiting = editor.waiting.as_mut().map(|waiting| &mut waiting.at);
+        for until in all.into_iter().flatten().chain(waiting) {
             *until -= Duration::from_secs(seconds);
         }
-        self.send(Event::Wake);
+        self.send(Event::Wake)
     }
 
     fn press(&mut self, at: Point) -> Vec<Effect<Command>> {
@@ -155,6 +156,12 @@ impl Test {
         self.0.stored(Ok(item))
     }
 
+    fn store(&mut self, document: &Document) -> Vec<Effect<Command>> {
+        let mut item = self.1.clone();
+        item.meta.document = document.clone();
+        self.0.stored(Ok(item))
+    }
+
     fn document(&self) -> &Document {
         self.0.session.annotator.document()
     }
@@ -180,6 +187,132 @@ fn a_redaction_invalidates_an_earlier_upload_before_the_editor_saves() {
     assert!(changed.contains(&Effect::Command(Command::Edited)));
     assert_eq!(stored(&changed), None);
     assert!(!test.0.shows(&original));
+}
+
+#[test]
+fn edits_are_stored_by_themselves_and_shown_as_kept_only_after_the_answer() {
+    let wakes = |effects: &[Effect<Command>]| {
+        let wakes = |effect: &Effect<Command>| matches!(effect, Effect::WakeAfter(_));
+        effects.iter().any(wakes)
+    };
+    let mut test = Test::new();
+    assert!(test.0.title.is_kept());
+    assert!(!wakes(&test.pass(9)), "nothing waits");
+    test.draw();
+    assert!(!test.0.title.is_kept());
+    assert_eq!(stored(&test.send(Event::Wake)), None, "too early");
+
+    // A text under way is neither stored nor ended.
+    test.key(Key::KeyT, NONE);
+    test.press(Point::new(500.0, 200.0));
+    test.release(Point::new(500.0, 200.0));
+    test.send(Event::Text("half".into()));
+    let shown = test.document().clone();
+    assert_eq!(shown.annotations.len(), 2);
+    assert_eq!(stored(&test.pass(1)), Some((1, None)));
+    assert_eq!(*test.document(), shown);
+
+    // Finished while that is written: one at a time.
+    test.key(Key::Escape, NONE);
+    assert_eq!(stored(&test.pass(9)), None);
+    let first = Document {
+        annotations: test.document().annotations[..1].to_vec(),
+        ..Document::default()
+    };
+    assert!(wakes(&test.store(&first)));
+    assert!(!test.0.title.is_kept());
+    assert_eq!(stored(&test.send(Event::Wake)), Some((2, None)));
+    assert!(!test.0.title.is_kept());
+    test.answer(2);
+    assert!(test.0.title.is_kept());
+    assert!(!wakes(&test.pass(9)), "nothing waits");
+
+    // Undone while it is written: that may still replace what is there.
+    let older = test.document().clone();
+    test.key(Key::KeyB, NONE);
+    test.draw();
+    let newer = test.document().clone();
+    test.pass(1);
+    test.key(Key::KeyZ, META);
+    test.send(Event::Focus(false));
+    assert!(!test.0.title.is_kept());
+    test.store(&newer);
+    assert!(!test.0.title.is_kept());
+    test.store(&older);
+    assert!(test.0.title.is_kept());
+}
+
+#[test]
+fn a_step_that_was_not_kept_is_stored_again_after_another_and_a_pan_holds_nothing_back() {
+    let redo = Modifiers {
+        shift: true,
+        ..META
+    };
+    let failed = Some(Status::Failed("Not saved"));
+    let mut test = Test::new();
+    test.draw();
+    assert_eq!(stored(&test.pass(1)), Some((1, None)));
+    test.0.stored(Err("Not saved"));
+    assert_eq!(stored(&test.pass(9)), None, "not by itself");
+    test.key(Key::KeyZ, META);
+    assert_eq!(stored(&test.pass(1)), Some((0, None)));
+    test.answer(1);
+    test.key(Key::KeyZ, redo);
+
+    test.0
+        .zoom_to(4.0, Point::new(400.0, 250.0), &mut Vec::new());
+    test.key(Key::Space, NONE);
+    test.press(Point::new(400.0, 250.0));
+    test.drag(Point::new(420.0, 260.0));
+    assert!(test.0.panned.is_some());
+    assert_eq!(stored(&test.pass(1)), Some((1, None)));
+    test.release(Point::new(420.0, 260.0));
+    test.send(Event::KeyUp {
+        key: Key::Space,
+        modifiers: NONE,
+    });
+
+    // The one before the copy fails: the copy has all of it, and says so.
+    let copied = test.key(Key::KeyC, META);
+    assert_eq!(stored(&copied), Some((1, Some(Output::Copy))));
+    test.0.stored(Err("Not saved"));
+    assert_eq!(test.0.title.status(), failed.as_ref());
+    test.answer(2);
+    assert!(!test.0.title.is_lit());
+    assert_ne!(test.0.title.status(), failed.as_ref());
+    assert!(test.0.title.is_kept());
+
+    // Focus loss tries again what failed, and its success takes the message away.
+    test.key(Key::KeyZ, META);
+    test.pass(1);
+    test.0.stored(Err("Not saved"));
+    assert_eq!(stored(&test.send(Event::Focus(false))), Some((0, None)));
+    test.answer(3);
+    assert_eq!(test.0.title.status(), None);
+}
+
+#[test]
+fn an_output_asked_for_while_older_edits_are_stored_has_the_last_redaction() {
+    let mut test = Test::new();
+    test.draw();
+    assert_eq!(stored(&test.pass(1)), Some((1, None)));
+    let older = test.document().clone();
+    test.key(Key::KeyB, NONE);
+    test.draw();
+    test.pull(ear::Command::Pressed);
+    test.pull(ear::Command::Pulled);
+    let copied = test.key(Key::KeyC, META);
+    assert_eq!(stored(&copied), Some((2, Some(Output::Copy))));
+
+    let drags = |effects: &[Effect<Command>]| {
+        let drags = |effect: &Effect<Command>| matches!(effect, Effect::Command(Command::Drag(_)));
+        effects.iter().any(drags)
+    };
+    assert!(!drags(&test.store(&older)));
+    assert!(test.0.title.is_lit(), "not copied yet");
+    assert!(!drags(&test.answer(2)));
+    assert!(drags(&test.answer(2)));
+    assert!(!test.0.title.is_lit());
 }
 
 #[test]

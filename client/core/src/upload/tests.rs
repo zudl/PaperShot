@@ -376,6 +376,7 @@ fn handle(server: &mut Server, method: &str, path: &str, body: &[u8]) -> Option<
         ("POST", "") => {
             let request: Value = serde_json::from_slice(body).unwrap();
             assert_eq!(request["expiresInDays"], 7);
+            assert_eq!(request["capturedAt"], 3);
             if server.full {
                 let (used, limit) = (900, 1000);
                 return Some((
@@ -456,6 +457,7 @@ fn target(output: &Path) -> Target {
 fn request(output: &Path) -> Order {
     Order::Upload(Request {
         target: target(output),
+        captured_at: 3,
         expires_in_days: Some(7),
     })
 }
@@ -959,6 +961,7 @@ fn a_real_server_takes_an_upload_in_several_chunks() {
     let order = || {
         Order::Upload(Request {
             target: target(&output),
+            captured_at: 3,
             expires_in_days: Some(7),
         })
     };

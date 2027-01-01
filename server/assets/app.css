@@ -54,14 +54,23 @@ button.danger { color: var(--danger); }
 .bar nav a[aria-current] { background: light-dark(rgb(0 0 0 / 8%), rgb(255 255 255 / 11%)); color: var(--text); }
 .who { flex: 1; min-width: 0; overflow: hidden; color: var(--muted); text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 
+.theme { flex: none; }
+.theme path { fill: none; stroke: currentcolor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.theme .sun { stroke: light-dark(transparent, currentcolor); }
+.theme .moon { stroke: light-dark(currentcolor, transparent); }
+
 .selection { position: fixed; inset: 0 0 auto; z-index: 3; display: none; gap: 8px; }
 main:has(.card > input:checked) .selection { display: flex; }
 .count { flex: 1; font-weight: 600; }
-@media (scripting: none) { [data-all] { display: none; } }
+@media (scripting: none) { [data-all], .theme { display: none; } }
 
+/* app.js holds the place itself: not every browser does. */
+html:has(.library) { overflow-anchor: none; }
 .library { max-width: 2200px; padding-top: 6px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); align-items: end; gap: 14px 16px; }
 .card { display: grid; grid-template-columns: minmax(0, 1fr); -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+@media (prefers-reduced-motion: no-preference) { .new { animation: arrive .35s ease-out; } }
+@keyframes arrive { from { opacity: 0; } }
 .day { grid-area: 1 / 1; padding: 16px 0 9px; font-size: 15px; white-space: nowrap; }
 .picture { position: relative; display: block; grid-area: 2 / 1; overflow: hidden; aspect-ratio: 16 / 10; border-radius: 10px; background: light-dark(#e7e7eb, #29292c); }
 .picture img, .picture video { display: block; width: 100%; height: 100%; object-fit: cover; object-position: left top; }
@@ -70,7 +79,8 @@ main:has(.card > input:checked) .selection { display: flex; }
 .card:has(> input:checked) .picture::after { border: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 20%, transparent); }
 .grid:has(input:checked) .card { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .kind { position: absolute; right: 8px; bottom: 8px; padding: 1px 7px; border-radius: 6px; background: rgb(0 0 0 / 68%); color: #fff; font-size: 12px; font-weight: 500; }
-.kind::before { content: ""; display: inline-block; width: 7px; height: 8px; margin-right: 5px; background: currentcolor; clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.play { position: absolute; inset: 0; width: 46px; height: 46px; margin: auto; border: 1.5px solid rgb(255 255 255 / 85%); border-radius: 50%; background: rgb(0 0 0 / 55%); }
+.play::before { content: ""; position: absolute; inset: 0 0 0 3px; width: 15px; height: 18px; margin: auto; background: #fff; clip-path: polygon(0 0, 100% 50%, 0 100%); }
 .card > input { z-index: 1; grid-area: 2 / 1; place-self: start; width: 18px; height: 18px; margin: 10px; scroll-margin: 90px 0 200px; accent-color: var(--accent); opacity: 0; cursor: pointer; }
 .card:hover > input, .card > input:checked, .card > input:focus-visible, .grid:has(input:checked) .card > input { opacity: 1; }
 .caption { display: flex; grid-area: 3 / 1; align-items: center; gap: 4px; min-height: 30px; padding-left: 2px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -82,12 +92,37 @@ main:has(.card > input:checked) .selection { display: flex; }
 .card:is(:hover, :has(:focus-visible)) .quiet, .caption .soon { opacity: 1; }
 .caption .soon { color: var(--danger); }
 .grid:has(input:checked) .quiet { opacity: 0; pointer-events: none; }
+/* Nor does it while the buttons are hidden. */
+@media (hover: hover) {
+  .card:not(:hover, :has(:focus-visible, .soon)) .caption > :first-child { overflow: visible; white-space: nowrap; }
+}
 @media (hover: none) {
   .card > input { width: 24px; height: 24px; opacity: 1; }
   .caption .quiet { opacity: 1; }
 }
-.space { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 4px 12px; min-height: 28px; font-variant-numeric: tabular-nums; }
-.space .share { margin: 0; }
+.tools { display: flex; align-items: center; gap: 4px 16px; min-height: 28px; }
+.filter { margin-left: auto; }
+.filter > button { width: 118px; }
+.filter > button::after { content: ""; flex: none; width: 5px; height: 5px; margin: -3px 0 0 8px; border: solid; border-width: 0 1.5px 1.5px 0; rotate: 45deg; }
+#filter { position: absolute; inset: auto; width: 160px; margin: 4px 0 0 -42px; padding: 5px; }
+@supports (position-area: bottom) {
+  .filter > button { anchor-name: --filter; }
+  #filter { position-anchor: --filter; position-area: bottom span-left; margin: 4px 0 0; }
+}
+#filter:popover-open { gap: 0; }
+#filter::backdrop { background: none; }
+#filter a { padding: 4px 8px 4px 26px; border-radius: 6px; text-decoration: none; }
+#filter a:hover { background: var(--hover); }
+#filter a[aria-current]::before { content: "✓"; float: left; margin-left: -18px; }
+#filter hr { margin: 5px 0; }
+.order { display: flex; align-items: center; gap: 2px; padding: 11px 0 4px; font-size: 15px; }
+.caption b { color: var(--text); font-weight: 500; }
+.space { display: flex; flex: 0 1 auto; align-items: center; gap: 8px; min-width: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+.space .share { flex: none; width: 64px; height: 4px; margin: 0; }
+.space .share rect { fill: var(--muted); }
+.space.near .share rect { fill: var(--notable); }
+.space.full .share rect { fill: var(--danger); }
+.space.near p { color: var(--notable); }
 .space.full p { color: var(--text); }
 .more { margin-top: 26px; text-align: center; }
 .empty { padding: 90px 20px; text-align: center; }
@@ -212,15 +247,20 @@ tbody tr + tr, thead + tbody tr { border-top: 1px solid var(--line); }
 .text { overflow-wrap: anywhere; }
 .settings td:first-child { width: 220px; color: var(--muted); }
 
+dialog.viewer { width: 100%; max-height: none; border: 0; background: var(--page); color: inherit; }
+dialog:not([open]) { display: none; }
+/* The same width without the scrollbar: in other columns the library would lose its place. */
+html:has(dialog[open]) { overflow: hidden; scrollbar-gutter: stable; }
 .viewer { display: flex; flex-direction: column; max-width: none; height: 100dvh; padding: 0; }
 .viewer h1 { flex: 1; overflow: hidden; margin: 0; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .viewer .who { flex: none; }
 .viewer .bar { gap: 10px; }
-.viewer figure { display: flex; flex: 1; min-height: 0; margin: 0; overflow: auto; }
+.viewer figure { position: relative; display: flex; flex: 1; min-height: 0; margin: 0; overflow: auto; }
 .viewer img { max-width: 100%; max-height: 100%; margin: auto; }
+.viewer .cover { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; cursor: auto; }
 /* The poster is smaller than the video: at their own sizes the page would jump. */
 .viewer video { width: 100%; height: 100%; margin: auto; object-fit: contain; }
-.viewer img { cursor: zoom-in; }
+.viewer [data-zoom] { cursor: zoom-in; }
 .viewer img.full { max-width: none; max-height: none; cursor: zoom-out; }
 
 @media (max-width: 600px) {
@@ -230,7 +270,7 @@ tbody tr + tr, thead + tbody tr { border-top: 1px solid var(--line); }
   .viewer h1 { flex-basis: 50%; }
   .viewer .who { visibility: visible; }
   main { padding: 12px 12px 32px; }
-  .library { padding-top: 0; }
+  .library { padding-top: 6px; }
   .devices { padding-top: 14px; }
   .get > li { grid-template-columns: minmax(0, 1fr); }
   .files > div { grid-template-columns: 1fr auto auto; text-align: left; }
@@ -239,8 +279,10 @@ tbody tr + tr, thead + tbody tr { border-top: 1px solid var(--line); }
   .get ol { padding-left: 22px; }
   .get details p, .command { margin-left: 0; }
   .grid { grid-template-columns: 1fr 1fr; gap: 8px 10px; }
+  #filter a { padding-block: 8px; }
   .caption { flex-wrap: wrap; gap: 0 4px; }
   .caption > :first-child { flex-basis: auto; }
+  .order ~ .grid .caption > :first-child { flex-basis: 50%; font-size: 12px; }
   .caption [popovertarget] { order: 1; min-height: 26px; margin-left: -6px; font-size: 12px; }
   button, .button { min-height: 34px; }
   .quiet, .button.quiet { min-height: 32px; }

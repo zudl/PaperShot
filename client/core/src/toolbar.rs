@@ -735,7 +735,7 @@ impl Toolbar {
                     out.push(Effect::Menu(Menu {
                         at: Point::new(rect.x, rect.bottom() + self.theme.px(4.0)),
                         items: choices.iter().map(|(_, title)| title.clone()).collect(),
-                        checked,
+                        checked: checked.into_iter().collect(),
                         lines: Vec::new(),
                     }));
                     self.menu = Some(choices);

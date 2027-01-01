@@ -28,4 +28,4 @@ Trim: Space plays, ←/→ step, Esc closes keeping the cut. Edit bindings inclu
 
 ## Library
 
-Click selects one, Shift extends from the last clicked, Cmd/Ctrl or the circle toggles; the bookmark protects. A drag from a circle ticks a run, from a ticked one unticks; from a card takes its file out, or all selected. Cmd/Ctrl+A: all shown. Arrows navigate, Enter, double-click open. Esc: sheet, selection, never the window.
+Click selects one, Shift extends from the last clicked, Cmd/Ctrl or the circle toggles; the bookmark protects. A drag from a circle ticks a run, from a ticked one unticks; from a card takes its file out, or all selected. Cmd/Ctrl+A: all shown. Arrows navigate, Enter, double-click open. Esc: sheet, selection, order, never the window.

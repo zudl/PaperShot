@@ -62,6 +62,8 @@ pub struct Target {
 
 pub struct Request {
     pub target: Target,
+    /// The earliest date known of it, epoch ms.
+    pub captured_at: u64,
     pub expires_in_days: Option<u16>,
 }
 
@@ -415,7 +417,7 @@ where
         // The network of the user can fail for a moment too: that is no block.
         let mut again = client.has_reserve();
         let remote = loop {
-            match client.create(&target.output, size, request.expires_in_days) {
+            match client.create(request, size) {
                 Err(Failure::Network | Failure::Foreign(_)) if again => {
                     again = false;
                     thread::sleep(service::PAUSE);

@@ -440,15 +440,20 @@ func capture(core: Bool) throws {
     let again = try copied { try press(kVK_ANSI_R, to: .overlay) }.image
     check("previous area", again.size == first.size && match(again, 20 * scale, 20 * scale) > 0.99 && closed())
 
-    // Opened after the app started, and under the window of a capture.
+    // Opened after the app started.
     let room = screens[0].visibleFrame
     let middle = NSRect(x: room.midX - 250, y: room.midY - 150, width: 500, height: 300)
     let late = show(Pattern(), at: middle)
+    // The window of the capture before has the front, and can cover the point.
+    late.orderFrontRegardless()
     try until("late window") { window(at: point(late, 400, 50))?.id == late.windowNumber }
     try openOverlays()
     _ = try copied { try press(kVK_ANSI_R, to: .overlay) }
     let above = try? until("capture above the late window", 2) { overlays().isEmpty && window(at: point(late, 250, 150))?.pid == pid }
     check("a capture opens over the late window", above != nil)
+    // Becoming active, PaperShot raises its window: not after the late one.
+    try until("active PaperShot", 3) { isActive() }
+    pause(0.3)
     // Else a click takes the window of the capture over it.
     late.orderFrontRegardless()
     try until("late window in front") { window(at: point(late, 250, 150))?.id == late.windowNumber }
@@ -1611,6 +1616,72 @@ func library() throws {
     try closeWindow()
 }
 
+/// The Trash of macOS refuses what may not be changed.
+func refused() throws {
+    let old = items()
+    _ = try captureForEditor()
+    let item = try found("item") { items().subtracting(old).first }
+    let editor = try waitForEditor()
+    pause(0.5)
+    func lock(_ locked: Bool) throws {
+        try FileManager.default.setAttributes([.immutable: locked], ofItemAtPath: "\(history)/\(item)")
+    }
+    let font = NSFont.systemFont(ofSize: 12.5)
+    let buttons = ["Copy", "Save As…", "Upload"].map { (($0 as NSString).size(withAttributes: [.font: font]).width + 20).rounded(.up) }
+    let trash = CGPoint(x: editor.maxX - 10 - buttons.reduce(0, +) - 7 - 10 - 12, y: editor.minY + 17)
+    try lock(true)
+    defer { try? lock(false) }
+    let window = opened()?.id
+    try click(trash)
+    let back = (try? until("window again", 3) { isActive() && opened()?.id == window }) != nil
+    pause(0.5)
+    let takesKeys = (try? copied { try press(kVK_ANSI_C, .maskCommand, to: .papershot) }) != nil
+    check("a capture the Trash refuses is back with the keyboard", back && isActive() && takesKeys && items().contains(item))
+    try lock(false)
+    try click(trash)
+    check("the Trash takes it then", (try? until("closed window", 3) { opened() == nil && !items().contains(item) }) != nil)
+    check("the keyboard goes back", (try? until("the other application", 3) { !isActive() }) != nil)
+}
+
+/// The ticks of the list Filter, which it opens and leaves open.
+func filterTicks(_ library: LibraryWindow) throws -> [String] {
+    let button = CGPoint(x: library.bounds.maxX - 75, y: library.bounds.minY + library.top + 24)
+    try click(button)
+    func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+    return try found("list of the filter", 3) {
+        var element: AXUIElement?
+        let app = AXUIElementCreateApplication(pid)
+        guard AXUIElementCopyElementAtPosition(app, Float(button.x), Float(button.y + 50), &element) == .success, let element,
+              attribute(element, kAXRoleAttribute) as? String == kAXMenuItemRole, let menu = attribute(element, kAXParentAttribute) else { return nil }
+        let items = attribute(menu as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        return items.filter { (attribute($0, kAXMenuItemMarkCharAttribute) as? String)?.isEmpty == false }
+            .compactMap { attribute($0, kAXTitleAttribute) as? String }
+    }
+}
+func orders() throws {
+    _ = try threeCaptures()
+    let library = try openLibrary()
+    let first = try filterTicks(library)
+    check("the list has a filter and an order", first == ["All", "Newest first"], "\(first)")
+    try press(kVK_UpArrow, to: .papershot)
+    try press(kVK_Return, to: .papershot)
+    pause(0.4)
+    let largest = try filterTicks(library)
+    check("the order changes alone", largest == ["All", "Largest first"], "\(largest)")
+    try press(kVK_Escape, to: .papershot)
+    pause(0.4)
+    try press(kVK_Escape, to: .papershot)
+    pause(0.3)
+    let last = try filterTicks(library)
+    check("Esc goes back to the newest", last == ["All", "Newest first"], "\(last)")
+    try press(kVK_Escape, to: .papershot)
+    pause(0.4)
+    try closeWindow()
+}
+
 /// The answer of the server to a link.
 func status(_ link: String) -> Int {
     var code: Int?
@@ -1780,7 +1851,7 @@ let scenarios: [String: () throws -> Void] = [
     "record": { try record(core: false) }, "record-core": { try record(core: true) },
     "latency": latency, "editor": editor, "switching": switching, "crop": crop, "zoom": zoom, "trim": trim,
     "discard": discard, "annotate": annotate, "seen": seen, "folders": folders, "close": close,
-    "library": library, "deletion": deletion,
+    "library": library, "deletion": deletion, "refused": refused, "orders": orders,
 ]
 let names = arguments.dropFirst(4)
 guard names.allSatisfy({ scenarios[$0] != nil }) else { print("unknown scenario"); exit(2) }

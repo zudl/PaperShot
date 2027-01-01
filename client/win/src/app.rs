@@ -138,6 +138,7 @@ pub fn run() -> Result<()> {
 fn run_tray() -> Result<()> {
     host::enable_per_monitor_dpi()?;
     let _thread = host::UiThread::new()?;
+    host::apply_native_theme();
     let root = PathBuf::from(
         std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| Error::new(E_FAIL, "LOCALAPPDATA is missing"))?,
@@ -283,7 +284,10 @@ unsafe extern "system" fn window_proc(
                         Ok(())
                     }
                 }
-                WM_SETTINGCHANGE => app.retint(),
+                WM_SETTINGCHANGE => {
+                    host::apply_native_theme();
+                    app.retint()
+                }
                 WM_DISPLAYCHANGE => {
                     capture::forget_monitors();
                     Ok(())
@@ -808,16 +812,7 @@ impl App {
                 let _ = SetForegroundWindow(self.window);
                 // Stop is in this menu: open, it is of the recording itself.
                 self.captures.recording.borrow().hold(true);
-                let command = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                    cursor.x,
-                    cursor.y,
-                    None,
-                    self.window,
-                    None,
-                )
-                .0 as usize;
+                let command = host::track_popup(self.window, menu, cursor);
                 self.captures.recording.borrow().hold(false);
                 if command != settings
                     && GetForegroundWindow() == self.window

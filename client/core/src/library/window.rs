@@ -11,7 +11,8 @@ use std::time::Duration;
 use storage::Storage;
 
 use super::{
-    CleanUp, Cloud, Command, Entry, Key, Kind, Picture, Place, Thumbnail, size_text, space_text,
+    CleanUp, Cloud, Command, Entry, Key, Kind, Loss, Picture, Place, Thumbnail, size_text,
+    space_text,
 };
 use crate::canvas::{Canvas, Color, Image, Path, Sampling, Stroke, TextMeasure};
 use crate::cloud::Space;
@@ -97,6 +98,50 @@ const ONLY: [(Only, &str); 8] = [
 ];
 const ENDING: usize = 4;
 const FAILED: usize = 5;
+
+/// The order of the cards, with all that depends on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sort {
+    Newest,
+    Updated,
+    Largest,
+}
+
+/// The last group of the same list.
+const SORTS: [(Sort, &str); 3] = [
+    (Sort::Newest, "Newest first"),
+    (Sort::Updated, "Recently updated"),
+    (Sort::Largest, "Largest first"),
+];
+
+impl Sort {
+    /// The highest is first; equal ones stay as in `Library::all`.
+    fn rank(self, entry: &Entry) -> u64 {
+        match self {
+            Self::Newest => entry.at,
+            Self::Updated => entry.updated,
+            Self::Largest => entry.bytes,
+        }
+    }
+
+    /// Cards in a row with the same one are under it.
+    fn heading(self, entry: &Entry) -> &str {
+        match self {
+            Self::Newest => &entry.day,
+            _ => SORTS[self as usize].1,
+        }
+    }
+
+    /// The words of a card; an alarm takes the place of the second.
+    fn words(self, entry: &Entry) -> [String; 2] {
+        let size = size_text(entry.bytes);
+        match self {
+            Self::Newest => [entry.time.clone(), size],
+            Self::Updated => [entry.updated_date.clone(), size],
+            Self::Largest => [size, entry.date.clone()],
+        }
+    }
+}
 
 fn mark(place: Place) -> &'static str {
     match place {
@@ -221,10 +266,13 @@ pub struct Library {
     columns: usize,
     scroll: Scroll,
     rows: Vec<Row>,
+    /// The newest first.
     all: Vec<Entry>,
-    /// Those that fit the filters.
+    /// Those that fit the filters, in the chosen order.
     shown: Vec<usize>,
     tracks: HashMap<Key, Track>,
+    /// Captures with a window, which can hold edits and a trim the Library does not know.
+    open: HashSet<u64>,
     cloud: Cloud,
     space: Space,
     loading: bool,
@@ -250,6 +298,8 @@ pub struct Library {
     connect: Button,
     clear: Button,
     deselect: Button,
+    /// To the newest first, beside the heading of another order.
+    back: Button,
     soon: Button,
     failed: Button,
     /// Of the menu that is open.
@@ -283,8 +333,11 @@ impl Library {
     pub fn new(platform: Platform, keys: Rc<Keymap>) -> Self {
         let plain = |text: &str| Button::new(Face::Plain(text.into()));
         let quiet = |text: &str| Button::new(Face::Quiet(text.into()));
-        let mut only = Dropdown::new(ONLY.map(|(_, name)| name.into()).into(), 0);
-        (only.name, only.lines) = (Some("Filter".into()), vec![ENDING]);
+        let names = ONLY.iter().map(|(_, name)| *name);
+        let names = names.chain(SORTS.iter().map(|(_, name)| *name));
+        let mut only = Dropdown::new(names.map(Into::into).collect(), 0);
+        (only.name, only.lines) = (Some("Filter".into()), vec![ENDING, ONLY.len()]);
+        only.second = Some(ONLY.len());
         let mut library = Self {
             platform,
             keys,
@@ -297,6 +350,7 @@ impl Library {
             all: Vec::new(),
             shown: Vec::new(),
             tracks: HashMap::new(),
+            open: HashSet::new(),
             cloud: Cloud::Off,
             space: Space::default(),
             loading: true,
@@ -322,6 +376,7 @@ impl Library {
             connect: plain("Connect…"),
             clear: plain("Clear Filters"),
             deselect: Button::new(Face::Icon(icon("close"))),
+            back: Button::new(Face::Icon(icon("close"))),
             soon: quiet(""),
             failed: quiet(""),
             menu: Vec::new(),
@@ -369,6 +424,7 @@ impl Library {
             self.all.iter().any(|entry| entry.key == key)
         };
         if self.look.take_if(|look| !is_there(look)).is_some() {
+            out.push(Effect::Command(Command::LookAway));
             out.push(Effect::Redraw(self.bounds));
         }
         for (key, modifiers) in std::mem::take(&mut self.early) {
@@ -404,6 +460,11 @@ impl Library {
             self.filter(&mut out);
         }
         out
+    }
+
+    pub fn opened(&mut self, open: HashSet<u64>) -> Vec<Effect<Command>> {
+        self.open = open;
+        Vec::new()
     }
 
     /// What a clean-up did.
@@ -489,7 +550,18 @@ impl Library {
         };
         look.image = image.or(look.image.take());
         look.seen = seen;
-        vec![Effect::Redraw(look.area)]
+        let mut out = vec![Effect::Redraw(look.area)];
+        if look.image.is_some() {
+            let known = self.thumbnails.len();
+            let key = Key::Cloud(id.into());
+            self.thumbnails
+                .retain(|((one, _), small)| *one != key || small.image.is_some());
+            if self.thumbnails.len() < known {
+                self.requested.clear();
+                self.request(&mut out);
+            }
+        }
+        out
     }
 
     fn entry(&self, index: usize) -> &Entry {
@@ -530,6 +602,11 @@ impl Library {
         ONLY[self.only.chosen].0
     }
 
+    fn sort(&self) -> Sort {
+        let picked = self.only.second.unwrap_or(ONLY.len());
+        SORTS[picked - ONLY.len()].0
+    }
+
     fn fits(&self, entry: &Entry, only: Only, now: u64) -> bool {
         match only {
             Only::All => true,
@@ -546,7 +623,12 @@ impl Library {
         let shown = self.all.iter().enumerate().filter(|(_, entry)| {
             self.place.is_none_or(|place| place == entry.place()) && self.fits(entry, only, now)
         });
-        self.shown = shown.map(|(index, _)| index).collect();
+        let mut shown: Vec<_> = shown.map(|(index, _)| index).collect();
+        let sort = self.sort();
+        if sort != Sort::Newest {
+            shown.sort_by_key(|&index| std::cmp::Reverse(sort.rank(&self.all[index])));
+        }
+        self.shown = shown;
         let shown: HashSet<_> = self.shown.iter().map(|&at| &self.all[at].key).collect();
         self.selected.retain(|key| shown.contains(key));
         self.focus.take_if(|key| !shown.contains(key));
@@ -590,12 +672,13 @@ impl Library {
 
     fn layout_rows(&mut self) {
         self.rows.clear();
+        let sort = self.sort();
         let mut top = 0.0;
         let mut start = 0;
         while start < self.shown.len() {
-            let day = &self.entry(start).day;
+            let heading = sort.heading(self.entry(start));
             let count = (start..self.shown.len())
-                .take_while(|&index| self.entry(index).day == *day)
+                .take_while(|&index| sort.heading(self.entry(index)) == heading)
                 .count();
             let bottom = top + self.theme.px(32.0);
             self.rows.push(Row {
@@ -633,8 +716,9 @@ impl Library {
     }
 
     fn chosen(&self) -> Vec<&Entry> {
-        let all = self.all.iter();
-        all.filter(|entry| self.selected.contains(&entry.key))
+        let shown = self.shown.iter().map(|&index| &self.all[index]);
+        shown
+            .filter(|entry| self.selected.contains(&entry.key))
             .collect()
     }
 
@@ -716,8 +800,8 @@ impl Library {
             }
             Act::DeleteOlder | Act::DeleteLinks => {
                 let older = act == Act::DeleteOlder;
-                let here = chosen.iter().filter(|entry| entry.is_here());
-                let links: Vec<Upload> = here
+                let here = || chosen.iter().filter(|entry| entry.is_here());
+                let links: Vec<Upload> = here()
                     .flat_map(|entry| {
                         let all = entry.links();
                         all.filter(|link| !older || entry.older.contains(link))
@@ -725,7 +809,13 @@ impl Library {
                     .filter(|_| self.is_online())
                     .cloned()
                     .collect();
-                some(links.len(), Command::DeleteLinks { links, older })
+                // The other act has the very same links.
+                if !older && here().all(|entry| entry.link.is_none()) {
+                    return None;
+                }
+                let stays = |entry: &&&Entry| !entry.older.is_empty() && entry.link.is_some();
+                let stay = here().filter(|entry| older && stays(entry)).count();
+                some(links.len(), Command::DeleteLinks { links, older, stay })
             }
             Act::Delete => {
                 let ids = ids(&|_| true);
@@ -737,6 +827,22 @@ impl Library {
             }
             Act::More => None,
         }
+    }
+
+    fn delete_asks(&self) -> bool {
+        let chosen = self.chosen();
+        let Some((_, Command::Delete(ids, rows))) = self.command_for(Act::Delete, &chosen) else {
+            return false;
+        };
+        let here = || chosen.iter().filter(|entry| entry.is_here());
+        let loss = Loss {
+            linked: here().filter(|entry| entry.linked).count(),
+            edits: ids.iter().any(|id| self.open.contains(id)),
+            upload: here().any(|entry| self.is_moving(entry)),
+            elsewhere: rows.len(),
+            ..Loss::default()
+        };
+        loss.asks(ids.len())
     }
 
     fn label(&self, act: Act, count: usize) -> String {
@@ -752,7 +858,8 @@ impl Library {
             Act::Upload => counted("Upload"),
             Act::Download => counted("Download"),
             Act::Show => show_label(self.platform).into(),
-            Act::Delete => "Delete…".into(),
+            Act::Delete if self.delete_asks() => "Delete…".into(),
+            Act::Delete => "Delete".into(),
             Act::More => String::new(),
             Act::Save => "Save As…".into(),
             Act::Keep => "Protect from Cleanup".into(),
@@ -883,6 +990,22 @@ impl Library {
         self.update_storage();
     }
 
+    /// Only while painted: the heading goes with the cards, and its width is that of the font.
+    fn place_back(&mut self, measure: &dyn TextMeasure) {
+        let (theme, sort) = (self.theme, self.sort());
+        let px = |n| theme.px(n);
+        let heading = self.rows.first().filter(|_| sort != Sort::Newest);
+        let rect = heading.map(|row| {
+            let name = sort.heading(self.entry(row.entries.start));
+            let left = self.cell(row, row.entries.start).x + theme.measure(measure, name).width;
+            let y = self.viewport.y + px(3.0) - self.scroll.offset();
+            Rect::new((left + px(1.0)).round(), y, px(26.0), px(26.0))
+        });
+        // Not under the top row.
+        let rect = rect.filter(|rect| rect.y + px(5.0) >= self.viewport.y);
+        self.back.control.rect = rect.unwrap_or_default();
+    }
+
     fn cell(&self, row: &Row, index: usize) -> Rect {
         let px = |value| self.theme.px(value);
         let stride = px(TILE_WIDTH + 12.0);
@@ -938,15 +1061,20 @@ impl Library {
         if let Some(at) = over(&self.deselect) {
             return Some(("Deselect  Esc".into(), at));
         }
+        if let Some(at) = over(&self.back) {
+            return Some((format!("{}  Esc", SORTS[0].1), at));
+        }
         for (button, act) in self.acts.iter().zip(ACTS) {
+            let Some(at) = over(button) else { continue };
             let name = match act {
                 Act::More => "More".into(),
-                Act::Delete => self.keys.hint("library.delete", self.platform),
+                Act::Delete => {
+                    let hint = self.keys.hint("library.delete", self.platform);
+                    hint.replacen("Delete", &self.label(act, 1), 1)
+                }
                 _ => continue,
             };
-            if let Some(at) = over(button) {
-                return Some((name, at));
-            }
+            return Some((name, at));
         }
         let pointer = self.pointer.filter(|_| self.press.is_none())?;
         let (index, tile) = self.hit(pointer)?;
@@ -1369,7 +1497,7 @@ impl Library {
         let starts = |index: &usize| group(&acts[*index]) != group(&acts[index - 1]);
         let lines = (1..acts.len()).filter(starts).collect();
         let keep = acts.iter().position(|act| *act == Act::Keep);
-        let checked = keep.filter(|_| is_kept(&chosen));
+        let checked = keep.filter(|_| is_kept(&chosen)).into_iter().collect();
         self.menu = acts;
         out.push(Effect::Menu(Menu {
             at,
@@ -1379,7 +1507,7 @@ impl Library {
         }));
     }
 
-    /// What somebody should know, in place of the size.
+    /// What somebody should know, in place of the second words of the card.
     fn alarm(&self, entry: &Entry, now: u64) -> Option<(String, Color)> {
         let theme = &self.theme;
         match self.tracks.get(&entry.key) {
@@ -1611,10 +1739,11 @@ impl Library {
         }
         let x = tile.x + px(9.0);
         let middle = preview.bottom() + px(13.0);
-        theme.text(canvas, &entry.time, x, middle, theme.text);
-        let x = x + theme.measure(canvas, &entry.time).width + px(6.0);
-        let size = || (size_text(entry.bytes), theme.secondary);
-        let (words, color) = self.alarm(entry, now).unwrap_or_else(size);
+        let [first, second] = self.sort().words(entry);
+        theme.text(canvas, &first, x, middle, theme.text);
+        let x = x + theme.measure(canvas, &first).width + px(6.0);
+        let alarm = self.alarm(entry, now);
+        let (words, color) = alarm.unwrap_or((second, theme.secondary));
         theme.text(canvas, &words, x, middle, color);
         let side = px(16.0);
         let y = (middle - side / 2.0).round();
@@ -1742,6 +1871,7 @@ impl Library {
         };
         if leaves || matches!(pressed, Some((CLOSE, _))) {
             self.look = None;
+            out.push(Effect::Command(Command::LookAway));
             out.push(Effect::Redraw(self.bounds));
         } else if let Some((_, act)) = pressed
             && let Some((_, command)) = self.command_for(act, &[&entry])
@@ -1849,9 +1979,13 @@ impl Surface for Library {
                 self.clear.paint(canvas, &theme);
             }
         }
-        let now = now();
+        let (now, sort) = (now(), self.sort());
+        self.place_back(canvas);
         canvas.save();
         canvas.clip(&Path::rect(self.viewport));
+        if self.back.control.rect.width > 0.0 {
+            self.back.paint(canvas, &theme);
+        }
         for (at, row) in self.rows.iter().enumerate() {
             if !self.visible_rows().contains(&at) {
                 continue;
@@ -1859,8 +1993,8 @@ impl Surface for Library {
             if row.entries.is_empty() {
                 let y = self.viewport.y + row.top - self.scroll.offset() + px(16.0);
                 let x = self.cell(row, row.entries.start).x;
-                let day = &self.entry(row.entries.start).day;
-                theme.text(canvas, day, x, y, theme.text);
+                let heading = sort.heading(self.entry(row.entries.start));
+                theme.text(canvas, heading, x, y, theme.text);
             }
             for index in row.entries.clone() {
                 self.paint_tile(canvas, index, self.cell(row, index), now);
@@ -1975,6 +2109,20 @@ impl Library {
             }
         }
         filtered |= self.only.event(event, &mut out);
+        let leaves = matches!(
+            event,
+            Event::KeyDown {
+                key: Pressed::Escape,
+                repeat: false,
+                ..
+            }
+        ) && self.sort() != Sort::Newest
+            && self.selected.is_empty()
+            && self.press.is_none();
+        if self.back.event(event, &mut out) || leaves {
+            self.only.second = Some(ONLY.len());
+            filtered = true;
+        }
         for (button, only) in [
             (&mut self.clear, 0),
             (&mut self.soon, ENDING),

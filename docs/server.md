@@ -15,19 +15,19 @@
 | Call | Behaviour |
 |---|---|
 | `GET /api/server?address=&nonce=` | no sign-in → `{api: {min, max}, name, maxFileBytes, maxExpiryDays, key, proof?}`, to a device token also `addresses`: Addresses. An app goes on if its number is within `api` |
-| `POST /media {fileName, contentType, sizeBytes, expiresInDays?}` | → `{publicId, chunkBytes}`; id: Public; name nonblank, ≤ 255 characters; `image/png`, `image/gif`, `video/mp4` only: HTML or SVG would run on the origin of the session; more days than the maximum: the maximum |
+| `POST /media {fileName, contentType, sizeBytes, expiresInDays?, capturedAt?}` | → `{publicId, chunkBytes}`; id: Public; name nonblank, ≤ 255 characters; `image/png`, `image/gif`, `video/mp4` only: HTML or SVG would run on the origin of the session; more days than the maximum: the maximum; `capturedAt` absent, ≤ 0 or in the future: now |
 | `GET /media/{id}` | → `{offset}` = bytes received, `sizeBytes` once published |
 | `PUT /media/{id}/content?offset=N` | raw body ≤ `min(chunkBytes, sizeBytes - N)` → `{offset}`; bytes before a failure count |
 | `PUT /media/{id}/poster` | 204; optional preview, before complete, `video/mp4` only: whole JPEG or PNG ≤ 1280×720, 4 MiB |
 | `POST /media/{id}/complete {sha256}` | → `{url, expiresAt}`; can be repeated with the same hash |
 | `DELETE /media/{id}` | 204; own, any state |
-| `GET /media?before=&limit=` | own, live, whole, newest first → `{serverNow, items: [{publicId, url, fileName, contentType, sizeBytes, sha256, createdAt, expiresAt}], next?, space?}`; `limit` ≤ 200 (default); `next`: a string for `before`, without a meaning; `space`: first page only |
+| `GET /media?before=&limit=` | own, live, whole, by `createdAt`, newest first → `{serverNow, items: [{publicId, url, fileName, contentType, sizeBytes, sha256, createdAt, capturedAt, updatedAt, expiresAt}], next?, space?}`; `limit` ≤ 200 (default); `next`: a string for `before`, without a meaning; `space`: first page only |
 | `GET /media/{id}/thumb` | JPEG ≤ 512 px; 404: video without poster, interlaced, > 100 megapixels |
 | `GET /media/{id}/content` | the published file, one range |
 | `POST /token {code, codeVerifier, device?}` | → `{token, accountId, email}`: Sign-in; `accountId`: random, never changes |
 | `DELETE /device` | 204; the token and its device end |
 
-Every error: `{status, errorCode, errorMessage}`. Apps act on the code; another form is not from this server. JSON and forms ≤ 64 KiB. New fields and codes can come at any time.
+Every error: `{status, errorCode, errorMessage}`. Apps act on the code. JSON and forms ≤ 64 KiB. New fields and codes can come at any time.
 
 | Status | `errorCode` |
 |---|---|
@@ -45,7 +45,7 @@ Every error: `{status, errorCode, errorMessage}`. Apps act on the code; another 
 ## Sign-in
 
 - OpenID Connect code flow with PKCE. The ID token must include `email_verified = true`.
-- `account` (files, limit), `sign_in` (issuer + `sub`, email): an unknown pair makes both. Never joined by an equal email: its next holder would get the files.
+- `account` (files, limit), `sign_in` (issuer + `sub`, email): an unknown pair makes both. Never joined by an equal email.
 - A session or device belongs to one way: its email decides on access and is shown. Admin shows the latest.
 - A second way: a page that proves it inside a signed-in session and adds a `sign_in` row to that account; refused if the pair has one.
 - Google domain entries require matching `hd`, email entries do not.
@@ -58,25 +58,32 @@ Every error: `{status, errorCode, errorMessage}`. Apps act on the code; another 
 
 - `PAPERSHOT_ADMINS`: addresses, checked at every request, not in the database.
 - `POST /admin/find`: part of an address, or a whole own link → owner, size, dates, deletion by row number. The link enters no page, address or log; the owner is not told.
-- Refused sign-ins: address, reason, the last 20 of a day, in memory, never logged.
-- Everybody else: the 404 of an unknown page.
-- Never shown: pictures, file names, links, secrets.
+- Refused sign-ins: address, reason, last 20 of a day, in memory, never logged.
+- Others: 404.
+- Never shown: pictures, names, links, secrets.
 
 ## Addresses
 
-- `PAPERSHOT_BASE_URL`, then `PAPERSHOT_RESERVE_URLS`: one server. Address of a request = its `Host` if listed, else the main one: the proxy must pass it on (nginx: `proxy_set_header Host $host`).
+- `PAPERSHOT_BASE_URL`, then `PAPERSHOT_RESERVE_URLS`: one server. Address of a request = its `Host` if listed, else the main one: nginx: `proxy_set_header Host $host`.
 - Sign-in, forms and cookies stay on it; each needs its `/auth/callback` at the provider. Links too, unless `PAPERSHOT_LINK_URL`.
-- `<data>/server.key` (Ed25519, 0600), its public half `key`: the identity of the server, to which the apps bind sign-in, links and list. Made once, never changed while the data lives; a restored backup brings it along; lost = a new server for every app.
+- `<data>/server.key` (Ed25519, 0600), its public half `key`: the identity of the server, to which the apps bind sign-in, links and list. Made once, never changed; in every backup; lost = a new server for every app.
 - `proof` = minisign signature of `papershot-server\n<nonce>\n<address>`, with a device token also `\n<address>` for each of the list; only for a listed address.
 - Who blocks must not learn the list: only devices get it, from a listed address, one certificate per domain (public logs), no public page naming several.
-- Remove a domain from the list before it lapses: its buyer could collect tokens, hold back updates.
+- Remove a domain from the list before it lapses.
 
 ## Public
 
-- Id: 8 random letters and digits, unique ignoring case (ids name files); older (22) stay valid. The only protection: 10,000 files at 1000 guesses/s = one hit in 253 days.
+- Id: 8 random letters and digits, unique ignoring case (ids name files); older (22) stay valid. The only protection.
 - `/m/{id}`: viewer, `no-store`, `og:image`: the picture or poster. `/f/{id}`: file, one range, `Last-Modified`, `private, no-cache`, `?download`. `/f/{id}/poster`: same access.
 - `/updates/{file}`: the folder of the app, open to all. Names of `A-Za-z0-9._-` ending `.zip`, `.exe`, `.deb`, `.json`, `.json.minisig`, else 404. Manifests `no-store`, the rest one hour.
-- Unfinished, expired, deleted, unknown, cut or missing files: one HTML 404; published ones also log an `ERROR`.
+- Unfinished, expired, deleted, unknown, cut or missing files: one HTML 404; published ones log an `ERROR`.
+
+## Library
+
+- `?only=screenshots|videos|gifs&sort=updated|size&before=`; unreadable `before`: first page.
+- Order: `captured_at`; `updated`: `uploaded_at` (published, never changes); `size`. API: `created_at` (upload began).
+- Live: `/library/changes?seen=`, held ≤ 25 s until an upload, deletion, new expiry or ended link; then `app.js` merges the fetched page. Hidden tab: nothing.
+- `theme.js` blocks the first paint: no flash.
 
 ## Space
 
@@ -88,8 +95,8 @@ Every error: `{status, errorCode, errorMessage}`. Apps act on the code; another 
 
 - `<data>/papershot.db`, `<data>/media/<2 characters>/<id>`, `.part` while uploading, `.poster` beside a video, `.thumb` once asked for.
 - Complete: verify → fsync file → rename → fsync directories → `uploaded_at`. Stopped before: the upload starts again.
-- Delete: `expires_at = 0` → unlink → fsync directory → delete row. Stopped on the way: the sweep goes on.
-- Swept every minute: the expired, uploads an hour without a byte.
+- Delete: `expires_at = 0` → unlink → fsync directory → delete row. Stopped: the sweep goes on.
+- Swept every minute: expired, abandoned.
 
 ## Deploy
 
@@ -152,4 +159,4 @@ sudo sqlite3 Data/papershot.db ".backup 'backup.db'"
 sudo rsync -a --exclude 'papershot.db*' Data/ backup/
 ```
 
-Restore into an empty `Data`, same owner, `backup.db` as `papershot.db`. Links deleted and devices disconnected since the backup work again: sign everybody out. Files newer than it stay on the disk without a row.
+Restore into an empty `Data`, same owner, `backup.db` as `papershot.db`. Links deleted and devices disconnected since work again: sign everybody out. Newer files stay on the disk without a row.

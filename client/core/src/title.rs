@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::canvas::{Canvas, Path, TextMeasure};
+use crate::canvas::{Canvas, Path, Stroke, TextMeasure};
 use crate::event::{Event, View};
 use crate::geometry::{Point, Rect};
 use crate::keymap::{Keymap, Platform};
-use crate::slip::{Hit, Slip};
+use crate::slip::{Hit, Slip, drawn, soft};
 use crate::surface::Effect;
 use crate::toolbar::icon;
 use crate::upload::{Status, Upload};
@@ -62,6 +62,7 @@ pub struct Title {
     deleting: bool,
     status: Option<Status>,
     offered: Option<Offer>,
+    check: Check,
     pub slip: Slip,
     /// A player covers what is painted below the row.
     pub hint_in_row: bool,
@@ -75,8 +76,54 @@ pub(crate) fn show_label(platform: Platform) -> &'static str {
     }
 }
 
-/// While there is nothing else to say; the first one that has room.
-const RESTS: [&str; 2] = ["Autosaves to Library", "In Library"];
+/// While there is nothing else to say.
+const REST: &str = "In Library";
+/// Logical.
+const CHECK: f64 = 14.0;
+const CHECK_GAP: f64 = 4.0;
+/// Seconds.
+const FADE: f64 = 0.25;
+const DRAW: f64 = 0.35;
+const DRAW_EVERY: Duration = Duration::from_secs(1);
+
+/// Green: what the window shows is on the disk.
+struct Check {
+    kept: bool,
+    /// 0 to 1, in time.
+    green: f64,
+    drawn: f64,
+    last_drawn: Option<Instant>,
+}
+
+impl Check {
+    fn rests(&self) -> bool {
+        self.green == f64::from(u8::from(self.kept)) && self.drawn == 1.0
+    }
+
+    fn step(&mut self, passed: Duration) {
+        let passed = passed.as_secs_f64();
+        let fade = passed / FADE;
+        let to = f64::from(u8::from(self.kept));
+        self.green += (to - self.green).clamp(-fade, fade);
+        self.drawn = (self.drawn + passed / DRAW).min(1.0);
+    }
+
+    fn paint(&self, canvas: &mut dyn Canvas, theme: &Theme, to: Rect) {
+        let p = |x: f64, y: f64| Point::new(to.x + x * to.width, to.y + y * to.height);
+        let tick = [p(0.14, 0.54), p(0.4, 0.8), p(0.86, 0.26)];
+        let line = Stroke {
+            width: theme.px(1.8),
+            dash: None,
+        };
+        if self.green < 1.0 || self.drawn < 1.0 {
+            canvas.stroke(&drawn(tick, 1.0), line, theme.secondary.with_alpha(110));
+        }
+        if self.green > 0.0 && self.drawn > 0.0 {
+            let green = theme.kept().with_alpha((self.green * 255.0).round() as u8);
+            canvas.stroke(&drawn(tick, soft(self.drawn)), line, green);
+        }
+    }
+}
 
 impl Title {
     /// Logical.
@@ -100,6 +147,12 @@ impl Title {
             deleting: false,
             status: None,
             offered: None,
+            check: Check {
+                kept: true,
+                green: 1.0,
+                drawn: 1.0,
+                last_drawn: None,
+            },
             slip: Slip::new(Theme::new(View::default())),
             hint_in_row: false,
         }
@@ -185,14 +238,45 @@ impl Title {
         out: &mut Vec<Effect<C>>,
     ) {
         let filled = self.slip.progress().is_some();
-        let moves = self.slip.step(passed, measure);
-        out.push(self.slip.redraw());
+        let seen = self.slip.is_seen();
+        let mut moves = self.slip.step(passed, measure);
+        if seen || self.slip.is_seen() {
+            out.push(self.slip.redraw());
+        }
+        if !self.check.rests() {
+            self.check.step(passed);
+            moves |= !self.check.rests();
+            out.push(self.redraw_name());
+        }
         if filled {
             out.push(self.buttons[UPLOAD].control.redraw());
         }
         if moves {
             out.push(Effect::Animate);
         }
+    }
+
+    /// `written`: just now, which is shown once.
+    pub fn keep<C>(&mut self, kept: bool, written: bool, out: &mut Vec<Effect<C>>) {
+        let check = &mut self.check;
+        if std::mem::replace(&mut check.kept, kept) == kept {
+            return;
+        }
+        let lately = |at: Instant| at.elapsed() < DRAW_EVERY;
+        if kept && written && !check.last_drawn.is_some_and(lately) {
+            check.last_drawn = Some(Instant::now());
+            (check.green, check.drawn) = (1.0, 0.0);
+        }
+        out.extend([self.redraw_name(), Effect::Animate]);
+    }
+
+    fn redraw_name<C>(&self) -> Effect<C> {
+        let (left, right) = self.name_room();
+        Effect::Redraw(Rect {
+            x: left,
+            width: (right - left).max(0.0),
+            ..self.row
+        })
     }
 
     fn move_slip<C>(&mut self, out: &mut Vec<Effect<C>>) {
@@ -260,6 +344,11 @@ impl Title {
             copy.face = face("Copy".into());
             out.push(copy.control.redraw());
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_kept(&self) -> bool {
+        self.check.kept
     }
 
     #[cfg(test)]
@@ -398,6 +487,10 @@ impl Title {
         self.show_delete(out);
     }
 
+    pub fn is_deleting(&self) -> bool {
+        self.deleting
+    }
+
     /// `failed`: beside it no strip, whose button would upload the capture.
     pub fn stays<C>(&mut self, failed: Option<&'static str>, out: &mut Vec<Effect<C>>) {
         self.deleting = false;
@@ -421,6 +514,27 @@ impl Title {
         self.hovered.filter(|index| *index != OFFER)
     }
 
+    /// The check alone where the words have no room.
+    fn paint_rest(&self, canvas: &mut dyn Canvas) {
+        let theme = &self.theme;
+        let (left, right) = self.name_room();
+        let side = theme.px(CHECK);
+        let beside = theme.px(CHECK_GAP) + theme.measure(canvas, REST).width;
+        let worded = side + beside <= right - left;
+        let width = if worded { side + beside } else { side };
+        if width > right - left {
+            return;
+        }
+        let x = self.name_start(width).round();
+        let middle = self.row.height / 2.0;
+        let check = Rect::new(x, (middle - side / 2.0).round(), side, side);
+        self.check.paint(canvas, theme, check);
+        if worded {
+            let x = check.right() + theme.px(CHECK_GAP);
+            theme.text(canvas, REST, x, middle, theme.secondary);
+        }
+    }
+
     fn paint_name(&self, canvas: &mut dyn Canvas) {
         let theme = &self.theme;
         let (left, right) = self.name_room();
@@ -431,11 +545,7 @@ impl Title {
         let (text, color) = match &self.status {
             _ if let Some(index) = hint => (self.hint(index), theme.secondary),
             Some(status) => (status.text(), theme.text),
-            None => {
-                let fits = |text: &&str| theme.measure(canvas, text).width <= right - left;
-                let text = RESTS.into_iter().find(fits).unwrap_or_default();
-                (text.into(), theme.secondary)
-            }
+            None => return self.paint_rest(canvas),
         };
         let width = theme.measure(canvas, &text).width;
         let room = Rect::new(left, self.row.y, (right - left).max(0.0), self.row.height);

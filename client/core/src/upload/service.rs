@@ -13,7 +13,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body};
 
 use super::ways::Ways;
-use super::{Credentials, Failure};
+use super::{Credentials, Failure, Request as Upload};
 use crate::brand::VERSION;
 use crate::cloud::Page;
 use crate::cloud::Space;
@@ -50,6 +50,7 @@ struct Create<'a> {
     file_name: &'a str,
     content_type: &'static str,
     size_bytes: u64,
+    captured_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_in_days: Option<u16>,
 }
@@ -210,12 +211,8 @@ impl Client {
         }
     }
 
-    pub fn create(
-        &self,
-        output: &Path,
-        size_bytes: u64,
-        expires_in_days: Option<u16>,
-    ) -> Result<Remote, Failure> {
+    pub fn create(&self, upload: &Upload, size_bytes: u64) -> Result<Remote, Failure> {
+        let output = &upload.target.output;
         let file_name = output
             .file_name()
             .and_then(|name| name.to_str())
@@ -226,7 +223,8 @@ impl Client {
             file_name,
             content_type: content_type(output)?,
             size_bytes,
-            expires_in_days,
+            captured_at: upload.captured_at,
+            expires_in_days: upload.expires_in_days,
         };
         let body = serde_json::to_vec(&request).map_err(io::Error::from)?;
         let wait = self.small();

@@ -367,7 +367,7 @@ impl<S: Shell> Captures<S> {
     pub(crate) fn downloaded(
         &self,
         list: &Arc<List>,
-        row: Row,
+        mut row: Row,
         got: Result<(PathBuf, PixelSize), Failure>,
     ) {
         let id = row.public_id.clone();
@@ -376,11 +376,11 @@ impl<S: Shell> Captures<S> {
         match got {
             Ok((file, size)) if ours => {
                 // Its link can be gone since: then it is only here.
-                let latest = |list: &List| {
-                    let row = list.by_id().get(id.as_str()).copied()?;
-                    Some(list.link(row, 0))
-                };
-                let link = latest(&current);
+                let latest = current.by_id().get(id.as_str()).copied();
+                if let Some(latest) = latest {
+                    (row.captured_at, row.updated_at) = (latest.captured_at, latest.updated_at);
+                }
+                let link = latest.map(|row| current.link(row, 0));
                 self.look_up(
                     move |history| history.bring(link, &row, &file, size, now()),
                     move |captures, brought| {

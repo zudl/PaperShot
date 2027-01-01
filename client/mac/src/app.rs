@@ -1114,6 +1114,13 @@ impl captures::Shell for System {
         with(|app| app.settings.remember(&tools));
     }
 
+    fn step_aside(&self, place: &Place<Self>) {
+        match place {
+            Place::Editor(editor) => editor.step_aside(),
+            Place::Trim(trim) => trim.step_aside(),
+        }
+    }
+
     fn present(&self, dialog: impl FnOnce(&Captures<Self>) + Send + 'static) {
         soon(|| present(|| <Self as captures::Shell>::with(dialog)));
     }

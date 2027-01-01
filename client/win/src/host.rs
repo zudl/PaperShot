@@ -2,7 +2,9 @@ mod input;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::mem::transmute;
 use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use papershot_core::brand::NAME;
@@ -26,7 +28,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemServices::MK_CONTROL;
@@ -41,7 +43,7 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, Error, HSTRING, Interface, PCWSTR, Result, w};
+use windows::core::{BOOL, Error, HSTRING, Interface, PCSTR, PCWSTR, Result, w};
 
 use crate::canvas::{CachedBitmap, Drawing, target_properties};
 use crate::capture::{self, Capture};
@@ -471,6 +473,7 @@ type OnCommand<S> = Box<dyn Fn(&Host<S>, <S as Surface>::Command)>;
 enum Work<S: Surface> {
     Event(Event),
     Effects(Vec<Effect<S::Command>>),
+    Popup(Menu),
     Close,
 }
 
@@ -538,6 +541,19 @@ impl<S: Surface + 'static> Open<S> {
             let effects = match work {
                 Work::Event(event) => self.surface.borrow_mut().event(&event, &*self.drawing),
                 Work::Effects(effects) => effects,
+                Work::Popup(menu) => {
+                    // TrackPopupMenu pumps messages before queued surface events can run.
+                    let _ = unsafe { UpdateWindow(window) };
+                    let selection = popup(window, menu, self.nonactivating);
+                    self.emit(
+                        window,
+                        Event::Menu(selection.as_ref().copied().unwrap_or(None)),
+                    );
+                    if let Err(error) = selection {
+                        report(error);
+                    }
+                    continue;
+                }
                 Work::Close => self.surface.borrow_mut().close(&*self.drawing),
             };
             for effect in effects {
@@ -575,12 +591,9 @@ impl<S: Surface + 'static> Open<S> {
                 }
                 Effect::EditText(field) => self.edit(window, field)?,
                 Effect::Menu(menu) => {
-                    let selection = popup(window, menu, self.nonactivating);
-                    self.emit(
-                        window,
-                        Event::Menu(selection.as_ref().copied().unwrap_or(None)),
-                    );
-                    selection?;
+                    let mut events = self.events.borrow_mut();
+                    events.push_front(Work::Popup(menu));
+                    events.push_front(Work::Event(Event::PointerLeave));
                 }
                 Effect::WakeAfter(delay) => {
                     if let Some(id) = self.timer.take() {
@@ -1497,7 +1510,7 @@ fn popup(window: HWND, menu: Menu, nonactivating: bool) -> Result<Option<usize>>
                 if menu.lines.contains(&index) {
                     AppendMenuW(handle, MF_SEPARATOR, 0, PCWSTR::null())?;
                 }
-                let flag = if menu.checked == Some(index) {
+                let flag = if menu.checked.contains(&index) {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -1520,26 +1533,57 @@ fn popup(window: HWND, menu: Menu, nonactivating: bool) -> Result<Option<usize>>
             if nonactivating {
                 let _ = SetForegroundWindow(window);
             }
-            let command = TrackPopupMenu(
-                handle,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                p.x,
-                p.y,
-                None,
-                window,
-                None,
-            );
+            let command = track_popup(window, handle, p);
             if nonactivating {
                 if GetForegroundWindow() == window && previous != window && !previous.is_invalid() {
                     let _ = SetForegroundWindow(previous);
                 }
                 let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
             }
-            Ok((command.0 as usize).checked_sub(1))
+            Ok(command.checked_sub(1))
         };
         let result = show();
         let destroyed = DestroyMenu(handle);
         result.and_then(|selected| destroyed.map(|()| selected))
+    }
+}
+
+pub(crate) fn track_popup(window: HWND, menu: HMENU, at: POINT) -> usize {
+    unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            at.x,
+            at.y,
+            None,
+            window,
+            None,
+        )
+        .0 as usize
+    }
+}
+
+pub(crate) fn apply_native_theme() {
+    type ProcAddress = unsafe extern "system" fn() -> isize;
+    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemes = unsafe extern "system" fn();
+    static EXPORTS: OnceLock<Option<(SetPreferredAppMode, FlushMenuThemes)>> = OnceLock::new();
+    const DEFAULT: i32 = 0;
+    const FORCE_DARK: i32 = 2;
+    unsafe {
+        let exports = EXPORTS.get_or_init(|| {
+            let theme = GetModuleHandleW(w!("uxtheme.dll")).ok()?;
+            let mode = GetProcAddress(theme, PCSTR(135 as *const u8))?;
+            let flush = GetProcAddress(theme, PCSTR(136 as *const u8))?;
+            Some((
+                transmute::<ProcAddress, SetPreferredAppMode>(mode),
+                transmute::<ProcAddress, FlushMenuThemes>(flush),
+            ))
+        });
+        if let Some((set_mode, flush)) = exports {
+            set_mode(if dark_mode() { FORCE_DARK } else { DEFAULT });
+            flush();
+        }
     }
 }
 

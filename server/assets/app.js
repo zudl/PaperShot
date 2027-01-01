@@ -6,9 +6,12 @@ const year = (at) => (Math.abs(at - Date.now()) < 300 * 864e5 ? {} : { year: 'nu
 function refresh() {
   for (const label of document.querySelectorAll('time[data-at]')) {
     const at = new Date(Number(label.dataset.at));
-    const { precision } = label.dataset;
+    const today = at.toDateString() === new Date().toDateString();
+    const precision = label.dataset.precision.replace('recent', today ? 'time' : 'day');
     label.textContent = at.toLocaleString('en-US', { ...precisions[precision], ...(precision === 'time' ? {} : year(at)) });
   }
+  for (const title of document.querySelectorAll('.day')) title.remove();
+  if (document.querySelector('.order')) return;
   // Only the browser knows where the days of its zone begin.
   let last = null;
   for (const card of document.querySelectorAll('.card')) {
@@ -32,7 +35,7 @@ function heading(at) {
 // Selecting in the library: the mode is "something is ticked".
 const ticks = () => [...document.querySelectorAll('.card > input')];
 const selecting = () => document.querySelector('.card > input:checked') !== null;
-const asking = () => document.querySelector(':popover-open') !== null;
+const asking = () => document.querySelector(':popover-open, dialog[open]') !== null;
 
 let run = null; // Cards from .from to .to in reading order; .was: the ticks before it.
 let press = null; // The mouse button or finger that is down.
@@ -121,7 +124,7 @@ document.addEventListener('pointerdown', (event) => {
   release();
   if (!selecting()) run = null;
   const { target, clientX: x, clientY: y } = event;
-  const elsewhere = target.closest('[popover], .bar, .more a');
+  const elsewhere = target.closest('[popover], dialog, .bar, .tools, .order, .more a');
   swallow = asking() && !elsewhere;
   const touch = event.pointerType === 'touch';
   const scrollbar = x >= document.documentElement.clientWidth;
@@ -207,6 +210,8 @@ document.addEventListener('keydown', (event) => {
   } else if (at >= 0 && run && event.shiftKey && event.key === ' ') {
     // Firefox does not tell the click of Space about Shift.
     extend(at);
+  } else if (event.key === 'Escape' && !selecting() && !event.repeat && document.querySelector('.order')) {
+    document.querySelector('.order a').click();
   } else if (!selecting()) {
     return;
   } else if (event.key === 'Escape') {
@@ -244,10 +249,116 @@ document.addEventListener('input', ({ target }) => {
 });
 
 // The page fills with a video, but not beyond its own pixels.
-for (const video of document.querySelectorAll('.viewer video')) {
-  const fit = () => Object.assign(video.style, { maxWidth: `${video.videoWidth}px`, maxHeight: `${video.videoHeight}px` });
-  if (video.readyState) fit(); else video.addEventListener('loadedmetadata', fit);
+function fit(video) {
+  Object.assign(video.style, { maxWidth: `${video.videoWidth}px`, maxHeight: `${video.videoHeight}px` });
 }
+for (const video of document.querySelectorAll('.viewer video')) {
+  if (video.readyState) fit(video); else video.addEventListener('loadedmetadata', () => fit(video));
+}
+
+// A file opens over the library: the address becomes its link, Back returns. Without this script the link opens its page.
+const viewer = document.querySelector('dialog.viewer');
+const title = document.title;
+let viewed = null; // The picture of the library that is open.
+
+function view(picture) {
+  viewed = picture;
+  const part = (name) => viewer.querySelector(name);
+  const card = picture.parentElement;
+  const file = picture.pathname.replace('/m/', '/f/');
+  const name = picture.title;
+  Object.assign(part('h1'), { textContent: name, title: name });
+  part('.who').replaceChildren(card.querySelector('[popovertarget] time').parentElement.cloneNode(true));
+  part('[data-copy]').dataset.copy = card.querySelector('[data-copy]').dataset.copy;
+  part('[data-download]').href = `${file}?download`;
+  stop();
+  part('figure').append(...(picture.querySelector('.play') ? film(file, picture.querySelector('img')) : [still(file, name)]));
+  document.title = title.replace('Library', () => name);
+  if (!viewer.open) viewer.showModal();
+}
+
+function still(src, alt) {
+  const image = Object.assign(new Image(), { src, alt });
+  image.dataset.zoom = '';
+  return image;
+}
+
+function film(file, poster) {
+  const video = document.createElement('video');
+  Object.assign(video, { controls: true, playsInline: true, preload: 'metadata', src: poster ? file : `${file}#t=0.001` });
+  if (!poster) {
+    video.addEventListener('loadedmetadata', () => fit(video));
+    return [video];
+  }
+  video.poster = poster.src;
+  // The browser asks the server again before it shows a poster; the picture of the card is there at once.
+  const cover = Object.assign(new Image(), { src: poster.src, alt: '', className: 'cover' });
+  video.addEventListener('loadedmetadata', () => { fit(video); cover.remove(); });
+  return [cover, video];
+}
+
+function stop() {
+  const video = viewer.querySelector('video');
+  if (video) {
+    video.removeAttribute('src');
+    video.load();
+  }
+  viewer.querySelector('figure').replaceChildren();
+}
+
+document.addEventListener('click', (event) => {
+  const link = event.target.closest('.picture, [data-back]');
+  if (!link || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  if (link.matches('.picture')) {
+    // Arrivals can move the library under the file: Back must not scroll it to the place of before.
+    history.scrollRestoration = 'manual';
+    history.pushState({ opened: true }, '', link.pathname);
+    view(link);
+  } else if (viewer) {
+    viewer.close();
+  } else if (history.state?.opened) {
+    // Opened over the library, then reloaded: Back leads to the same place in it.
+    history.back();
+  } else {
+    return;
+  }
+  event.preventDefault();
+});
+
+viewer?.addEventListener('close', () => {
+  stop();
+  document.title = title;
+  viewed.focus({ preventScroll: true });
+  if (history.state?.opened) history.back();
+});
+
+addEventListener('popstate', () => {
+  const picture = document.querySelector(`.picture[href="${location.pathname}"]`);
+  if (viewer && picture) view(picture);
+  else if (viewer && location.pathname === '/library') {
+    viewer.close();
+    // WebKit scrolls after this event.
+    setTimeout(() => { history.scrollRestoration = 'auto'; }, 100);
+  }
+  // After a reload of one of them both addresses belong to one document.
+  else if (viewer || document.querySelector('main.viewer')) location.reload();
+});
+
+document.addEventListener('keydown', (event) => {
+  const back = document.querySelector('main.viewer [data-back], dialog[open] [data-back]');
+  if (!back || document.fullscreenElement || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    if (!event.repeat) back.click();
+  } else if (step && viewer && !event.target.matches('video') && !viewer.querySelector('.full')) {
+    const all = [...document.querySelectorAll('.picture')];
+    const next = all[all.indexOf(viewed) + step];
+    if (!next) return;
+    history.replaceState(history.state, '', next.pathname);
+    view(next);
+  }
+});
 
 // The same form post and page as without this script, but the scroll position stays.
 document.addEventListener('submit', async (event) => {
@@ -260,14 +371,142 @@ document.addEventListener('submit', async (event) => {
   try {
     const response = await fetch(button.getAttribute('formaction') ?? form.action, { method: 'POST', body });
     if (!response.ok || new URL(response.url).pathname !== location.pathname) throw new Error();
-    const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-    document.querySelector('main').replaceWith(page.querySelector('main'));
-    run = null;
-    refresh();
+    const page = await response.text();
+    form.hidePopover();
+    take(page, true);
   } catch {
     alert('Something went wrong. Reload the page and try again.');
-    button.disabled = false;
   }
+  button.disabled = false;
 });
 
+let held = null; // The card that keeps its place on the screen, and the scroll position at which it does.
+
+// The person a version is of. Another tab can have signed in as somebody else.
+const person = (version) => version.split('-')[0];
+
+// Puts the library as the server has it now into the page. Cards that stay are not touched: no picture loads again.
+function take(text, own) {
+  const fresh = new DOMParser().parseFromString(text, 'text/html').querySelector('main');
+  const main = document.querySelector('main');
+  if (person(fresh.dataset.version) !== person(main.dataset.version)) return location.reload();
+  const grid = main.querySelector('.grid');
+  const key = (card) => card.querySelector('.picture').getAttribute('href');
+  const ends = (card) => card.querySelector('[popovertarget] time').dataset.at;
+  const rank = (card) => card.dataset.rank.split('-').map(Number);
+  const below = (card, other) => {
+    const [mine, its] = [card, other].map(rank);
+    const first = mine.findIndex((number, index) => number !== its[index]);
+    return first < 0 || mine[first] < its[first];
+  };
+  const top = (card) => card.querySelector('.picture').getBoundingClientRect().top;
+
+  const old = new Map([...grid.children].map((card) => [key(card), card]));
+  const cards = [...fresh.querySelectorAll('.card')];
+  const keys = new Set(cards.map(key));
+  // Arrivals push the last cards to the next page. Here they stay, perhaps ticked or open.
+  const last = !own && fresh.querySelector('.more') && cards.at(-1);
+  let pushed = false;
+  const gone = [];
+  for (const [name, card] of old) {
+    if (keys.has(name)) continue;
+    if (last && below(card, last)) pushed = true; else gone.push(card);
+  }
+
+  // The same card until the person scrolls: in a grid the first visible one changes with each arrival.
+  const stays = (card) => card.isConnected && !gone.includes(card);
+  if (!scrollY) held = null;
+  else if (held?.at !== scrollY || !stays(held.card)) {
+    const card = [...old.values()].find((one) => stays(one) && one.getBoundingClientRect().bottom > 0);
+    held = card ? { card } : null;
+  }
+  const before = held && top(held.card);
+
+  for (const card of gone) card.remove();
+  let at = grid.firstElementChild;
+  for (const card of cards) {
+    const mine = old.get(key(card));
+    if (!mine) {
+      // A page further down takes only what moves up from below.
+      if (at && library.includes('before=')) continue;
+      card.classList.add('new');
+      grid.insertBefore(card, at);
+      continue;
+    }
+    at = mine.nextElementSibling;
+    if (ends(mine) === ends(card)) continue;
+    for (const part of ['.caption', '[popover]']) mine.querySelector(part).replaceWith(card.querySelector(part));
+  }
+
+  const swap = (name, put) => {
+    const [was, now] = [main, fresh].map((from) => from.querySelector(name));
+    if (was && now && was.isEqualNode(now)) return;
+    was?.remove();
+    if (now) put(now);
+  };
+  swap('.space', (part) => main.querySelector('.tools').prepend(part));
+  swap('.filter', (part) => main.querySelector('.tools').append(part));
+  swap('.empty', (part) => grid.before(part));
+  swap('.order', (part) => grid.before(part));
+  if (!pushed) {
+    swap('.more', (part) => grid.after(part));
+    main.querySelector('[data-all]').textContent = fresh.querySelector('[data-all]').textContent;
+  }
+  main.dataset.version = fresh.dataset.version;
+
+  if (run) {
+    const all = ticks();
+    const [from, to] = [run.from, run.to].map((index) => all.indexOf(run.all[index]));
+    const was = all.map((tick) => run.was[run.all.indexOf(tick)] ?? false);
+    run = from < 0 || to < 0 ? null : { ...run, all, was, from, to };
+  }
+  refresh();
+  count();
+  if (held) {
+    scrollBy(0, top(held.card) - before);
+    held.at = scrollY;
+  }
+}
+
+// While the page is visible it waits for changes of the library: uploads, deletions, ended links.
+const library = location.href;
+const pause = (time) => new Promise((done) => { setTimeout(done, time); });
+const busy = () => press !== null || document.querySelector(':popover-open') !== null;
+let listening = null;
+
+function listen() {
+  listening?.abort();
+  if (!viewer || document.hidden) return;
+  listening = new AbortController();
+  hear(listening.signal);
+}
+
+async function hear(signal) {
+  const version = () => document.querySelector('main').dataset.version;
+  // Longer than the server holds an answer: a dead connection says nothing.
+  const ask = (address) => fetch(address, { redirect: 'manual', signal: AbortSignal.any([signal, AbortSignal.timeout(40000)]) });
+  while (!signal.aborted) {
+    try {
+      let answer = await ask(`/library/changes?seen=${version()}`);
+      const news = answer.status === 200 ? await answer.text() : version();
+      if (person(news) !== person(version())) return location.reload();
+      if (news !== version()) {
+        while (busy()) await pause(200);
+        const seen = version();
+        answer = await ask(library);
+        const page = await answer.text();
+        if (answer.ok && !signal.aborted && !busy() && version() === seen) take(page);
+      }
+      // Signed out: the answer leads to the sign-in.
+      if (answer.type === 'opaqueredirect') return;
+      if (!answer.ok) throw new Error();
+    } catch {
+      if (!signal.aborted) await pause(5000);
+    }
+  }
+}
+
+document.addEventListener('visibilitychange', listen);
+
 refresh();
+listen();

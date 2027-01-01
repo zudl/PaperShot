@@ -165,6 +165,14 @@ impl Theme {
         }
     }
 
+    pub fn kept(&self) -> Color {
+        if self.dark {
+            Color::rgb(88, 206, 116)
+        } else {
+            Color::rgb(30, 138, 60)
+        }
+    }
+
     pub fn float(&self, canvas: &mut dyn Canvas, area: Rect) {
         self.raised(canvas, area, self.px(10.0), self.panel);
     }
@@ -699,6 +707,8 @@ pub struct Dropdown {
     pub name: Option<String>,
     /// As in `Menu`.
     pub lines: Vec<usize>,
+    /// Chosen in the last group, which has a choice of its own.
+    pub second: Option<usize>,
     open: bool,
 }
 
@@ -720,9 +730,15 @@ impl Dropdown {
             };
             self.open = false;
             out.push(self.control.redraw());
-            let changed = picked.is_some_and(|picked| picked != self.chosen);
-            self.chosen = picked.unwrap_or(self.chosen);
-            return changed;
+            let Some(picked) = picked else {
+                return false;
+            };
+            let last = self.lines.last();
+            let chosen = match &mut self.second {
+                Some(second) if last.is_some_and(|last| picked >= *last) => second,
+                _ => &mut self.chosen,
+            };
+            return std::mem::replace(chosen, picked) != picked;
         }
         let was_pressed = self.control.pressed;
         let by_space = self.control.event(event, out);
@@ -741,7 +757,7 @@ impl Dropdown {
             out.push(Effect::Menu(Menu {
                 at: Point::new(rect.x, rect.bottom() + rect.height / 7.0),
                 items: self.items.clone(),
-                checked: Some(self.chosen),
+                checked: [self.chosen].into_iter().chain(self.second).collect(),
                 lines: self.lines.clone(),
             }));
         }

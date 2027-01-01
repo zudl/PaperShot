@@ -524,6 +524,11 @@ impl Annotator {
         self.draft.as_ref().unwrap_or(self.edits.document())
     }
 
+    /// Without the gesture or text in progress.
+    pub fn finished(&self) -> &Document {
+        self.edits.document()
+    }
+
     pub fn settings(&self) -> &ToolSettings {
         &self.settings
     }

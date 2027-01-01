@@ -552,6 +552,7 @@ impl<S: captures::Shell> Flow<S> {
         };
         let order = Order::Upload(Request {
             target: target.clone(),
+            captured_at: item.meta.captured(),
             expires_in_days: job.expiry_days,
         });
         if self.send(order) {

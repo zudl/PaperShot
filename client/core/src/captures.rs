@@ -8,6 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -93,6 +94,11 @@ pub trait Shell: flow::Shell + recorder::Shell {
     /// What the user asked for does not exist.
     fn nothing(&self, why: &str);
     fn remember(&self, tools: [ToolSettings; 2]);
+
+    /// Out of sight until the Trash has answered: then `bring_back` or `close`.
+    fn step_aside(&self, place: &Place<Self>) {
+        place.leave();
+    }
 
     /// Runs `dialog` now, or after the selection that would cover it.
     fn present(&self, dialog: impl FnOnce(&Captures<Self>) + Send + 'static);
@@ -326,6 +332,8 @@ pub struct Captures<S: Shell> {
     pub recording: RefCell<recorder::Flow<S>>,
     pub exports: Exports,
     ours: RefCell<Option<Ours>>,
+    /// Ends the reading of the file the Library shows large.
+    pub(crate) look: RefCell<Arc<AtomicBool>>,
     /// The last chosen area, never a whole display.
     pub previous: Cell<Option<(S::Display, PixelRect)>>,
     pub(crate) uploads: RefCell<Flow<S>>,
@@ -371,6 +379,7 @@ impl<S: Shell> Captures<S> {
             trimmers: Windows::default(),
             exports: Exports::default(),
             ours: RefCell::default(),
+            look: RefCell::default(),
             previous: Cell::default(),
             uploads: RefCell::new(uploads),
             promise: Arc::default(),
@@ -718,6 +727,7 @@ impl<S: Shell> Captures<S> {
         self.fresh.borrow_mut().remove(&id);
         self.editors.forget(id);
         self.trimmers.forget(id);
+        self.show_open();
     }
 
     /// Before the answer to the order that wanted the copy.
@@ -775,6 +785,7 @@ impl<S: Shell> Captures<S> {
             move || S::with(|captures| captures.closed(id)),
         )?;
         self.trimmers.add(id, trim.clone());
+        self.show_open();
         Place::<S>::Trim(trim.clone()).may_delete(!self.is_exporting(id));
         Some(trim)
     }
@@ -863,6 +874,7 @@ impl<S: Shell> Captures<S> {
             move || S::with(|captures| captures.closed(id)),
         )?;
         self.editors.add(id, editor.clone());
+        self.show_open();
         Place::<S>::Editor(editor.clone()).may_delete(!self.is_exporting(id));
         Some(editor)
     }
