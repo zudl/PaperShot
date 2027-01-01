@@ -2,7 +2,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 
-CAPS="README.md:950
+CAPS="README.md:720
 BUILDING.md:300
 CONTRIBUTING.md:210
 SECURITY.md:190
@@ -11,7 +11,8 @@ docs/client.md:2400
 docs/linux.md:450
 docs/server.md:1400
 docs/branding.md:850
-docs/releases.md:230"
+docs/releases.md:230
+docs/images/CREDITS.md:560"
 
 errors=0
 fail() { echo "docs: $1"; errors=1; }

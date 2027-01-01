@@ -1,91 +1,109 @@
-<div align="center">
-  <img src="client/assets/app.svg" alt="PaperShot" width="72" height="72">
-  <h1>PaperShot</h1>
-  <p><strong>Capture, mark up, hit Enter, paste.</strong></p>
-  <p>Native screenshots, recording, and markup for macOS, Windows, and early Ubuntu, with optional self-hosted links.</p>
-  <p>
-    <a href="#install">Install</a> ·
-    <a href="#features">Features</a> ·
-    <a href="#privacy">Privacy</a> ·
-    <a href="#self-hosting">Self-hosting</a> ·
-    <a href="#build">Build</a>
-  </p>
-</div>
+# <img src="client/assets/app.svg" alt="" width="32" height="32"> PaperShot
 
-![The editor after a capture](docs/images/editor-dark.png)
+**Screenshots and screen recordings, ready to paste.**
 
-- **Plain Rust, no Electron.** Under 6 MB — you forget it is running until you press the shortcut.
-- **Shot to chat, no detours.** Drag, point at what matters or hide a secret, hit Enter, paste.
-- **Offline by default.** No account; nothing leaves your computer unless you upload.
-- **A server that costs nothing to keep.** One container, 7 MB of memory, SQLite and plain files — fits beside anything you already run.
+[**Download**](https://github.com/zudl/PaperShot/releases/latest) ([install](#install)) for macOS 15+, Windows 10+ and Ubuntu 26.04+ (early). Under 4 MB, free, works offline, no account.
 
-## Install
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/hero.png">
+  <img src="docs/images/hero.gif" width="830" alt="A wrong year is marked, an address blurred, the screenshot dragged into a chat.">
+</picture>
 
-From [Releases](https://github.com/zudl/PaperShot/releases):
+Press `⌥⌘5` (`Ctrl+Alt+5` on Windows and Linux) and drag: the area is copied. Mark it up, then `Enter` copies again, or drag the **Drag me** tab into a chat.
 
-- **macOS 15+** — `PaperShot-…-macos-universal.zip` (unzip, drop in Applications).
-- **Windows 10+, x64** — `PaperShot-…-windows-x64-setup.zip` (unzip, run Setup; no admin rights).
-- **Ubuntu, Kubuntu 26.04+** — `PaperShot-…-linux-amd64.deb` (`arm64` for ARM), `sudo apt install ./PaperShot-….deb`.
+## What it does
 
-Builds are unsigned by Apple and Microsoft, so your OS warns on first launch.
+- **Capture** an area, the whole screen or a window (macOS and Windows).
+- **Crop and mark up** with arrows, shapes, text, numbered steps, a pen and a highlighter.
+- **Hide** private details with blur, mosaic or a solid block; exports keep no pixels from underneath. `⌥⌘8` (`Ctrl+Alt+8`) hides before anything is copied.
+- **Record** an area as MP4, with system sound and a microphone, or as GIF.
+- **Share:** `Enter` copies, **Drag me** drags the file, **Save As…** saves it. **Upload** gives a link and needs [your own or your team's server](#your-own-server), with sign-in.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/record.png">
+  <img src="docs/images/record.gif" width="830" alt="A recording is trimmed and uploaded.">
+</picture>
+
+Press `⌥⌘9` (`Ctrl+Alt+9`), drag, click **Record**. Stop, trim both ends, click **Upload**: the link is copied.
 
 <details>
-<summary>First-launch steps, permissions, and caveats</summary>
+<summary>Shortcuts</summary>
 
-- **macOS:** open the app; when blocked, click **Done** (not **Move to Trash**), then **System Settings → Privacy & Security → Open Anyway**. Grant Screen Recording on first capture.
-- **Windows:** build 19041 or later. Choose **More info → Run anyway** in Setup. Windows 11 Smart App Control blocks unsigned apps with no override. Uninstalling keeps captures, settings, and sign-in. Mixed-scale monitors are lightly tested.
-- **Linux:** early, tested on virtual desktops only.
-- **After launch:** no window opens; look in your menu bar or tray. Starts at login (**Settings → General** turns that off). Press `⌥⌘5` (`Ctrl+Alt+5` on Windows/Linux) and drag for your first shot.
+| | macOS | Windows, Linux |
+|---|---|---|
+| Capture an area | `⌥⌘5` | `Ctrl+Alt+5` |
+| Capture the screen | `⌥⌘6` | `Ctrl+Alt+6` |
+| Upload an area and copy the link | `⌥⌘7` | `Ctrl+Alt+7` |
+| Mark up before copying | `⌥⌘8` | `Ctrl+Alt+8` |
+| Record | `⌥⌘9` | `Ctrl+Alt+9` |
+| Open the last capture | `⌥⌘0` | `Ctrl+Alt+0` |
+| Library | `⇧⌥⌘0` | `Ctrl+Alt+Shift+0`, Linux `Ctrl+Alt+4` |
+
+Change them in **Settings → Hotkeys**; on Wayland, in the system's settings.
 
 </details>
 
-## Features
+## Reopen a capture
 
-- **Capture** an area, a window with its shadow, or the screen.
-- **Mark up** with arrows, shapes, text, steps, crop, and redaction — editable, drags into any app, with **Trash** in the Editor.
-- **Record** an area as MP4 or GIF with optional sound, then trim without touching the original.
-- **Library** holds **Local** and **Cloud** captures; shots and marks stay saved on their own, and **Save As…** exports anywhere you choose.
+Every capture goes to your **Library**. Edits and trims save themselves.
 
-![Recording player and trim slider](docs/images/recording.png)
+<img src="docs/images/library.png" width="830" alt="The Library with Local and Cloud captures">
+
+- **Local** captures stay 180 days by default. **Protect from Cleanup** keeps one.
+- **Cloud** shows your uploads. The menu begins with the space both use.
+- Mac screenshots go out at 1×; the full-resolution original stays here (**Optimize for Retina** in Settings).
+
+## Install
+
+In [Releases](https://github.com/zudl/PaperShot/releases/latest), take the file ending in:
+
+- **macOS 15+:** `macos-universal.zip`. Unzip, move to Applications.
+- **Windows 10+, x64:** `windows-x64-setup.zip`. Unzip, run Setup. No admin rights.
+- **Ubuntu, Kubuntu 26.04+:** `linux-amd64.deb` or `linux-arm64.deb`. Open it to install.
+
+macOS and Windows may warn or block the launch: the app lacks a developer signature they trust. No window opens: PaperShot sits in the menu bar or tray.
 
 <details>
-<summary>Tools, retention, and Linux gaps</summary>
+<summary>First launch, and Windows 11 Smart App Control</summary>
 
-- **Tools and capture:** window capture keeps shadow and transparency; every shortcut is rebindable. Markup includes arrows, shapes, pen, text, highlighter, numbered steps, crop, blur, mosaic, and solid redaction, plus the **Drag me** tab. Recording captures system sound and mic. **Library** has filters and cleanup.
-- **Local retention:** local copies stay 180 days by default, then move to Trash (or are erased if safely in **Cloud**) unless marked **Protect from Cleanup**.
-- **Not on Linux yet:** single-window capture (clicking takes the screen), highlighted clicks, and self-updates (new `.deb` is downloaded and verified; you install it). Whole-screen recording has no **Stop** button: use the tray icon or `Ctrl+Alt+9`.
+- **macOS:** click **Done** (not **Move to Trash**), then **System Settings → Privacy & Security → Open Anyway**. Allow Screen Recording at first capture.
+- **Windows:** needs build 19041 or later. Click **More info → Run anyway**. Smart App Control blocks unsigned apps; no exception.
+- PaperShot starts at login; **Settings → General** turns that off.
+
+</details>
+
+<details>
+<summary>Known limits</summary>
+
+- **Linux** is early, tested only on GNOME and KDE in Docker. No click highlights. Install updates yourself. Stop a whole-screen recording from the tray or `Ctrl+Alt+9`.
+- **Windows:** mixed monitor scales are lightly tested.
 
 </details>
 
 ## Privacy
 
-- The clipboard gets the shot before you redact; press Enter after redacting to replace it.
-- Redacted exports strip everything underneath, while the **Library** keeps the original on your computer.
-- Uploads happen only on demand; anyone with a link can open it unless your server [requires sign-in](server/.env.example).
+- PaperShot uploads only when you choose **Upload** or its shortcut.
+- Anyone with the link can open an upload, unless the server requires sign-in. Links expire after 30 days by default.
+- Originals of edited captures stay in the local Library only.
 
 <details>
-<summary>Redaction, expiry, and network traffic</summary>
+<summary>What the app sends by itself</summary>
 
-- **Before copying:** `Esc` leaves the original on the clipboard. To mark up before copying, use **Annotate on Screen** (`⌥⌘8`, `Ctrl+Alt+8`).
-- **Uploads and links:** later edits never change what is online. Links expire after 30 days by default.
-- **Network:** capture and markup work offline, no account needed. Releases check GitHub for a signed update at launch, at most once in 5 minutes, and daily. They fall back to your server and download the update. **Settings → General** turns automatic checks off. Connected to a server, the app fetches your list when opening **Library**, checks daily for reserve addresses, and sends OS and app version until you disconnect.
+It checks GitHub for signed updates at launch and daily, and downloads them; a blue arrow on the icon shows one ready. **Settings → General** turns that off. Connected to a server, it fetches your uploads list, asks daily for its backup addresses and sends your system and app version.
 
 </details>
 
-## Self-hosting
+## Your own server
 
-One `docker compose up -d` gives you resumable uploads, expiring links, a web library, space limits, a **Devices** page for downloads, and Google or OpenID Connect sign-in for your domains or addresses. One folder of SQLite and plain files — no database server, no Redis, no queue — fits beside whatever you already run, for free.
+One container and one data folder host the web library, expiring links, space limits and Google or OpenID Connect sign-in.
 
-[Try it locally in five minutes, then put it online](docs/server.md#deploy). Enter the address in **Settings → Advanced**.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/web-dark.png">
+  <img src="docs/images/web-light.png" width="830" alt="The web library">
+</picture>
 
-## Build
+[Set it up](docs/server.md#deploy), then enter the address in **Settings → Advanced**.
 
-With [rustup](https://rustup.rs/): `cargo run -p papershot-mac` or `cargo run -p papershot-win` in `client/`. Setup, Linux, server, and tests: [BUILDING.md](BUILDING.md). Own name, icon, and server: [branded builds](docs/branding.md).
+## For developers
 
-## Contributing
-
-[Issues](https://github.com/zudl/PaperShot/issues) and pull requests welcome: [CONTRIBUTING.md](CONTRIBUTING.md). Security: [SECURITY.md](SECURITY.md).
-
-## License
-
-[MIT](LICENSE). Packages carry notices for included libraries.
+Open source, written in Rust, no Electron. [Build](BUILDING.md), [brand](docs/branding.md), [contribute](CONTRIBUTING.md), [report a bug](https://github.com/zudl/PaperShot/issues) or a [security problem](SECURITY.md). [MIT licence](LICENSE). [Picture credits](docs/images/CREDITS.md).
