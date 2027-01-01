@@ -36,6 +36,15 @@ function heading(at) {
 const ticks = () => [...document.querySelectorAll('.card > input')];
 const selecting = () => document.querySelector('.card > input:checked') !== null;
 const asking = () => document.querySelector(':popover-open, dialog[open]') !== null;
+const mac = navigator.platform.startsWith('Mac');
+const editing = (target) => target.isContentEditable || target.closest('input:not([type=checkbox]), textarea, select');
+const deleteKey = (event) => !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey &&
+  !editing(event.target) && (event.key === 'Delete' || (mac && event.key === 'Backspace'));
+
+for (const button of document.querySelectorAll('.trash')) {
+  button.title += mac ? '  ⌫ / Del' : '  Del';
+  button.setAttribute('aria-keyshortcuts', mac ? 'Backspace Delete' : 'Delete');
+}
 
 let run = null; // Cards from .from to .to in reading order; .was: the ticks before it.
 let press = null; // The mouse button or finger that is down.
@@ -43,8 +52,11 @@ let swallow = false; // The click that ends this press is none.
 
 function count() {
   const chosen = ticks().filter((tick) => tick.checked).length;
-  for (const label of document.querySelectorAll('[data-count]')) label.textContent = chosen;
-  document.querySelector('.selection').hidden = !chosen;
+  document.querySelector('.selection .count').textContent = `${chosen} selected`;
+  document.querySelector('#delete-title').textContent = chosen === 1
+    ? 'Delete this file from Cloud?' : `Delete ${chosen} files from Cloud?`;
+  document.querySelector('#delete-details').textContent = chosen === 1
+    ? 'The file and its link are deleted permanently.' : 'The files and their links are deleted permanently.';
 }
 
 function begin(from, on) {
@@ -214,12 +226,12 @@ document.addEventListener('keydown', (event) => {
     document.querySelector('.order a').click();
   } else if (!selecting()) {
     return;
-  } else if (event.key === 'Escape') {
+  } else if (event.key === 'Escape' && !event.repeat) {
     leave();
   } else if (command && event.key === 'a') {
     document.querySelector('[data-all]').click();
-  } else if (event.key === 'Delete' || event.key === 'Backspace') {
-    document.querySelector('.selection [popovertarget]').click();
+  } else if (deleteKey(event)) {
+    document.querySelector('.selection .trash').click();
   } else {
     return;
   }
@@ -271,6 +283,7 @@ function view(picture) {
   part('.who').replaceChildren(card.querySelector('[popovertarget] time').parentElement.cloneNode(true));
   part('[data-copy]').dataset.copy = card.querySelector('[data-copy]').dataset.copy;
   part('[data-download]').href = `${file}?download`;
+  part('#delete-viewed input').value = card.querySelector(':scope > input').value;
   stop();
   part('figure').append(...(picture.querySelector('.play') ? film(file, picture.querySelector('img')) : [still(file, name)]));
   document.title = title.replace('Library', () => name);
@@ -317,10 +330,8 @@ document.addEventListener('click', (event) => {
     history.scrollRestoration = 'manual';
     history.pushState({ opened: true }, '', link.pathname);
     view(link);
-  } else if (viewer) {
-    viewer.close();
   } else if (history.state?.opened) {
-    // Opened over the library, then reloaded: Back leads to the same place in it.
+    if (viewer) unview();
     history.back();
   } else {
     return;
@@ -328,18 +339,27 @@ document.addEventListener('click', (event) => {
   event.preventDefault();
 });
 
-viewer?.addEventListener('close', () => {
+function unview(neighbour) {
+  if (!viewer.open) return;
+  viewer.querySelector('[data-delete]').hidePopover();
+  viewer.close();
   stop();
   document.title = title;
-  viewed.focus({ preventScroll: true });
-  if (history.state?.opened) history.back();
+  const focus = viewed?.isConnected ? viewed : neighbour ?? document.querySelector('header nav [aria-current=page]');
+  focus?.focus({ preventScroll: true });
+}
+
+viewer?.addEventListener('cancel', (event) => {
+  event.preventDefault();
+  viewer.querySelector('[data-back]').click();
 });
 
 addEventListener('popstate', () => {
   const picture = document.querySelector(`.picture[href="${location.pathname}"]`);
   if (viewer && picture) view(picture);
-  else if (viewer && location.pathname === '/library') {
-    viewer.close();
+  else if (viewer && (location.pathname === '/library' || history.state?.opened)) {
+    if (history.state?.opened) history.replaceState(null, '', library);
+    unview();
     // WebKit scrolls after this event.
     setTimeout(() => { history.scrollRestoration = 'auto'; }, 100);
   }
@@ -348,12 +368,16 @@ addEventListener('popstate', () => {
 });
 
 document.addEventListener('keydown', (event) => {
-  const back = document.querySelector('main.viewer [data-back], dialog[open] [data-back]');
-  if (!back || document.fullscreenElement || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const open = document.querySelector('main.viewer, dialog.viewer[open]');
+  if (!open || document.querySelector(':popover-open') || editing(event.target) ||
+      document.fullscreenElement || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
-  if (event.key === 'Escape') {
+  if (deleteKey(event) && open.querySelector('.trash')) {
     event.preventDefault();
-    if (!event.repeat) back.click();
+    open.querySelector('.trash').click();
+  } else if (event.key === 'Escape' && open.querySelector('[data-back]')) {
+    event.preventDefault();
+    if (!event.repeat) open.querySelector('[data-back]').click();
   } else if (step && viewer && !event.target.matches('video') && !viewer.querySelector('.full')) {
     const all = [...document.querySelectorAll('.picture')];
     const next = all[all.indexOf(viewed) + step];
@@ -363,17 +387,22 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
-// The close button over a file is there while the pointer moves.
 let resting;
+function showClose({ target }) {
+  const open = target.closest?.('.viewer');
+  if (!open) return;
+  open.classList.add('moving');
+  clearTimeout(resting);
+  resting = setTimeout(() => open.classList.remove('moving'), 2000);
+}
+
 for (const type of ['pointermove', 'pointerdown']) {
-  document.addEventListener(type, ({ target }) => {
-    const open = target.closest?.('.viewer');
-    if (!open) return;
-    open.classList.add('moving');
-    clearTimeout(resting);
-    resting = setTimeout(() => open.classList.remove('moving'), 2000);
+  document.addEventListener(type, (event) => {
+    if (event.pointerType === 'mouse' || (event.pointerType === 'pen' && !event.buttons)) showClose(event);
   });
 }
+// A tap can hit a link revealed under it on pointerdown.
+document.addEventListener('click', (event) => { if (event.detail) showClose(event); });
 
 // The same form post and page as without this script, but the scroll position stays.
 document.addEventListener('submit', async (event) => {
@@ -381,18 +410,21 @@ document.addEventListener('submit', async (event) => {
   if (!form.matches('[data-live]')) return;
   event.preventDefault();
   const button = event.submitter;
+  if (!button || button.disabled) return;
   const body = new URLSearchParams(new FormData(form, button));
   button.disabled = true;
   try {
-    const response = await fetch(button.getAttribute('formaction') ?? form.action, { method: 'POST', body });
-    if (!response.ok || new URL(response.url).pathname !== location.pathname) throw new Error();
+    const response = await fetch(form.action, { method: 'POST', body });
+    if (!response.ok || new URL(response.url).pathname !== '/library') throw new Error();
+    if (!viewer) return location.replace(response.url);
     const page = await response.text();
     form.hidePopover();
     take(page, true);
   } catch {
     alert('Something went wrong. Reload the page and try again.');
+  } finally {
+    button.disabled = false;
   }
-  button.disabled = false;
 });
 
 let held = null; // The card that keeps its place on the screen, and the scroll position at which it does.
@@ -405,6 +437,8 @@ function take(text, own) {
   const fresh = new DOMParser().parseFromString(text, 'text/html').querySelector('main');
   const main = document.querySelector('main');
   if (person(fresh.dataset.version) !== person(main.dataset.version)) return location.reload();
+  const revision = (page) => Number(page.dataset.version.split('-').at(-1));
+  if (own && revision(fresh) < revision(main)) return;
   const grid = main.querySelector('.grid');
   const key = (card) => card.querySelector('.picture').getAttribute('href');
   const ends = (card) => card.querySelector('[popovertarget] time').dataset.at;
@@ -425,11 +459,18 @@ function take(text, own) {
   const gone = [];
   for (const [name, card] of old) {
     if (keys.has(name)) continue;
-    if (last && below(card, last)) pushed = true; else gone.push(card);
+    if (last && below(card, last)) pushed = true;
+    else gone.push(card);
   }
 
-  // The same card until the person scrolls: in a grid the first visible one changes with each arrival.
   const stays = (card) => card.isConnected && !gone.includes(card);
+  let neighbour;
+  if (viewer.open && gone.includes(viewed.parentElement)) {
+    const before = [...old.values()];
+    const index = before.indexOf(viewed.parentElement);
+    neighbour = before.slice(index + 1).find(stays) ?? before.slice(0, index).reverse().find(stays);
+  }
+  // The same card until the person scrolls: in a grid the first visible one changes with each arrival.
   if (!scrollY) held = null;
   else if (held?.at !== scrollY || !stays(held.card)) {
     const card = [...old.values()].find((one) => stays(one) && one.getBoundingClientRect().bottom > 0);
@@ -480,6 +521,12 @@ function take(text, own) {
   if (held) {
     scrollBy(0, top(held.card) - before);
     held.at = scrollY;
+  }
+  if (viewer.open && !viewed.isConnected) {
+    // The viewer's entry can be reached again with Forward.
+    history.replaceState(null, '', library);
+    unview(neighbour?.querySelector('.picture') ?? grid.querySelector('.picture'));
+    history.back();
   }
 }
 

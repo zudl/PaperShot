@@ -1,0 +1,19 @@
+{% macro trash(target) %}
+<button type="button" class="trash" popovertarget="{{ target }}" aria-label="Delete from Cloud" title="Delete…">
+  <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9M6.7 7l.1 4M9.3 7l-.1 4"/></svg>
+</button>
+{% endmacro %}
+
+{% macro question(target, query, id, selection) %}
+{# Ticks restored by a reload can land on other files once the list has moved. #}
+<form popover id="{{ target }}" method="post" action="/library/delete{{ query }}" autocomplete="off" data-live data-delete
+      role="dialog" aria-labelledby="{{ target }}-title" aria-describedby="{{ target }}-details">
+  {% if !selection %}<input type="hidden" name="id" value="{{ id }}">{% endif %}
+  <h2 id="{{ target }}-title">{% if selection %}Delete selected files from Cloud?{% else %}Delete this file from Cloud?{% endif %}</h2>
+  <p id="{{ target }}-details">{% if selection %}The files and their links are deleted permanently.{% else %}The file and its link are deleted permanently.{% endif %}</p>
+  <div class="row">
+    <button type="button" popovertarget="{{ target }}" popovertargetaction="hide" autofocus>Cancel</button>
+    <button class="danger">Delete from Cloud</button>
+  </div>
+</form>
+{% endmacro %}

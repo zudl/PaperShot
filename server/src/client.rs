@@ -71,16 +71,17 @@ pub enum System {
     Linux,
 }
 
-/// All there can be, as the page shows them: the system, the processor, the end of the name.
-const DOWNLOADS: [(System, &str, &str); 4] = [
+/// System, processor, package suffix and update feed.
+pub const DOWNLOADS: [(System, &str, &str, &str); 4] = [
     (
         System::MacOs,
         "Apple silicon and Intel",
         "-macos-universal.zip",
+        "macos",
     ),
-    (System::Windows, "x64", "-windows-x64-setup.zip"),
-    (System::Linux, "x64 (amd64)", "-linux-amd64.deb"),
-    (System::Linux, "ARM64", "-linux-arm64.deb"),
+    (System::Windows, "x64", "-windows-x64-setup.zip", "windows"),
+    (System::Linux, "x64 (amd64)", "-linux-amd64.deb", "linux"),
+    (System::Linux, "ARM64", "-linux-arm64.deb", "linux-arm64"),
 ];
 
 impl System {
@@ -129,7 +130,7 @@ impl Download {
 /// By processor; None: the file is not in the folder.
 pub fn files(downloads: &[Download], system: System) -> Vec<(&'static str, Option<&Download>)> {
     let all = DOWNLOADS.iter().filter(|(own, ..)| *own == system);
-    all.map(|(_, processor, _)| {
+    all.map(|(_, processor, _, _)| {
         let own = |found: &&Download| found.system == system && found.processor == *processor;
         (*processor, downloads.iter().find(own))
     })
@@ -144,19 +145,25 @@ pub struct Update {
     pub whole: bool,
 }
 
-/// None: this system is updated by hand.
-pub fn update(folder: &Path, system: System) -> Option<Update> {
+/// None: this processor has no feed.
+pub fn update(folder: &Path, feed: &str) -> Option<Update> {
     #[derive(Deserialize)]
     struct Manifest {
         version: String,
         file: String,
     }
-    let name = format!("update-{}.json", system.name());
-    let text = fs::read(folder.join(&name)).ok()?;
-    let manifest = serde_json::from_slice::<Manifest>(&text).ok();
+    let name = format!("update-{feed}.json");
     let there = |name: &str| served(name) && folder.join(name).is_file();
+    let signed = there(&format!("{name}.minisig"));
+    let text = fs::read(folder.join(&name));
+    if matches!(&text, Err(error) if error.kind() == ErrorKind::NotFound) && !signed {
+        return None;
+    }
+    let manifest = text
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Manifest>(&text).ok());
     Some(Update {
-        whole: there(&format!("{name}.minisig"))
+        whole: signed
             && manifest
                 .as_ref()
                 .is_some_and(|manifest| there(&manifest.file)),
@@ -181,7 +188,7 @@ pub fn downloads(folder: &Path) -> Vec<Download> {
             return vec![];
         }
     };
-    let newest = |(system, processor, end): (System, &'static str, &str)| {
+    let newest = |(system, processor, end, _): (System, &'static str, &str, &str)| {
         let found = names.iter().filter_map(|name| {
             let title = name.strip_suffix(end)?;
             let version = version(title)?;

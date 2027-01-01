@@ -3,7 +3,6 @@ FROM ${RUST_IMAGE} AS build
 RUN apk add --no-cache musl-dev gcc make
 WORKDIR /build
 COPY . .
-ARG CARGO_BUILD_JOBS
 RUN cargo build --release --locked && mkdir /data
 
 FROM scratch

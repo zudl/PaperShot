@@ -13,6 +13,7 @@ use tokio::sync::OwnedMutexGuard;
 use crate::app::{App, DAY, hex};
 use crate::error::{Code, Error, NO_SPACE, NOT_FOUND, Result, refuse};
 use crate::space::Space;
+use crate::telemetry;
 use crate::thumbnail;
 
 pub const CHUNK_BYTES: u64 = 16 * 1024 * 1024;
@@ -401,11 +402,6 @@ impl App {
         Ok((used * disk.f_frsize, disk.f_bavail * disk.f_frsize))
     }
 
-    pub fn database_bytes(&self) -> u64 {
-        let size = |name| fs::metadata(self.config.data.join(name)).map_or(0, |file| file.len());
-        size("papershot.db") + size("papershot.db-wal")
-    }
-
     fn own(&self, account_id: i64, id: &str) -> Result<Media> {
         find(&self.conn(), id, self.now())?
             .filter(|media| media.account_id == account_id)
@@ -432,6 +428,16 @@ impl App {
                     "the file of a published item is missing or cut".into(),
                 )
             })
+    }
+
+    pub fn listable(&self, media: &Media) -> bool {
+        self.whole_file(media)
+            .inspect_err(|error| {
+                if let Error::Internal(reason, details) = error {
+                    telemetry::error(reason, details);
+                }
+            })
+            .is_ok()
     }
 
     fn remove(&self, id: &str) -> Result<()> {

@@ -6,7 +6,7 @@
 |---|---|
 | SQLite | One connection behind a mutex, never held during file IO, `synchronous=FULL` |
 | Migrations | `server/migrations/<n>.sql`, `user_version`; a newer database stops the start. |
-| Blocking work | `App::run`: ends even when the client hangs up, so the item's lock travels into it |
+| Blocking work | `App::run` keeps the item's lock through disconnect |
 | Log | stdout, route templates, never share links |
 ## Device API
 
@@ -47,7 +47,7 @@ Every error: `{status, errorCode, errorMessage}`. Apps act on the code. JSON and
 - OpenID Connect code flow with PKCE. The ID token must include `email_verified = true`.
 - `account` (files, limit), `sign_in` (issuer + `sub`, email): an unknown pair makes both. Never joined by an equal email.
 - A session or device belongs to one way: its email decides on access and is shown. Admin shows the latest.
-- A second way: a page that proves it inside a signed-in session and adds a `sign_in` row to that account; refused if the pair has one.
+- No page adds a second sign-in method yet.
 - Google domain entries require matching `hd`, email entries do not.
 - Sessions 30 days, devices 90. Every request rechecks the lists; files stay.
 - App: `/connect?port=&state=&challenge=&device=` → consent → `http://127.0.0.1:<port>/?code=&state=` → `POST /token`. Code: one use, 60 s, in memory; survives a wrong verifier, dies with its browser session.
@@ -76,14 +76,15 @@ Every error: `{status, errorCode, errorMessage}`. Apps act on the code. JSON and
 - Id: 8 random letters and digits, unique ignoring case (ids name files); older (22) stay valid. The only protection.
 - `/m/{id}`: viewer, `no-store`, `og:image`: the picture or poster. `/f/{id}`: file, one range, `Last-Modified`, `private, no-cache`, `?download`. `/f/{id}/poster`: same access.
 - `/updates/{file}`: the folder of the app, open to all. Names of `A-Za-z0-9._-` ending `.zip`, `.exe`, `.deb`, `.json`, `.json.minisig`, else 404. Manifests `no-store`, the rest one hour.
-- Unfinished, expired, deleted, unknown, cut or missing files: one HTML 404; published ones log an `ERROR`.
+- Unfinished, expired, deleted, unknown, cut or missing files: one HTML 404. Missing or cut published files log an `ERROR`, including in both libraries.
 
 ## Library
 
-- `?only=screenshots|videos|gifs&sort=updated|size&before=`; unreadable `before`: first page.
-- Order: `captured_at`; `updated`: `uploaded_at` (published, never changes); `size`. API: `created_at` (upload began).
-- Live: `/library/changes?seen=`, held ≤ 25 s until an upload, deletion, new expiry or ended link; then `app.js` merges the fetched page. Hidden tab: nothing.
-- `theme.js` blocks the first paint: no flash.
+- `?only=screenshots|videos|gifs&sort=updated|size&before=`; invalid cursor: first page.
+- Sort: `captured_at` by default, `uploaded_at` (fixed at publication) for `updated`, `size_bytes` for `size`. API: `created_at`.
+- `/library/changes?seen=` waits ≤ 25 s for uploads, deletions, expiry changes or ended links. Visible tabs merge updates.
+- The selection bar and the owner's viewer confirm permanent deletion via trash, Delete or ⌫ (Mac).
+- `theme.js` sets the theme before paint.
 
 ## Space
 
@@ -152,11 +153,16 @@ Devices offers the highest `x.y.z` of `*-macos-universal.zip`, `*-windows-x64-se
 
 `./Data` beside `compose.yml` (`PAPERSHOT_DATA_DIR`): mode 0700, owned by the server's user (`PAPERSHOT_USER`, 1000:1000), else the start fails, naming the `chown`.
 
-Backup while running, database first:
+Back up `Data`.
 
 ```sh
-sudo sqlite3 Data/papershot.db ".backup 'backup.db'"
-sudo rsync -a --exclude 'papershot.db*' Data/ backup/
+(
+    sudo mkdir -p -m 700 Backup && sudo chmod 700 Backup &&
+        docker compose stop server || exit
+    status=0
+    sudo rsync -a --delete Data/ Backup/ || { status=$?; echo "Backup failed." >&2; }
+    docker compose start server && exit "$status"
+)
 ```
 
-Restore into an empty `Data`, same owner, `backup.db` as `papershot.db`. Links deleted and devices disconnected since work again: sign everybody out. Newer files stay on the disk without a row.
+Restore into empty `Data`, preserving ownership. Deleted links and disconnected devices can return. Sign everybody out.

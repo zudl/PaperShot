@@ -20,10 +20,6 @@ brand_read() { # <file>
         [[ "$line" =~ ^[[:space:]]*([A-Za-z_0-9]+)[[:space:]]*=[[:space:]]*(.*)$ ]] || brand_wrong "$line" "not KEY=value"
         key="${BASH_REMATCH[1]}" value="${BASH_REMATCH[2]}"
         value="${value%"${value##*[![:space:]]}"}"
-        if [ "$key" = BRAND_VENDOR ]; then
-            echo "BRAND_VENDOR is not used any more: files carry BRAND_NAME ($1)" >&2
-            continue
-        fi
         [[ " ${brand_fields[*]} " == *" $key "* ]] || brand_wrong "$key" "there is no such field"
         [[ "$seen" != *" $key "* ]] || brand_wrong "$key" "set twice"
         seen+="$key "

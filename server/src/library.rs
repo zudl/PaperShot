@@ -222,7 +222,7 @@ async fn list(
                 (items, next, space)
             };
             // The app may erase its own copy of what is listed here.
-            let whole = |media: &Media| app.whole_file(media).is_ok();
+            let whole = |media: &Media| app.listable(media);
             let items = items.into_iter().filter(whole).map(|media| ItemDto {
                 url: format!("{base}/m/{}", media.public_id),
                 public_id: media.public_id,

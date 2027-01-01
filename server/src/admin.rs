@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::app::{App, DAY};
 use crate::auth::{self, Account, Reason, Refusal};
-use crate::client::{self, Download, System};
+use crate::client::{self, Download};
 use crate::devices::{self, Build, Device};
 use crate::error::Result;
 use crate::pages::{html, message, moment};
@@ -277,7 +277,7 @@ pub fn dotted(version: &[u32; 3]) -> String {
     version.map(|number| number.to_string()).join(".")
 }
 
-/// The application of one system in the folder `Client`.
+/// An application package and its update feed in `Client`.
 struct Offer {
     title: &'static str,
     name: &'static str,
@@ -288,10 +288,12 @@ struct Offer {
 }
 
 fn offers(app: &App, offered: &[Download]) -> Vec<Offer> {
-    let offer = |system: System| {
-        let download = offered.iter().find(|download| download.system == system);
+    let offer = |(system, processor, _, name)| {
+        let download = offered
+            .iter()
+            .find(|download| download.system == system && download.processor == processor);
         let folder = app.config.client.as_deref();
-        let update = folder.and_then(|folder| client::update(folder, system));
+        let update = folder.and_then(|folder| client::update(folder, name));
         let version = update.as_ref().and_then(|update| update.version);
         let fault = match (&update, version, download) {
             (Some(update), ..) if !update.whole => Some("The update files are incomplete.".into()),
@@ -303,8 +305,12 @@ fn offers(app: &App, offered: &[Download]) -> Vec<Offer> {
             _ => None,
         };
         Offer {
-            title: system.title(),
-            name: system.name(),
+            title: match name {
+                "linux" => "Linux x64",
+                "linux-arm64" => "Linux ARM64",
+                _ => system.title(),
+            },
+            name,
             download: download.map(|download| {
                 let address = format!("{}/updates/{}", app.config.base_url(), download.file);
                 (dotted(&download.version), address)
@@ -313,7 +319,7 @@ fn offers(app: &App, offered: &[Download]) -> Vec<Offer> {
             fault,
         }
     };
-    System::ALL.map(offer).into()
+    client::DOWNLOADS.map(offer).into()
 }
 
 struct Disk {

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "delete.html" as deletion %}
 {% block title %}{{ media.file_name }} · {{ name }}{% endblock %}
 {% block head %}
 <meta property="og:site_name" content="{{ name }}">
@@ -25,15 +26,23 @@
     {% if own %}<a class="button mark" data-back href="/library">Library</a>{% endif %}
     <h1{% if !own %} class="mark"{% endif %} title="{{ media.file_name }}">{{ media.file_name }}</h1>
     <span class="who">{{ crate::pages::until(media.expires_at)|safe }}</span>
-    <button type="button" data-copy="{{ base }}/m/{{ media.public_id }}">Copy Link</button>
-    <a class="button" href="/f/{{ media.public_id }}?download">Download</a>
-    {% include "theme.html" %}
-    {% if own %}{% include "close.html" %}{% endif %}
+    <div class="viewer-actions">
+      <button type="button" data-copy="{{ base }}/m/{{ media.public_id }}">Copy Link</button>
+      <a class="button" href="/f/{{ media.public_id }}?download">Download</a>
+      {% include "theme.html" %}
+      {% if own %}{% call deletion::trash("delete-viewed") %}{% endcall %}{% endif %}
+    </div>
+    {% if own %}
+    {% include "close.html" %}
+    {% endif %}
   </header>
   <figure>
     {% if poster.is_some() %}<video src="/f/{{ media.public_id }}" poster="/f/{{ media.public_id }}/poster" controls playsinline preload="metadata"></video>
     {% else if video %}<video src="/f/{{ media.public_id }}#t=0.001" controls playsinline preload="metadata"></video>
     {% else %}<img src="/f/{{ media.public_id }}" alt="{{ media.file_name }}" data-zoom>{% endif %}
   </figure>
+  {% if own %}
+  {% call deletion::question("delete-viewed", "", media.public_id, false) %}{% endcall %}
+  {% endif %}
 </main>
 {% endblock %}

@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "space.html" as space_bar %}
+{% import "delete.html" as deletion %}
 {% block title %}Library · {{ name }}{% endblock %}
 {% block body %}
 {% include "header.html" %}
@@ -71,8 +72,6 @@
           <button name="days" value="{{ days }}"{% if item.lasts(**days, now) %} aria-current="true"{% endif %}>{{ label }}</button>
           {% endfor %}
         </div>
-        <hr>
-        <button class="danger" formaction="/library/delete{{ query }}" name="id" value="{{ item.public_id }}">Delete Now</button>
       </form>
     </li>
     {% endfor %}
@@ -82,22 +81,14 @@
   <p class="more"><a class="button" href="{{ older }}">{% match order %}{% when Order::Largest %}Smaller{% when _ %}Older{% endmatch %}</a></p>
   {% endif %}
 
-  <div class="bar selection" hidden>
+  <div class="bar selection">
     <button class="quiet" type="reset" form="delete" aria-label="Clear selection">✕</button>
-    <span class="count" role="status"><span data-count></span> selected</span>
+    <span class="count" role="status">Selection</span>
     <button type="button" data-all>{% if paged || older.is_some() %}Select Page{% else %}Select All{% endif %}</button>
-    <button class="danger" popovertarget="delete">Delete</button>
+    {% call deletion::trash("delete") %}{% endcall %}
   </div>
 
-  {# Ticks restored by a reload would land on other files once the list has moved. #}
-  <form popover id="delete" method="post" action="/library/delete{{ query }}" autocomplete="off" data-live>
-    <h2>Delete selected files?</h2>
-    <p>Their links will stop working permanently. This cannot be undone.</p>
-    <div class="row">
-      <button type="button" popovertarget="delete" popovertargetaction="hide" autofocus>Cancel</button>
-      <button class="danger">Delete<span data-count></span></button>
-    </div>
-  </form>
+  {% call deletion::question("delete", query, "", true) %}{% endcall %}
 </main>
 
 <dialog class="viewer" aria-labelledby="viewed">
@@ -105,11 +96,15 @@
     <a class="button mark" href="/library" data-back>Library</a>
     <h1 id="viewed"></h1>
     <span class="who"></span>
-    <button type="button" data-copy>Copy Link</button>
-    <a class="button" data-download>Download</a>
-    {% include "theme.html" %}
+    <div class="viewer-actions">
+      <button type="button" data-copy>Copy Link</button>
+      <a class="button" data-download>Download</a>
+      {% include "theme.html" %}
+      {% call deletion::trash("delete-viewed") %}{% endcall %}
+    </div>
     {% include "close.html" %}
   </header>
   <figure tabindex="-1" autofocus></figure>
+  {% call deletion::question("delete-viewed", query, "", false) %}{% endcall %}
 </dialog>
 {% endblock %}

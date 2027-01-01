@@ -406,7 +406,7 @@ async fn media(
                 let poster = app.poster(&media).is_some();
                 (media, poster)
             };
-            let whole = |media: &Media| app.whole_file(media).is_ok();
+            let whole = |media: &Media| app.listable(media);
             Ok(items.into_iter().filter(whole).map(with_poster).collect())
         })
         .await?;
