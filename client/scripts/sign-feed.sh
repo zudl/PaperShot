@@ -19,11 +19,17 @@ mkdir "$folder"
 
 wrong() { echo "$file: $1" >&2; exit 1; }
 check_macos() {
-    local app told
+    local app told info pair
     [ "$(uname)" = Darwin ] || wrong "is checked and signed on a Mac"
     ditto -x -k "$folder/$file" "$work/macos"
     app="$(find "$work/macos" -maxdepth 2 -name '*.app')"
     [ -d "$app" ] || wrong "has no application in it"
+    info="$app/Contents/Info.plist"
+    for pair in "CFBundleIdentifier=$BRAND_ID" "CFBundleShortVersionString=$brand_version"; do
+        [ "$(plutil -extract "${pair%%=*}" raw "$info")" = "${pair#*=}" ] || wrong "does not say \"$pair\""
+    done
+    told="$(lipo -archs "$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$info")")"
+    [[ " $told " == *" arm64 "* && " $told " == *" x86_64 "* ]] || wrong "is not for both processors"
     codesign --verify --strict --all-architectures "$app" || wrong "its signature is broken"
     told="$(codesign -d -r- "$app" 2>/dev/null)"
     [[ "$told" == *"designated => "* && "$told" != *cdhash* ]] || wrong "without a certificate no version can replace another"

@@ -5,8 +5,9 @@
 #   run.sh package                .deb for x86_64 and arm64, glibc 2.39, into client/target/dist/
 #   run.sh test                   lints, tests and build of core and the Linux shell; scripts/gate.sh does it too
 #   run.sh gnome|kde|x11 <command ...>    that desktop with your command, as its user. The repository is /src, results go to /out,
-#                                 here client/target/linux/<desktop>/, beside the logs. The package in client/target/dist/
-#                                 is installed first: without it portals and KWin do not know the program
+#                                 here client/target/linux/<desktop>/, beside the logs. The package of this version and
+#                                 branding in client/target/dist/ is installed first: without it portals and KWin do not
+#                                 know the program
 #   UBUNTU=26.10 run.sh ...       the newer release, SECONDS_MAX=300: longer than two minutes
 #
 # Two monitors of 1920x1080, scaled 1 and 1.5 (x11: one); sound goes to the sink "l2", read it from "l2.monitor".
@@ -52,7 +53,7 @@ in_container() {
     [ ! -e /dev/dri ] || device=(--device /dev/dri)
     docker run --rm --init --cap-add SYS_NICE --security-opt seccomp=unconfined --shm-size 512m --cpus 4 --memory 3g \
         ${device[@]+"${device[@]}"} -v "$root:/src:ro" -v "$out:/out" "$built" \
-        timeout -k 5 "$limit" /bed/desk.sh "$desk" "$@"
+        timeout -k 5 "$limit" /bed/desk.sh "$desk" "$title" "$@"
 }
 
 in_machine() {
@@ -78,7 +79,7 @@ in_machine() {
     trap 'rm -f "$disk"' EXIT
     cp -c "$cache/disk.img" "$disk" 2>/dev/null || cp "$cache/disk.img" "$disk"
     rm -f "$out/status"
-    printf '%s\n' "$limit" "$desk" "$@" >"$out/command"
+    printf '%s\n' "$limit" "$desk" "$title" "$@" >"$out/command"
     "$cache/machine" "$cache/vmlinux" "$disk" "$root" "$out"
     return "$(cat "$out/status" 2>/dev/null || echo 3)"
 }
@@ -93,6 +94,7 @@ case "$desk" in
         ;;
     gnome | kde | x11)
         [ $# -gt 0 ] || { echo "$desk: which command?" >&2; exit 2; }
+        title="$(. "$root/client/scripts/brand.sh"; brand_title)"
         out="$target/$desk"
         mkdir -p "$out"
         if [ "$desk" = kde ] && [ "$(uname)" = Darwin ]; then in_machine "$@"; else in_container "$@"; fi

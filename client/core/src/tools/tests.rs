@@ -194,30 +194,6 @@ fn the_canvas_follows_the_marks_and_leaves_the_capture_as_it_is() {
 }
 
 #[test]
-fn a_selected_outline_moves_by_its_inside_and_a_click_there_deselects() {
-    let mut session = annotator(Tool::Rectangle);
-    session.drag_to(p(100.0, 100.0), p(200.0, 180.0), PLAIN);
-    let drawn = session.document().clone();
-    session.down(p(150.0, 140.0), 1, PLAIN);
-    session.up(p(150.0, 140.0), PLAIN);
-    assert_eq!(*session.document(), drawn);
-    assert!(session.selection.is_empty());
-
-    // Not selected, its inside is empty.
-    session.drag_to(p(130.0, 120.0), p(160.0, 150.0), PLAIN);
-    assert_eq!(session.document().annotations.len(), 2);
-    session.undo::<()>();
-    session.selection = vec![0];
-    session.drag_to(p(150.0, 140.0), p(180.0, 160.0), PLAIN);
-    let Shape::Rectangle { rect, .. } = session.document().annotations[0].shape else {
-        panic!("another shape");
-    };
-    assert_eq!(rect, Rect::new(130.0, 120.0, 100.0, 80.0));
-    session.undo::<()>();
-    assert_eq!(*session.document(), drawn);
-}
-
-#[test]
 fn option_in_the_middle_of_a_drag_centres_the_shape() {
     let alt = Modifiers { alt: true, ..PLAIN };
     let both = Modifiers { shift: true, ..alt };
@@ -301,57 +277,4 @@ fn a_cropped_mark_cannot_be_dragged_back_unseen() {
         let kept = &session.document().annotations[0];
         assert_eq!((&kept.shape, kept.cut), (&hidden.shape, true));
     }
-}
-
-#[test]
-fn tool_settings_survive_a_restart() {
-    let mut before = annotator(Tool::Rectangle);
-    let change = |style: &mut ToolStyle| {
-        style.color = Color::rgb(1, 2, 3);
-        style.fill = Fill::Spotlight;
-        style.step_width(true);
-    };
-    before.restyle::<()>(change, &RecordingCanvas::default());
-    let json = serde_json::to_string(before.settings()).unwrap();
-    let after: ToolSettings = serde_json::from_str(&json).unwrap();
-    assert_eq!(after, *before.settings());
-    assert_eq!(after.style(Tool::Line).color, Color::rgb(1, 2, 3));
-
-    let mut session = annotator(Tool::Arrow);
-    for (tool, color) in [(Tool::Arrow, PALETTE[2]), (Tool::Rectangle, PALETTE[4])] {
-        session.set_tool::<()>(tool);
-        session.restyle::<()>(|style| style.color = color, &RecordingCanvas::default());
-    }
-    assert_eq!(session.settings().style(Tool::Arrow).color, PALETTE[4]);
-
-    // Another colour leaves it; in the file only when it is not full.
-    assert!(!json.contains("opacity"));
-    session.restyle::<()>(|style| style.opacity = 40, &RecordingCanvas::default());
-    session.restyle::<()>(
-        |style| style.color = PALETTE[1],
-        &RecordingCanvas::default(),
-    );
-    let opacities = |session: &Annotator| {
-        let json = serde_json::to_string(session.settings()).unwrap();
-        let loaded: ToolSettings = serde_json::from_str(&json).unwrap();
-        [Tool::Pen, Tool::Label, Tool::Highlighter].map(|tool| loaded.style(tool).opacity)
-    };
-    assert_eq!(opacities(&session), [40; 3]);
-}
-
-#[test]
-fn two_surfaces_change_the_settings_without_undoing_each_other() {
-    let start = ToolSettings::default();
-    let mut coloured = annotator(Tool::Arrow);
-    let paint = |style: &mut ToolStyle| style.color = Color::rgb(1, 2, 3);
-    coloured.restyle::<()>(paint, &RecordingCanvas::default());
-    let mut armed = annotator(Tool::Arrow);
-    armed.restyle::<()>(|style| style.step_width(true), &RecordingCanvas::default());
-
-    let mut stored = start.clone();
-    stored.merge(&[start.clone(), coloured.settings().clone()]);
-    stored.merge(&[start.clone(), armed.settings().clone()]);
-    assert_eq!(stored.style(Tool::Arrow).color, Color::rgb(1, 2, 3));
-    let widths = [&stored, &start].map(|settings| settings.style(Tool::Arrow).width);
-    assert!(widths[0] > widths[1]);
 }

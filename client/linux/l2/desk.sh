@@ -1,5 +1,6 @@
 #!/bin/bash
-# Inside the container: desk.sh <gnome|kde|x11> <command ...>. Two monitors 1920x1080, scaled 1 and 1.5; X11 has one.
+# Inside the container: desk.sh <gnome|kde|x11> <package, without -linux-….deb> <command ...>.
+# Two monitors 1920x1080, scaled 1 and 1.5; X11 has one.
 set -uo pipefail
 if [ "$(id -u)" = 0 ]; then
     install -d -o ubuntu -m 700 /run/user/1000
@@ -8,15 +9,15 @@ if [ "$(id -u)" = 0 ]; then
     install -d /run/dbus && dbus-daemon --system --fork 2>/dev/null
     python3 -m dbusmock --system --template logind >/dev/null 2>&1 &
     until busctl --system status org.freedesktop.login1 >/dev/null 2>&1; do sleep 0.1; done
-    packages=(/src/client/target/dist/*-linux-"$(dpkg --print-architecture)".deb)
-    [ ! -e "${packages[0]}" ] || dpkg -i "${packages[@]}" || exit 2
+    package="/src/client/target/dist/$2-linux-$(dpkg --print-architecture).deb"
+    if [ -e "$package" ]; then dpkg -i "$package" || exit 2; else echo "not installed: no $package" >&2; fi
     [ ! -e /dev/dri ] || chmod 666 /dev/dri/*
     exec runuser -u ubuntu -- env HOME=/home/ubuntu USER=ubuntu LANG=C.UTF-8 XDG_RUNTIME_DIR=/run/user/1000 \
         dbus-run-session -- setsid --wait "$0" "$@" 3>&2 2>/out/logs/session.log
 fi
 
 exec 2>&3 3>&-
-desk="$1"; shift
+desk="$1"; shift 2
 logs=/out/logs
 background() { local name="$1"; shift; "$@" >"$logs/$name.log" 2>&1 & }
 ready() { # <what> <command ...>

@@ -17,6 +17,9 @@ struct State {
     /// Of the last video.
     poster: Option<Vec<u8>>,
     refuses: bool,
+    /// The browser was at `/connect`, its code is not used yet.
+    agreed: bool,
+    sign_ins: usize,
 }
 
 #[derive(Clone)]
@@ -96,6 +99,10 @@ impl Stub {
         self.state.lock().unwrap().refuses = refuses;
     }
 
+    pub fn sign_ins(&self) -> usize {
+        self.state.lock().unwrap().sign_ins
+    }
+
     pub fn published(&self, link: &str) -> Option<Vec<u8>> {
         let id = link.strip_prefix(&self.base)?.strip_prefix("/m/")?;
         let state = self.state.lock().unwrap();
@@ -126,6 +133,7 @@ impl Stub {
         let mut body = vec![0; length];
         reader.read_exact(&mut body)?;
         if let Some(back) = back(&request) {
+            self.state.lock().unwrap().agreed = true;
             return write!(
                 reader.get_mut(),
                 "HTTP/1.1 303 -\r\nLocation: {back}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -143,10 +151,14 @@ impl Stub {
         if let Some(info) = info(request) {
             return (200, info);
         }
+        let mut state = self.state.lock().unwrap();
         if request.starts_with("POST /api/1/token ") {
+            if !std::mem::take(&mut state.agreed) {
+                return refusal(401);
+            }
+            state.sign_ins += 1;
             return (200, DEVICE.into());
         }
-        let mut state = self.state.lock().unwrap();
         if !known || state.refuses {
             return refusal(401);
         }

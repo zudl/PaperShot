@@ -30,10 +30,17 @@ fresh() { # <major> <minor> <patch> [program]
     mkdir "$place" "$folder"
     as "$1" "$2" "$3" "$place/Check.exe" "${4:-}"
 }
+reached() { # <step>
+    for _ in {1..100}; do ! grep -qsE "^($1|ended)" "$work/said" || return 0; sleep 0.1; done
+    echo "not $1 in 10 s" >&2
+    exit 1
+}
 # The old process, step by step. What a case does meanwhile: `unpacked` after the check, `started` when the new copy waits.
 update() {
-    { sleep 1; unpacked; echo; sleep 1; started; echo; } |
-        { "$place/Check.exe" --update "$(cygpath -w "$program")" "$version" "$(cygpath -w "$folder")" || true; } | tr -d '\r'
+    rm -f "$work/said"
+    { reached unpacked; unpacked; echo; reached waits; started; echo; } |
+        { "$place/Check.exe" --update "$(cygpath -w "$program")" "$version" "$(cygpath -w "$folder")" || echo ended; } |
+        tee "$work/said" | sed -E 's/\r$//; /^(unpacked|waits|ended)$/d'
 }
 said() { # <lines>
     for _ in {1..75}; do [ "$(cat "$place/started.txt" 2>/dev/null | wc -l)" -ge "$1" ] && break; sleep 0.2; done
@@ -72,7 +79,7 @@ check 'any other one too' '0.0.9 ends,0.0.8 starts' "$(said 2)"
 
 fresh 0 0 9
 unpacked() { rm -f "$folder"/new/*.exe; as 9 9 9 "$folder/new/$(sed -n 's/^BRAND_NAME=//p' brand/neutral.env).exe"; }
-check 'another copy in the data folder' 'The update did not pass the check of its signature.' "$(update)"
+check 'another copy in the data folder' 'The update failed signature verification.' "$(update)"
 check 'nothing is changed then' same "$(same "$place/Check.exe" "$work/old.exe")"
 
 if [[ "$PWD" != "$profile"/* ]]; then

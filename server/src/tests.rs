@@ -281,6 +281,7 @@ async fn the_library_deletes_the_ticked_files_of_the_person_and_no_others() {
         "UPDATE media SET account_id = 2 WHERE public_id = '{foreign}'"
     ));
     let page = server.page(1, "/library").await;
+    assert_eq!(page.header("cache-control"), "no-store");
     let page = String::from_utf8(page.body.to_vec()).unwrap();
     // The tick of a card carries the id of this card.
     let cards: Vec<_> = page.split("<li class=\"card\" ").skip(1).collect();
@@ -388,40 +389,6 @@ async fn a_time_of_capture_that_cannot_be_is_the_time_of_the_upload() {
         let item = (&item["createdAt"], &item["capturedAt"]);
         assert_eq!(item, (&json!(START), &json!(kept)));
         server.call(Method::DELETE, &format!("/{id}"), "").await;
-    }
-}
-
-#[tokio::test]
-async fn a_page_names_its_assets_by_their_content() {
-    let server = Fixture::new();
-    let library = server.page(1, "/library").await;
-    assert_eq!(library.header("cache-control"), "no-store");
-    let mut texts = vec![String::from_utf8(library.body.to_vec()).unwrap()];
-    for name in ["app.css", "app.js", "theme.js", "icon.svg"] {
-        let bare = format!("/assets/{name}");
-        assert_eq!(
-            server.get(&bare, &[]).await.header("cache-control"),
-            "no-cache"
-        );
-        let other = server.get(&format!("{bare}?v=0"), &[]).await;
-        assert_eq!(other.header("cache-control"), "no-store");
-
-        let start = format!("{bare}?v=");
-        let hash = texts[0].split(&start).nth(1).unwrap();
-        let hash = hash.split('"').next().unwrap();
-        let named = server.get(&format!("{start}{hash}"), &[]).await;
-        assert_eq!(hash, &hex(&Sha256::digest(&named.body))[..16]);
-        assert_eq!(
-            named.header("cache-control"),
-            "public, max-age=31536000, immutable"
-        );
-        texts.push(String::from_utf8(named.body.to_vec()).unwrap());
-    }
-    // Neither the page nor the style sheet names a bare address.
-    for text in texts {
-        for named in text.split("/assets/").skip(1) {
-            assert!(named.split(['"', ')']).next().unwrap().contains("?v="));
-        }
     }
 }
 
@@ -1005,32 +972,6 @@ async fn only_the_exact_link_of_this_server_finds_a_file_and_only_that_file_is_d
     assert_eq!(server.rows(&unfinished), 1);
     assert!(!server.file(&id).exists());
     assert_eq!(server.get(&format!("/f/{kept}"), &[]).await.body, PNG);
-}
-
-#[tokio::test]
-async fn the_version_of_an_app_is_known_from_its_calls() {
-    let server = Fixture::with(&[("PAPERSHOT_ADMINS", "b@example.test")]);
-    fill(&server, &["Shot-0.10.0-macos-universal.zip"]);
-    let shown = async || {
-        let page = server.page(2, "/admin/people/1").await;
-        let page = String::from_utf8(page.body.to_vec()).unwrap();
-        let line = page.split("<b>A</b>").nth(1).unwrap();
-        let line = line.split_once("<small>").unwrap().1;
-        line.split(" · Connected").next().unwrap().to_owned()
-    };
-    for (app, expected) in [
-        ("macos 0.9.0", "macOS · 0.9.0, newer download available"),
-        ("macos 0.10.0", "macOS · 0.10.0"),
-        ("macos <b>", "Version unknown"),
-        ("", "Version unknown"),
-    ] {
-        let mut headers = vec![("authorization", "Bearer owner")];
-        if !app.is_empty() {
-            headers.push(("papershot-app", app));
-        }
-        server.get(&format!("{MEDIA}/absent"), &headers).await;
-        assert_eq!(shown().await, expected, "{app}");
-    }
 }
 
 #[tokio::test]

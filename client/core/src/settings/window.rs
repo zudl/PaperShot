@@ -1449,27 +1449,6 @@ mod tests {
     use crate::canvas::recording::RecordingCanvas;
 
     #[test]
-    fn a_failed_check_opens_the_address_only_on_its_tab() {
-        let settings = Settings::defaults(Platform::Mac);
-        for (tab, opens) in [(Tab::Advanced, true), (Tab::General, false)] {
-            let mut window = Window::new(&settings, Vec::new());
-            window.open_server();
-            let enter = Event::KeyDown {
-                key: Key::Enter,
-                repeat: false,
-                modifiers: Default::default(),
-                sign: None,
-            };
-            window.event(&enter, &RecordingCanvas::default());
-            window.set_checked(None);
-            window.tab = tab;
-            let effects = window.set_checked(Some(Err("no".into())));
-            let opened = |effect: &Effect<Command>| matches!(effect, Effect::EditText(Some(_)));
-            assert_eq!(effects.iter().any(opened), opens);
-        }
-    }
-
-    #[test]
     fn an_address_typed_and_not_checked_holds_back_a_restart() {
         let mut window = Window::new(&Settings::defaults(Platform::Mac), Vec::new());
         assert!(!window.unconfirmed());

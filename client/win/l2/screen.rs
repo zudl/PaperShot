@@ -943,8 +943,8 @@ impl App {
         connect()
     }
 
-    pub fn disconnect(&self) {
-        disconnect();
+    pub fn disconnect(&self) -> Done<()> {
+        disconnect()
     }
 
     pub fn restart(&mut self) -> Done<()> {
@@ -1021,7 +1021,7 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.end();
-        disconnect();
+        let _ = disconnect();
     }
 }
 
@@ -1098,7 +1098,10 @@ fn connect() -> Done<()> {
     unsafe { CredWriteW(&credential, 0) }.map_err(failure)
 }
 
-fn disconnect() {
+fn disconnect() -> Done<()> {
     let target = HSTRING::from(format!("{FOLDER}:{}", stub::key()));
-    let _ = unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) };
+    match unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) } {
+        Err(error) if error.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+        deleted => deleted.map_err(failure),
+    }
 }

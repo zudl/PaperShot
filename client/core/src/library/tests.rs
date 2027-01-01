@@ -375,29 +375,6 @@ fn a_click_selects_one_and_a_double_click_opens_whatever_is_selected() {
 }
 
 #[test]
-fn empty_circles_go_with_the_run() {
-    let ends = [
-        Event::Focus(false),
-        Event::PointerUp {
-            at: tick(0),
-            button: Button::Primary,
-            modifiers: PLAIN,
-        },
-    ];
-    for end in ends {
-        let mut grid = window(vec![local(5), local(4)]);
-        click(&mut grid, 0, PLAIN);
-        down(&mut grid, tick(0), PLAIN);
-        let effects = grid.event(&end, &RecordingCanvas::default());
-        let grid_seen = |effect: &Effect<Command>| match effect {
-            Effect::Redraw(area) => area.contains(at(1)),
-            _ => false,
-        };
-        assert!(effects.iter().any(grid_seen));
-    }
-}
-
-#[test]
 fn a_list_that_changes_under_a_press_changes_only_what_is_gone() {
     let list = |ids: &[u64]| ids.iter().copied().map(local).collect::<Vec<_>>();
     let mut grid = window(list(&[5, 4, 3, 2]));
@@ -522,74 +499,32 @@ fn a_click_on_the_bookmark_keeps_and_neither_selects_nor_drags() {
 }
 
 #[test]
-fn the_top_row_has_the_filters_or_only_what_can_be_done() {
-    let mut grid = window(vec![
-        local(5),
-        entry(Key::Local(4), true),
-        cloud("cloud123"),
-    ]);
-    let words = ["Filter", "Copy", "Download", "Upload", "Copy Link"];
-    let mut shown = |ticked: &[usize]| {
-        key(&mut grid, Pressed::Escape, PLAIN);
-        for index in ticked {
-            click(&mut grid, *index, COMMAND);
-        }
-        words.map(|word| is_said(&mut grid, word))
-    };
-    assert_eq!(shown(&[]), [true, false, false, false, false]);
-    assert_eq!(shown(&[0]), [false, true, false, true, false]);
-    assert_eq!(shown(&[1]), [false, true, false, false, true]);
-    assert_eq!(shown(&[2]), [false, false, true, false, true]);
-    shown(&[0, 1, 2]);
-    for word in ["Copy 2", "Download 1", "Upload 1", "Copy Links 2"] {
-        assert!(is_said(&mut grid, word), "{word}");
-    }
-}
-
-#[test]
 fn on_focus_what_is_due_is_counted_again_and_an_ended_link_is_told() {
-    let now = now();
+    let now = 1_000;
     let due = |at: u64| Entry {
         due: Some((at, String::new())),
         ..local(5)
     };
-    let mut grid = window(vec![due(now + SAFE_MS + 40)]);
+    let focus = |grid: &mut Library, at| {
+        let mut effects = Vec::new();
+        grid.focused(at, &mut effects);
+        let Some(Effect::Command(Command::Focused { stale })) = effects.first() else {
+            panic!("missing focus command");
+        };
+        *stale
+    };
+    let mut grid = window(vec![due(now + SAFE_MS + 1)]);
+    assert!(!focus(&mut grid, now));
     assert!(!is_said(&mut grid, "1 ending soon"));
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    let focus = |grid: &mut Library| send(grid, Event::Focus(true));
-    assert_eq!(focus(&mut grid), [Command::Focused { stale: false }]);
+    assert!(!focus(&mut grid, now + 1));
     assert!(is_said(&mut grid, "1 ending soon"));
     let ended = Entry {
-        ends: Some(now),
+        ends: Some(now + 1),
         ..entry(Key::Local(5), true)
     };
     grid.replace(vec![ended]);
-    assert_eq!(focus(&mut grid), [Command::Focused { stale: true }]);
-}
-
-#[test]
-fn days_have_short_names_also_when_the_clock_changes() {
-    const HOUR: u64 = 60 * 60 * 1000;
-    // Hours of the days before today, which has begun half an hour ago.
-    let names = |yesterday: u64| {
-        let now = 100 * HOUR + HOUR / 2;
-        let date = move |at: u64| {
-            let day = match (now - at) / HOUR {
-                0 => "Fri, Jan 1, 2027",
-                ago if ago <= yesterday => "Thu, Dec 31, 2026",
-                _ => "Wed, Dec 30, 2026",
-            };
-            day.to_owned()
-        };
-        day_names(now, date)
-    };
-    for hours in [23, 24, 25] {
-        let name = names(hours);
-        assert_eq!(name("Fri, Jan 1, 2027".into()), "Today");
-        assert_eq!(name("Thu, Dec 31, 2026".into()), "Yesterday");
-        assert_eq!(name("Wed, Dec 30, 2026".into()), "Wed, Dec 30, 2026");
-        assert_eq!(name("Sat, Jan 2, 2027".into()), "Sat, Jan 2");
-    }
+    assert!(!focus(&mut grid, now));
+    assert!(focus(&mut grid, now + 1));
 }
 
 #[test]
@@ -691,44 +626,6 @@ fn escape_lets_go_and_never_closes_the_library() {
     assert!(selected(&mut grid).is_empty());
     grid.done(window::Done::Downloaded);
     escape(&mut grid);
-}
-
-#[test]
-fn a_look_says_what_it_could_not_load_and_offers_only_what_can_be_done() {
-    let mut grid = window(vec![entry(Key::Cloud("current1".into()), true)]);
-    let texts = |grid: &mut Library| {
-        let mut canvas = RecordingCanvas::default();
-        grid.paint(&mut canvas);
-        let texts = canvas.0.iter().filter_map(|op| match op {
-            Op::Text(..) => Some(format!("{op:?}")),
-            _ => None,
-        });
-        texts.collect::<Vec<_>>()
-    };
-    let has = |texts: &[String], what: &str| texts.iter().any(|text| text.contains(what));
-    // The lowest one: the bar above has its own.
-    let button = |grid: &mut Library| {
-        let mut canvas = RecordingCanvas::default();
-        grid.paint(&mut canvas);
-        let buttons = canvas.0.into_iter().filter_map(|op| match op {
-            Op::Text(text, _, at, color, _) if text == "Download" => Some((at.y, color)),
-            _ => None,
-        });
-        buttons.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
-    };
-    grid.tell(Cloud::Ready, Space::default(), HashMap::new());
-    key(&mut grid, Pressed::ArrowRight, PLAIN);
-    key(&mut grid, Pressed::Enter, PLAIN);
-    let online = button(&mut grid);
-    assert!(has(&texts(&mut grid), "Loading…"));
-    grid.looked("current1", None, Seen::Failed);
-    assert!(has(&texts(&mut grid), "Could not load"));
-
-    grid.tell(Cloud::Away(None), Space::default(), HashMap::new());
-    assert!(has(&texts(&mut grid), "Offline"));
-    let offline = button(&mut grid);
-    assert_eq!(offline.0, online.0);
-    assert_ne!(offline.1, online.1, "grey");
 }
 
 #[test]

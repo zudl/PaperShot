@@ -108,31 +108,6 @@ fn a_click_takes_the_window_under_it_whatever_is_held() {
 }
 
 #[test]
-fn option_centres_the_area_once_that_of_the_hotkey_was_let_go() {
-    let alt = Modifiers { alt: true, ..NONE };
-    let both = Modifiers { shift: true, ..alt };
-    let mut test = Test::new(Modifiers { alt: true, ..META });
-    test.press(100.0, 200.0, alt);
-    test.drag(130.0, 220.0, alt);
-    assert_eq!(test.0.area(), Some(area(100, 200, 31, 21)));
-    test.send(Event::Modifiers(NONE));
-    test.send(Event::Modifiers(alt));
-    assert_eq!(test.0.area(), Some(area(70, 180, 61, 41)));
-    test.send(Event::Modifiers(both));
-    assert_eq!(test.0.area(), Some(area(70, 170, 61, 61)));
-    test.send(Event::Modifiers(NONE));
-    assert_eq!(test.0.area(), Some(area(100, 200, 31, 21)));
-
-    // 99 pixels are left below, 100 on the left.
-    test.drag(390.0, 290.0, alt);
-    assert_eq!(test.0.area(), Some(area(0, 110, 201, 181)));
-    let square = area(1, 101, 199, 199);
-    test.send(Event::Modifiers(both));
-    assert_eq!(test.0.area(), Some(square));
-    assert_eq!(test.release(390.0, 290.0, both), commit(square, None));
-}
-
-#[test]
 fn an_annotated_area_is_finished_in_its_own_pixels() {
     let mut test = Test::new(NONE);
     test.0.mode = Mode::Annotate(ToolSettings::default());

@@ -613,7 +613,7 @@ mod checks {
             let text = format!("first picture {moved} ms later, {left:.2} of {seconds:.2} s");
             self.check("Trim", ok && cut != film.file, text);
 
-            let sent = self.linked(|| self.app.press(&[VK_CONTROL], VK_U))?;
+            let sent = self.linked(10.0, || self.app.press(&[VK_CONTROL], VK_U))?;
             let sent = sent == std::fs::read(&cut).map_err(failure)?;
             let poster = self.stub.poster().unwrap_or_default();
             let ok = poster.starts_with(&[0xff, 0xd8]) && {
@@ -627,10 +627,10 @@ mod checks {
             Ok(())
         }
 
-        fn linked(&self, act: impl FnOnce() -> Done<()>) -> Done<Vec<u8>> {
+        fn linked(&self, seconds: f64, act: impl FnOnce() -> Done<()>) -> Done<Vec<u8>> {
             let before = clipboard::count();
             act()?;
-            until("link", 10.0, || {
+            until("link", seconds, || {
                 let link = (clipboard::count() != before).then(clipboard::text);
                 self.stub.published(&link.flatten()?)
             })
@@ -640,7 +640,7 @@ mod checks {
             self.select(VK_7.0)?;
             let start = Instant::now();
             let area = (on_pattern(10, 10), on_pattern(410, 290));
-            let sent = picture(&self.linked(|| drag(area.0, area.1, None))?)?;
+            let sent = picture(&self.linked(10.0, || drag(area.0, area.1, None))?)?;
             let ok = size(&sent) == (401, 281) && like_pattern(&sent, 10, 10, None) > 0.99;
             self.check("link in one step", ok, format_args!("{:.0} ms", ms(start)));
 
@@ -648,7 +648,7 @@ mod checks {
             chord(VK_0.0)?;
             let editor = self.window(is_file)?;
             self.redact(&editor)?;
-            let sent = self.linked(|| self.app.press(&[VK_CONTROL], VK_U))?;
+            let sent = self.linked(10.0, || self.app.press(&[VK_CONTROL], VK_U))?;
             let sent = picture(&sent)?;
             self.check_redacted("what an Editor uploads", &sent);
             editor.close();
@@ -672,20 +672,17 @@ mod checks {
 
         /// Opens the browser of the user, where a tab stays.
         pub fn connect(&mut self) -> Done<()> {
-            self.app.disconnect();
+            self.app.disconnect()?;
             self.app.restart()?;
             self.select(VK_7.0)?;
             let area = (on_pattern(10, 10), on_pattern(410, 290));
-            let before = clipboard::count();
-            drag(area.0, area.1, None)?;
+            let before = self.stub.sign_ins();
             // The browser can have to start first.
-            let sent = until("link", 30.0, || {
-                let link = (clipboard::count() != before).then(clipboard::text);
-                self.stub.published(&link.flatten()?)
-            });
-            let ended = self.app.ended();
-            let text = format!("ended by itself: {ended:?}");
-            self.check("link after a sign-in in the browser", sent.is_ok(), text);
+            self.linked(30.0, || drag(area.0, area.1, None))?;
+            let (signed, ended) = (self.stub.sign_ins() - before, self.app.ended());
+            let text = format!("sign-ins: {signed}, ended by itself: {ended:?}");
+            let ok = signed == 1 && ended.is_none();
+            self.check("link after a sign-in in the browser", ok, text);
             self.app.connect()?;
             self.app.restart()
         }

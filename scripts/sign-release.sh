@@ -37,7 +37,7 @@ no_tag() {
     [ -z "$there" ] || stop "$tag is on GitHub already, only the release may make it"
 }
 no_tag
-git push -q origin "HEAD:refs/heads/$branch"
+git push -q --no-follow-tags origin "HEAD:refs/heads/$branch"
 
 run() {
     gh run list --repo "$repository" --workflow release.yml --event workflow_dispatch --commit "$commit" --limit 1 \

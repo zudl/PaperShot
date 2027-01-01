@@ -1,5 +1,5 @@
 // An application without windows around the real replacement: l2/update.sh of each system.
-//   <app> --update <file> <version> <folder>   unpacks in the folder, starts the new copy, ends when told by a line
+//   <app> --update <file> <version> <folder>   unpacks in the folder, starts the new copy, ends; each step when told by a line
 //   <app>                                      says in started.txt beside the application which version runs, and its server
 //                                              in the settings of ../data
 use std::fs::OpenOptions;
@@ -22,13 +22,17 @@ fn run<S: System>() {
     };
     let told = || std::io::stdin().read_line(&mut String::new()).expect("a line");
     match arguments.first().map(String::as_str) {
-        Some(REPLACE) => replace::<S>().expect("a start"),
+        Some(REPLACE) => {
+            println!("waits");
+            replace::<S>().expect("a start");
+        }
         Some("--update") => {
             let (file, folder) = (Path::new(&arguments[1]), Path::new(&arguments[3]));
             let Some(new) = Program::unpack::<S>(file, folder, &arguments[2]) else {
                 println!("refused");
                 exit(3)
             };
+            println!("unpacked");
             told();
             if let Err(error) = new.start::<S>() {
                 println!("{error}");

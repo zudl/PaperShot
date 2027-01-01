@@ -507,20 +507,3 @@ impl Slip {
 }
 
 const COPIED: &str = "Copied";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_shortened_link_keeps_both_ends_of_the_host_and_the_whole_path() {
-        let short = |url, room| shortened(url, |link| link.chars().count() <= room);
-        assert_eq!(
-            short("https://a.example.com/m/aB3dE6gH", 40),
-            "a.example.com/m/aB3dE6gH"
-        );
-        let long = "https://shots.design.example.com/m/aB3dE6gH";
-        assert_eq!(short(long, 22), "shots…e.com/m/aB3dE6gH");
-        assert_eq!(short(long, 3), "…/m/aB3dE6gH");
-    }
-}

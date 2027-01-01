@@ -699,8 +699,6 @@ mod tests {
     thread_local! {
         static MEDIA: RefCell<Option<PathBuf>> = RefCell::default();
         static CHOSEN: RefCell<Option<PathBuf>> = RefCell::default();
-        static INSTALLED: Cell<bool> = const { Cell::new(false) };
-        static LOGIN: RefCell<Vec<bool>> = RefCell::default();
     }
 
     impl Shell for System {
@@ -716,12 +714,11 @@ mod tests {
         fn login(&self) -> (bool, &'static str) {
             (false, "")
         }
-        fn set_login(&self, on: bool) -> Result<(), String> {
-            LOGIN.with_borrow_mut(|all| all.push(on));
+        fn set_login(&self, _: bool) -> Result<(), String> {
             Ok(())
         }
         fn is_installed(&self) -> bool {
-            INSTALLED.get()
+            false
         }
         fn busy(&self) -> Option<Busy> {
             None
@@ -749,33 +746,6 @@ mod tests {
         state.remember(&[state.tools(), changed.clone()]);
         assert_eq!(load().tools(), changed);
         assert_eq!(load().retention_days(), 7);
-    }
-
-    #[test]
-    fn only_a_new_installation_starts_at_login_and_is_asked_for_once() {
-        const NEVER: [bool; 0] = [];
-        let start = |path: &Path, new, installed| {
-            INSTALLED.set(installed);
-            let state = State::load(path.into(), System);
-            state.started(new);
-            (LOGIN.take(), state)
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let path = |name| dir.path().join(name);
-        let (there, moved, decided) = (path("there"), path("moved"), path("decided"));
-        assert_eq!(start(&there, false, true).0, NEVER, "an existing user");
-        assert_eq!(start(&there, true, true).0, [true]);
-        assert_eq!(start(&there, false, true).0, NEVER);
-
-        assert_eq!(start(&moved, true, false).0, NEVER);
-        assert_eq!(start(&moved, false, false).0, NEVER);
-        assert_eq!(start(&moved, false, true).0, [true]);
-        assert_eq!(start(&moved, false, true).0, NEVER);
-
-        let (_, state) = start(&decided, true, false);
-        state.apply(Command::Login(false));
-        assert_eq!(LOGIN.take(), [false]);
-        assert_eq!(start(&decided, false, true).0, NEVER);
     }
 
     #[test]

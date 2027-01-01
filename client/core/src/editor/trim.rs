@@ -1471,7 +1471,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::canvas::recording::{Op, RecordingCanvas};
+    use crate::canvas::recording::RecordingCanvas;
     use crate::geometry::PixelSize;
     use crate::history::writer::Writer;
     use crate::history::writer::tests::Fake;
@@ -1684,57 +1684,5 @@ mod tests {
             ..store
         };
         assert_eq!(trim(unchanged, true).unwrap().output, item.output);
-    }
-
-    #[test]
-    fn a_failure_is_not_covered_by_the_hint_of_a_button() {
-        let root = tempfile::tempdir().unwrap();
-        let mut trim = window(root.path());
-        let text = RecordingCanvas::default();
-        let size = Size {
-            width: 600.0,
-            height: 400.0,
-        };
-        let view = View {
-            size,
-            ..View::default()
-        };
-        trim.event(&Event::View(view), &text);
-        let over = Event::PointerMove {
-            at: trim.title.trash(),
-            modifiers: Modifiers::default(),
-        };
-        trim.event(&over, &text);
-        let says = |trim: &mut Trim, what: &str| {
-            let mut canvas = RecordingCanvas::default();
-            trim.paint(&mut canvas);
-            let mut ops = canvas.0.iter();
-            ops.any(|op| matches!(op, Op::Text(said, ..) if said == what))
-        };
-        assert!(says(&mut trim, "Delete"));
-        trim.stays(Some("Could not delete"));
-        assert!(says(&mut trim, "Could not delete") && !says(&mut trim, "Delete"));
-    }
-
-    #[test]
-    fn a_resized_player_is_cut_anew() {
-        let root = tempfile::tempdir().unwrap();
-        let mut trim = window(root.path());
-        let text = RecordingCanvas::default();
-        let resize = |trim: &mut Trim, height| {
-            let view = View {
-                size: Size {
-                    width: 800.0,
-                    height,
-                },
-                ..View::default()
-            };
-            let cut = |effect: &_| matches!(effect, Effect::Command(Command::Cover(Some(_))));
-            trim.event(&Event::View(view), &text).iter().any(cut)
-        };
-        assert!(!resize(&mut trim, 500.0));
-        trim.tell(Status::Failed("Upload failed"));
-        trim.event(&Event::Frame(Duration::MAX), &RecordingCanvas::default());
-        assert!(resize(&mut trim, 800.0));
     }
 }

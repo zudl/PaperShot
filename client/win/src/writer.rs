@@ -12,10 +12,9 @@ use papershot_core::library::Thumbnail;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
 
 use crate::app::App;
-use crate::exchange::Claim;
+use crate::exchange::{self, Claim};
 use crate::recorder::file;
 use crate::{canvas, host, library, trim};
 
@@ -148,20 +147,7 @@ pub(crate) fn start(system: System, root: PathBuf, retention_days: u16) -> Sende
 
 fn copy(claim: Claim, image: &Image, png: &[u8]) -> windows::core::Result<Option<u32>> {
     unsafe {
-        let window = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("STATIC"),
-            None,
-            WINDOW_STYLE::default(),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            None,
-            None,
-        )?;
+        let window = exchange::owner()?;
         let result = claim.image(window, image, png);
         let _ = DestroyWindow(window);
         result

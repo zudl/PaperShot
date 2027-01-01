@@ -146,6 +146,28 @@ impl Claim {
     }
 }
 
+/// A window only to own the clipboard.
+pub(crate) fn owner() -> Result<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            None,
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
 fn publish(window: HWND, formats: Vec<(u32, Global)>) -> Result<()> {
     opened(window, || put(formats))
 }
@@ -424,7 +446,7 @@ fn drag_exposes_paths_before_reading_the_image() {
 #[test]
 fn an_accepted_copy_removes_the_old_content_and_spares_a_newer_one() {
     use windows::Win32::System::StationsAndDesktops::*;
-    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
     const CHILD: &str = "PAPERSHOT_CLIPBOARD_TEST";
     if std::env::var_os(CHILD).is_none() {
@@ -447,24 +469,7 @@ fn an_accepted_copy_removes_the_old_content_and_spares_a_newer_one() {
             CreateDesktopW(w!("test"), None, None, Default::default(), ALL, None).unwrap();
         SetThreadDesktop(desktop).unwrap();
     }
-    let owner = || unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("STATIC"),
-            None,
-            WINDOW_STYLE::default(),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            None,
-            None,
-        )
-        .unwrap()
-    };
-    let window = owner();
+    let window = owner().unwrap();
     let sequence = || unsafe { GetClipboardSequenceNumber() };
     let put = |text: &str| copy(window, Clip::Text(text.into())).unwrap();
     let has = |format: u32| unsafe { IsClipboardFormatAvailable(format) }.is_ok();
@@ -502,7 +507,7 @@ fn an_accepted_copy_removes_the_old_content_and_spares_a_newer_one() {
 
     // As the history writer copies: its window is gone before anyone asks for the number.
     let claim = Claim::new(window).unwrap();
-    let writer = owner();
+    let writer = owner().unwrap();
     let written = claim.image(writer, &image, b"png").unwrap().unwrap();
     unsafe { DestroyWindow(writer).unwrap() };
     assert_eq!(written, sequence());

@@ -418,7 +418,7 @@ impl Library {
         self.loading = false;
         self.all = entries;
         let mut out = Vec::new();
-        self.filter(&mut out);
+        self.filter(now(), &mut out);
         let is_there = |look: &mut Look| {
             let key = Key::Cloud(look.id.clone());
             self.all.iter().any(|entry| entry.key == key)
@@ -457,7 +457,7 @@ impl Library {
             self.update_controls();
             out.push(Effect::Redraw(self.bounds));
         } else {
-            self.filter(&mut out);
+            self.filter(now(), &mut out);
         }
         out
     }
@@ -618,8 +618,8 @@ impl Library {
         }
     }
 
-    fn filter(&mut self, out: &mut Vec<Effect<Command>>) {
-        let (now, only) = (now(), self.only());
+    fn filter(&mut self, now: u64, out: &mut Vec<Effect<Command>>) {
+        let only = self.only();
         let shown = self.all.iter().enumerate().filter(|(_, entry)| {
             self.place.is_none_or(|place| place == entry.place()) && self.fits(entry, only, now)
         });
@@ -638,7 +638,7 @@ impl Library {
             before.retain(|key| shown.contains(key));
         }
         self.layout_rows();
-        self.update_controls();
+        self.update_controls_at(now);
         self.requested.clear();
         self.request(out);
         out.push(Effect::Redraw(self.bounds));
@@ -660,7 +660,7 @@ impl Library {
     fn filtered(&mut self, out: &mut Vec<Effect<Command>>) {
         self.let_go();
         self.scroll.set(0.0, 0.0, 0.0);
-        self.filter(out);
+        self.filter(now(), out);
     }
 
     fn let_go(&mut self) {
@@ -873,6 +873,10 @@ impl Library {
     }
 
     fn update_controls(&mut self) {
+        self.update_controls_at(now());
+    }
+
+    fn update_controls_at(&mut self, now: u64) {
         let chosen = self.chosen();
         let counts = ACTS.map(|act| self.command_for(act, &chosen).map_or(0, |(count, _)| count));
         for (index, (act, count)) in ACTS.into_iter().zip(counts).enumerate() {
@@ -895,7 +899,6 @@ impl Library {
             }
             self.look = Some(look);
         }
-        let now = now();
         let ending = |entry: &&Entry| ending(entry, now).is_some();
         let soon = self.all.iter().filter(ending).count();
         let failed = self.all.iter().filter(|entry| self.has_failed(entry));
@@ -2026,6 +2029,16 @@ impl Surface for Library {
 }
 
 impl Library {
+    pub(super) fn focused(&mut self, now: u64, out: &mut Vec<Effect<Command>>) {
+        let stale = self.all.iter().any(|entry| {
+            let ends = |left: u64| entry.ends.is_some_and(|at| at <= now + left);
+            let older = entry.older.iter().any(|link| link.expires_at <= now);
+            older || ends(0) || entry.safe && ends(SAFE_MS)
+        });
+        out.push(Effect::Command(Command::Focused { stale }));
+        self.filter(now, out);
+    }
+
     fn handle(&mut self, event: &Event) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
         let hovered = |library: &Self| Some(library.hit(library.pointer?)?.0);
@@ -2045,17 +2058,7 @@ impl Library {
                 out.push(Effect::Redraw(self.bounds));
                 return out;
             }
-            Event::Focus(true) => {
-                let now = now();
-                let stale = self.all.iter().any(|entry| {
-                    let ends = |left: u64| entry.ends.is_some_and(|at| at <= now + left);
-                    let older = entry.older.iter().any(|link| link.expires_at <= now);
-                    older || ends(0) || entry.safe && ends(SAFE_MS)
-                });
-                out.push(Effect::Command(Command::Focused { stale }));
-                // What is due comes nearer by itself.
-                self.filter(&mut out);
-            }
+            Event::Focus(true) => self.focused(now(), &mut out),
             Event::Focus(false) => {
                 if self.press.take().is_some_and(|press| press.runs()) {
                     // The empty circles go.

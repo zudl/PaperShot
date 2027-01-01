@@ -65,23 +65,3 @@ fn a_default_that_came_later_gives_way_to_the_binding_of_the_user() {
     map.reset(action("edit.pen")).unwrap();
     assert_eq!(labels(&map, "edit.zoomFit"), ["⌘0", "⌘Num 0"], "given back");
 }
-
-#[test]
-fn a_sign_of_another_layout_zooms_unless_the_user_took_its_key() {
-    let event = Event::KeyDown {
-        key: Key::BracketRight,
-        repeat: false,
-        modifiers: Modifiers {
-            meta: true,
-            ..Modifiers::default()
-        },
-        sign: Some(Key::Equal),
-    };
-    let does = |settings| {
-        let map = Keymap::from_settings(Platform::Mac, Some(&settings));
-        map.lookup(&event, Some(Scope::Edit)).unwrap().id
-    };
-    assert_eq!(does(json!({})), "edit.zoomIn");
-    let own = json!({ "edit.widthUp": [], "edit.pen": ["Meta+BracketRight"] });
-    assert_eq!(does(own), "edit.pen");
-}

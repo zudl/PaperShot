@@ -56,7 +56,8 @@ done
 chmod -R go+rX "$app"
 brand_mac_sign "$app"
 
-commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)$(git diff --quiet HEAD -- . 2>/dev/null || echo -dirty)"
+dirty="$(git status --porcelain -- . 2>/dev/null || echo unknown)"
+commit="$(git rev-parse HEAD 2>/dev/null || echo unknown)${dirty:+-dirty}"
 rm -rf "${output:?}" "${CARGO_TARGET_DIR:?}/${profile:?}/$BRAND_NAME.commit"
 mv "$app" "$output"
 echo "$commit" >"$CARGO_TARGET_DIR/$profile/$BRAND_NAME.commit"

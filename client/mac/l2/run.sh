@@ -94,7 +94,9 @@ awake=$!
 idle() { ioreg -r -d 1 -c IOHIDSystem | awk '/"HIDIdleTime"/ {print int($NF / 1e9); exit}'; }
 take() { mkdir "$lock" 2>/dev/null && owned=1 && echo "l2 $$" >"$lock/owner"; }
 
-commit="$(git -C "$here" rev-parse HEAD)$(git -C "$here" diff --quiet HEAD -- "$client" || echo -dirty)"
+dirty="$(git -C "$here" status --porcelain -- "$client")"
+[ -n "$build" ] || [ -z "$dirty" ] || { echo "uncommitted changes in $client: run with --build" >&2; exit 2; }
+commit="$(git -C "$here" rev-parse HEAD)${dirty:+-dirty}"
 if [ -n "$build" ] && [ "$client/target/release" != "$release" ]; then
     "$client/mac/scripts/bundle.sh" || exit 2
 fi

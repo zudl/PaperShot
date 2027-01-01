@@ -52,45 +52,39 @@ place="$work/Applications" folder="$work/data"
 fresh() { # <version> <certificate> [program]
     unpacked() { :; }
     started() { :; }
-    rm -rf "$place" "$folder" "$work/said"
+    rm -rf "$place" "$folder"
     mkdir "$place" "$folder"
     app "$1" "$2" "$place" "${3:-}"
 }
+reached() { # <step>
+    for _ in {1..100}; do ! grep -qsE "^($1|ended)" "$work/said" || return 0; sleep 0.1; done
+    echo "not $1 in 10 s" >&2
+    exit 1
+}
 # The old process, step by step. What a case does meanwhile: `unpacked` after the check, `started` when the new copy waits.
 update() {
-    local input="$work/input.$RANDOM" process
-    mkfifo "$input"
-    "$place/Update Check.app/Contents/MacOS/check" --update "$work/first.zip" "$version" "$folder" <"$input" >"$work/said" &
-    process=$!
-    exec 7>"$input"
-    for _ in {1..50}; do [ -d "$folder/new" ] || ! kill -0 $process 2>/dev/null || sleep 0.1; done
-    sleep 0.7
-    unpacked
-    echo >&7 2>/dev/null || true
-    sleep 0.7
-    started
-    echo >&7 2>/dev/null || true
-    exec 7>&-
-    wait $process || true
-    cat "$work/said"
+    rm -f "$work/said"
+    { reached unpacked; unpacked; echo; reached waits; started; echo; } |
+        { "$place/Update Check.app/Contents/MacOS/check" --update "$work/first.zip" "$version" "$folder" || echo ended; } |
+        tee "$work/said" | sed -E '/^(unpacked|waits|ended)$/d'
 }
 said() { # <lines>
     for _ in {1..50}; do [ "$(cat "$place/started.txt" 2>/dev/null | wc -l)" -ge "$1" ] && break; sleep 0.2; done
     paste -sd, "$place/started.txt" | sed 's/ *,/,/g; s/ *$//'
 }
 there() { plutil -extract CFBundleShortVersionString raw "$place/Update Check.app/Contents/Info.plist"; }
-trap '' PIPE
 
 archive "$version" first
 fresh 0.0.9 first
-started() { check 'nothing happens while the old one runs' 0.0.9 "$(there)"; }
+started() { there >"$work/meanwhile"; }
 update
+check 'nothing happens while the old one runs' 0.0.9 "$(cat "$work/meanwhile")"
 check 'replaced after it has ended, then started' "0.0.9 ends,$version starts" "$(said 2)"
 check 'the new one is in its place' "$version" "$(there)"
 check 'the old one is kept in the data folder' 0.0.9 "$(plutil -extract CFBundleShortVersionString raw "$folder"/new/*/*.app/Contents/Info.plist)"
 check 'nothing else is beside it' 'Update Check.app started.txt' "$(LC_ALL=C ls -A "$place" | paste -sd' ' -)"
 check 'nobody else can open that folder' 700 "$(stat -f %Lp "$folder/new")"
-codesign --verify --strict "$place/Update Check.app" && check 'its signature holds' 1 1
+check 'its signature holds' holds "$(codesign --verify --strict "$place/Update Check.app" 2>&1 && echo holds || echo "codesign: $?")"
 
 fresh 0.0.9 first "$preset"
 "$place/Update Check.app/Contents/MacOS/check"
@@ -110,7 +104,7 @@ check 'any other one too' '0.0.9 ends,0.0.8 starts' "$(said 2)"
 
 fresh 0.0.9 first
 unpacked() { local new; new="$(ls -d "$folder"/new/*)"; rm -rf "${new:?}"/*.app; app "$version.1" first "$new"; }
-check 'another copy in the data folder, with the same certificate' 'The update did not pass the check of its signature.' "$(update)"
+check 'another copy in the data folder, with the same certificate' 'The update failed signature verification.' "$(update)"
 fresh 0.0.9 first
 started() { local new; new="$(ls -d "$folder"/new/*)"; rm -rf "${new:?}"/*.app; app "$version.1" first "$new"; }
 update

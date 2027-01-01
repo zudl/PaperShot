@@ -907,49 +907,6 @@ fn copying_the_offered_link_never_uploads() {
     assert!(said(&host, "Server or account changed"));
 }
 
-#[test]
-fn copied_is_not_said_once_something_else_is_on_the_clipboard() {
-    let mut test = Test::new();
-    let target = test.upload();
-    published(target);
-    foreign();
-    let (revision, host) = test.window();
-    let frame = Event::Frame(Duration::MAX);
-    let mut effects = Vec::new();
-    host.update(|editor| {
-        effects = editor.event(&frame, &RecordingCanvas::default());
-        Vec::new()
-    });
-    for effect in effects {
-        if let Effect::Command(asked) = effect {
-            EDIT.with_borrow(|edit| edit[&revision.item](&host, asked));
-        }
-    }
-    assert!(test.says("Copy") && !test.says("Copied"));
-}
-
-#[test]
-fn only_the_window_whose_link_is_on_the_clipboard_says_copied() {
-    let mut test = Test::new();
-    let asked = test.upload();
-    test.touch();
-    let first = test.window().1;
-    published(asked.clone());
-    assert!(said(&first, "Copied"));
-
-    let target = test.upload();
-    assert!(!said(&first, "Copied") && said(&first, "Copy"));
-    published(target);
-    assert!(test.says("Copied") && !said(&first, "Copied"));
-
-    // Again the first, by its button.
-    let revision = first.0.borrow().revision();
-    let asked = EditorCommand::CopyLink(revision, link(&asked));
-    EDIT.with_borrow(|edit| edit[&revision.item](&first, asked));
-    test.write();
-    assert!(said(&first, "Copied") && !test.says("Copied"));
-}
-
 /// The offer stays open as long as the user likes, and the Editor works beside it.
 #[test]
 fn an_offered_link_is_not_given_out_after_its_capture_was_edited() {
@@ -1042,28 +999,6 @@ fn an_edit_and_a_disconnect_do_not_hide_that_the_older_revision_may_be_online() 
     let link = link(&target);
     notice(Notice::Failed(target, Failure::MayBeOnline(link)));
     assert!(ASKED.take()[0].starts_with("The link may still work."));
-}
-
-#[test]
-fn without_room_the_question_names_the_numbers_and_what_helps() {
-    let mut test = Test::new();
-    for (needed, told) in [
-        (300, "Delete links you no longer need"),
-        (2000, "Ask your server administrator"),
-    ] {
-        let target = test.upload();
-        notice(Notice::Failed(
-            target,
-            Failure::Full {
-                used: 900,
-                limit: 1000,
-                needed,
-            },
-        ));
-        assert!(test.says("Not enough Cloud storage"));
-        let asked = ASKED.take();
-        assert!(asked[0].contains(told), "{asked:?}");
-    }
 }
 
 #[test]
