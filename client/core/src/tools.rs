@@ -519,6 +519,10 @@ impl Annotator {
         (waits && self.has_crop()).then(|| self.to_surface(self.crop().into()))
     }
 
+    pub fn has_pending_crop(&self) -> bool {
+        self.new_crop.is_some()
+    }
+
     /// Includes the gesture or text in progress, not a crop that waits.
     pub fn document(&self) -> &Document {
         self.draft.as_ref().unwrap_or(self.edits.document())

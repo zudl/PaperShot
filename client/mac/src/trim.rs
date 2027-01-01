@@ -56,7 +56,7 @@ pub fn open(
     );
     let initial = surface.current();
     let media = Rc::new(RefCell::new(None::<Media>));
-    let title = path.file_stem().unwrap_or_default().to_string_lossy();
+    let title = opened.item.name();
     let screen = display.and_then(|display| display.screen(mtm));
     let screen = screen.or_else(|| NSScreen::mainScreen(mtm));
     let scale = screen

@@ -267,7 +267,7 @@ impl App {
 
     fn store_trim(&self, recording: &trim::Opened, store: Store) {
         let id = recording.item.meta.created_at;
-        self.captures.trim(id, &store, |stored| {
+        self.captures.trim(id, &store.clone(), |stored| {
             let orders = self.captures.writer.clone();
             let cut = |from: &Path, to: &Path, range, movie: &Arc<media::Movie>| {
                 media::trim(from, to, range, movie)

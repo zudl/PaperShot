@@ -241,6 +241,11 @@ impl<S: Surface + 'static> Open<S> {
                 }
                 Effect::StartDrag(files) => view.start_drag(&files),
                 Effect::MoveWindow => view.ivars().moves.set(true),
+                Effect::Title(title) => {
+                    if let Some(window) = view.window() {
+                        window.setTitle(&NSString::from_str(&title));
+                    }
+                }
             }
         }
     }
@@ -1100,6 +1105,7 @@ impl SurfaceView {
             Cursor::Crosshair => NSCursor::crosshairCursor(),
             Cursor::Move => NSCursor::openHandCursor(),
             Cursor::Moving => NSCursor::closedHandCursor(),
+            Cursor::Text => NSCursor::IBeamCursor(),
             Cursor::ResizeHorizontal => resize(NSCursorFrameResizePosition::Left, all),
             Cursor::ResizeVertical => resize(NSCursorFrameResizePosition::Top, all),
             Cursor::ResizeFalling => resize(NSCursorFrameResizePosition::TopLeft, all),

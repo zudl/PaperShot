@@ -27,8 +27,7 @@ pub(crate) fn open(
     closed: impl Fn() + 'static,
 ) -> Result<Host<Editor>> {
     let Opened { item, original, .. } = opened;
-    let title = item.output.file_stem().unwrap_or_default();
-    let title = title.to_string_lossy().into_owned();
+    let title = item.name();
     // The files carry no scale: that of the monitor gives lines the width they have in the
     // overlay.
     let scale = host::scale_of(monitor)?;

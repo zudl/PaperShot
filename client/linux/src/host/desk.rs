@@ -247,6 +247,7 @@ impl Desk {
             Cursor::Crosshair => "crosshair",
             Cursor::Move => "grab",
             Cursor::Moving => "grabbing",
+            Cursor::Text => "text",
             Cursor::ResizeHorizontal => "ew-resize",
             Cursor::ResizeVertical => "ns-resize",
             Cursor::ResizeFalling => "nwse-resize",

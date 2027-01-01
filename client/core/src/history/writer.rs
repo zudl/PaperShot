@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::{fs, io};
 
-use super::{History, Hold, Item, UploadItem, now};
+use super::{History, Hold, Item, Label, UploadItem, now};
 use crate::brand::NAME;
 use crate::canvas::{Canvas, Image};
 use crate::document::{Document, Source, cut};
@@ -81,7 +81,7 @@ pub struct Capture<S: Shell> {
 /// Gets the count of the clipboard after the copy.
 type Captured = Box<dyn FnOnce(Opened, HandedOut, Option<isize>) + Send>;
 
-/// A file that later edits leave alone, when `hand_out` asked for it.
+/// A file that later edits and names leave alone, when `hand_out` asked for it.
 pub type HandedOut = Option<PathBuf>;
 
 pub struct Edit<S: Shell> {
@@ -91,7 +91,7 @@ pub struct Edit<S: Shell> {
     pub document: Document,
     pub copy: Option<S::Claim>,
     pub copied: Change,
-    pub hand_out: bool,
+    pub hand_out: Option<Label>,
     pub stored: Stored,
 }
 
@@ -142,7 +142,7 @@ pub struct Trim {
     pub range: Option<Range>,
     /// `None`: `range` is the whole recording or already stored.
     pub export: io::Result<Option<Export>>,
-    pub hand_out: bool,
+    pub hand_out: Option<Label>,
     pub hold: Hold,
     pub stored: Stored,
 }
@@ -187,6 +187,12 @@ pub enum Order<S: Shell> {
     Flush(Sender<bool>),
     Recorded(Recorded<S>),
     Trim(Trim),
+    /// To that of `label`, which is refused when it is not stored.
+    Rename {
+        id: u64,
+        label: Label,
+        stored: Stored,
+    },
     Retention(u16),
     Library(LibraryOrder),
     /// `None`: every link stays.
@@ -212,6 +218,7 @@ pub fn drain<S: Shell>(orders: &Sender<Order<S>>, limit: Duration) -> Option<boo
     }
 }
 
+pub(crate) const RENAME_FAILED: &str = "Rename failed";
 const NOT_ENCODED: &str = "The image could not be encoded: nothing was copied or saved.";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -285,6 +292,17 @@ impl<S: Shell> Writer<S> {
             Order::Trim(trim) => {
                 let (result, stored) = self.trim(trim);
                 self.answer(result, stored, "Could not save the trim.");
+            }
+            Order::Rename { id, label, stored } => {
+                let history = self.history();
+                let renamed = history.and_then(|all| all.rename(id, &label.name).cloned());
+                if renamed.is_err() {
+                    label.refuse();
+                    self.kept = false;
+                }
+                let renamed = renamed.map(|item| (item, None));
+                let renamed = renamed.map_err(|_| RENAME_FAILED);
+                self.shell.post(move || stored(renamed));
             }
             Order::Retention(days) => {
                 if let Ok(history) = &mut self.history {
@@ -366,7 +384,7 @@ impl<S: Shell> Writer<S> {
         let history = self.history()?;
         let item = history.items().last().expect("just added").clone();
         let hold = history.hold(item.meta.created_at);
-        let file = handed_out(&item, hand_out)?;
+        let file = hand_out.then(|| item.snapshot()).transpose()?;
         let opened = Opened {
             item,
             hold,
@@ -389,7 +407,7 @@ impl<S: Shell> Writer<S> {
         let history = self.history()?;
         let item = history.adopt(created_at, file, size)?.clone();
         let hold = history.hold(created_at);
-        let file = handed_out(&item, true)?;
+        let file = Some(item.snapshot()?);
         let recording = self.shell.open_recording(item.clone(), hold);
         let recording = recording.inspect_err(|error| {
             let what = "Could not show the recording. It is in the history.";
@@ -434,7 +452,7 @@ impl<S: Shell> Writer<S> {
                 }
                 item
             };
-            let file = handed_out(&item, hand_out)?;
+            let file = handed_out(&item, hand_out.as_ref())?;
             Ok((item, file))
         };
         (store(), stored)
@@ -453,7 +471,7 @@ impl<S: Shell> Writer<S> {
             let export = export?;
             let rendered = export.as_ref().map(|file| file.0.as_path());
             let item = self.history()?.trim(id, range, rendered)?;
-            Ok((item.clone(), handed_out(item, hand_out)?))
+            Ok((item.clone(), handed_out(item, hand_out.as_ref())?))
         };
         (store(), stored)
     }
@@ -538,6 +556,9 @@ fn is_recording(item: &Item) -> bool {
     item.output.extension().is_some_and(|kind| kind != "png")
 }
 
-fn handed_out(item: &Item, hand_out: bool) -> io::Result<HandedOut> {
-    hand_out.then(|| item.snapshot()).transpose()
+fn handed_out(item: &Item, hand_out: Option<&Label>) -> io::Result<HandedOut> {
+    Ok(hand_out
+        .map(|label| label.hand_out(item))
+        .transpose()?
+        .flatten())
 }

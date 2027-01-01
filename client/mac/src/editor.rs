@@ -39,8 +39,7 @@ pub fn open(
     let shown = Editor::first_shown(&item, original.size);
     let fit = |_, room| Editor::window_size(shown, scale, room);
     let frame = beside_others(mtm, centred_on(screen, Size::default(), fit));
-    let title = item.output.file_stem().unwrap_or_default();
-    let title = title.to_string_lossy().into_owned();
+    let title = item.name();
     let surface = Editor::new(Platform::Mac, keymap, original, scale, item, settings);
     let kind = Kind::Capture { title: &title };
     let tab: Rc<OnceCell<Host<Ear>>> = Rc::default();

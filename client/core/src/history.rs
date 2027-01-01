@@ -1,12 +1,14 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -55,6 +57,18 @@ pub struct Meta {
     /// Its time never ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
+    /// Given by the user, without the extension; the file here keeps its own. Older versions drop it.
+    #[serde(
+        default,
+        deserialize_with = "text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
+}
+
+/// Anything else is no reason to lose the rest.
+fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(from)?.as_str().map(Into::into))
 }
 
 impl Meta {
@@ -71,6 +85,7 @@ impl Meta {
             uploads: Vec::new(),
             trim: None,
             keep: false,
+            name: None,
         }
     }
 
@@ -107,6 +122,7 @@ impl Meta {
             // It says where the output is.
             trim: trim.map(|trim| Range::deserialize(trim).unwrap_or(Range { start: 0, end: 0 })),
             keep: field(value, "keep").unwrap_or_default(),
+            name: field(value, "name"),
             ..Self::new(0, field(value, "size").unwrap_or_default())
         }
     }
@@ -149,6 +165,78 @@ const META: &str = "meta.json";
 const ORIGINAL: &str = "original.png";
 pub(crate) const DELETED: &str = ".deleted-";
 const MEDIA: [&str; 3] = ["png", "mp4", "gif"];
+const NAME_LETTERS: usize = 80;
+/// Linux takes 255, with the extension and what a copy adds.
+const NAME_BYTES: usize = 240;
+
+/// `name` as the stem of a file on any system. Empty: nothing is left of it.
+pub(crate) fn safe_stem(name: &str) -> String {
+    const EDGES: [char; 2] = [' ', '.'];
+    // On one of the systems: files travel.
+    let forbidden = |letter: char| letter.is_control() || r#"<>:"/\|?*"#.contains(letter);
+    let name = name.replace(forbidden, "-");
+    let mut bytes = 0;
+    let fits = |letter: &char| {
+        bytes += letter.len_utf8();
+        bytes <= NAME_BYTES
+    };
+    let letters = name.trim_matches(EDGES).chars().take(NAME_LETTERS);
+    let mut stem: String = letters.take_while(fits).collect();
+    stem.truncate(stem.trim_end_matches(EDGES).len());
+    // The history has a file of this name.
+    if stem.eq_ignore_ascii_case("original") || is_device(&stem) {
+        stem = "Capture".into();
+    }
+    stem
+}
+
+/// Windows opens no file of this name, whatever its extension.
+fn is_device(stem: &str) -> bool {
+    let first = stem.split('.').next().unwrap_or_default();
+    let first = first.trim_end().to_ascii_uppercase();
+    let numbered = first.strip_prefix("COM").or(first.strip_prefix("LPT"));
+    ["CON", "PRN", "AUX", "NUL"].contains(&&*first)
+        || numbered.is_some_and(|number| {
+            let mut digits = number.chars();
+            matches!(digits.next(), Some('1'..='9' | '¹' | '²' | '³')) && digits.next().is_none()
+        })
+}
+
+/// The name on the screen when an output was asked for: it goes out under this one or not at all.
+#[derive(Clone, Debug, Default)]
+pub struct Label {
+    pub name: String,
+    refused: Arc<AtomicBool>,
+}
+
+impl Label {
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            ..Self::default()
+        }
+    }
+
+    /// It was not stored.
+    pub fn refuse(&self) {
+        self.refused.store(true, Ordering::Release);
+    }
+
+    pub fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn hand_out(&self, item: &Item) -> io::Result<Option<PathBuf>> {
+        let given = (!self.is_refused()).then(|| item.snapshot_as(&self.name));
+        given.transpose()
+    }
+}
+
+impl PartialEq for Label {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -170,6 +258,28 @@ impl Item {
         let edited = || (self.meta.rev > 0).then(written).flatten();
         let updated = self.meta.updated_at.or_else(edited);
         updated.unwrap_or_else(|| self.meta.captured())
+    }
+
+    /// What the user calls it: the name of every file it gives away, without the extension.
+    pub fn name(&self) -> String {
+        self.name_for(self.meta.name.as_deref().unwrap_or_default())
+    }
+
+    /// Of `typed`. Nothing: that of its file.
+    pub(crate) fn name_for(&self, typed: &str) -> String {
+        let given = safe_stem(typed);
+        if given.is_empty() {
+            let own = self.output.file_stem().unwrap_or_default();
+            return own.to_string_lossy().into_owned();
+        }
+        given
+    }
+
+    pub(crate) fn kind(&self) -> Cow<'_, str> {
+        self.output
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
     }
 
     pub(crate) fn directory(&self) -> Option<&Path> {
@@ -240,6 +350,10 @@ impl Item {
     /// A file for other applications, which may read it long after later edits have replaced
     /// `output`: this revision of it, `<item>/<rev>/<name>`. Never the only one: they may move it.
     pub fn snapshot(&self) -> io::Result<PathBuf> {
+        self.snapshot_as(&self.name())
+    }
+
+    fn snapshot_as(&self, name: &str) -> io::Result<PathBuf> {
         let rev = self.meta.output_rev;
         let dir = if self.meta.trim.is_some() {
             // The cut itself is in the one without.
@@ -249,7 +363,7 @@ impl Item {
         };
         let item = self.directory().ok_or(io::ErrorKind::InvalidInput)?;
         let dir = item.join(dir);
-        let file = dir.join(self.output.file_name().unwrap_or_default());
+        let file = dir.join(format!("{name}.{}", self.kind()));
         if !file.exists() {
             fs::create_dir_all(&dir)?;
             fs::hard_link(&self.output, &file)?;
@@ -609,6 +723,20 @@ impl History {
         Ok(())
     }
 
+    /// Not an edit: links and dates stay.
+    pub fn rename(&mut self, id: u64, name: &str) -> io::Result<&Item> {
+        let mut items = self.items.iter_mut();
+        let item = items
+            .find(|item| item.meta.created_at == id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        let meta = Meta {
+            name: (name != item.name_for("")).then(|| name.into()),
+            ..item.meta.clone()
+        };
+        item.change(meta)?;
+        Ok(item)
+    }
+
     /// `name` is the file name of the output, `created_at` is epoch ms.
     pub fn add(
         &mut self,
@@ -949,7 +1077,13 @@ fn load(
             }
         };
         let created_at = id.unwrap_or(modified.as_millis() as u64);
-        let meta = Meta::new(created_at, size);
+        // A folder of a revision can hold what a redaction has hidden since.
+        let rev = first_free(dir)?;
+        let meta = Meta {
+            rev,
+            output_rev: rev,
+            ..Meta::new(created_at, size)
+        };
         meta.save(&path)?;
         meta
     };
@@ -975,6 +1109,18 @@ fn load(
         meta.save(&path)?;
     }
     Ok(Some(Item { output, meta }))
+}
+
+/// Above every revision with a folder in `dir`.
+fn first_free(dir: &Path) -> io::Result<u64> {
+    let mut free = 0;
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let name = name.to_str().unwrap_or_default();
+        let rev = name.strip_suffix("-shared").unwrap_or(name).parse::<u64>();
+        free = free.max(rev.map_or(0, |rev| rev.saturating_add(1)));
+    }
+    Ok(free)
 }
 
 /// What serde says of text that is not the format.
@@ -1359,6 +1505,73 @@ mod tests {
         assert_eq!(root.open(1).items(), history.items());
         root.open(30 * DAY_MS + 2);
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_name_survives_edits_and_a_restart_and_leaves_links_and_dates() {
+        let root = Root::new("rename");
+        let mut history = root.open(1);
+        history.add(1, "a.png", SIZE, &png()).unwrap();
+        let handed_out = history.items()[0].snapshot().unwrap();
+        let before = history.items()[0].clone();
+        let renamed = history.rename(1, "Orders").unwrap().clone();
+        assert_eq!((&renamed.output, renamed.meta.rev), (&before.output, 0));
+        assert_eq!(renamed.updated(), before.updated());
+        assert!(renamed.snapshot().unwrap().ends_with("1/0/Orders.png"));
+        assert!(handed_out.exists());
+
+        history.edit(1, document(1), &png()).unwrap();
+        let history = root.open(1);
+        assert_eq!(history.items()[0].name(), "Orders");
+        let mut history = history;
+        assert_eq!(history.rename(1, "a").unwrap().name(), "a");
+    }
+
+    #[test]
+    fn no_name_leaves_its_folder_or_is_refused_by_a_system() {
+        let root = Root::new("names");
+        let mut history = root.open(1);
+        history.add(1, "a.png", SIZE, &png()).unwrap();
+        let long = "\u{1f600}".repeat(90);
+        for (name, file) in [
+            ("../../b", "-..-b.png"),
+            (" a:b\\c\n. ", "a-b-c-.png"),
+            ("original", "Capture.png"),
+            ("nul.txt", "Capture.png"),
+            ("com10", "com10.png"),
+            (" .. ", "a.png"),
+            (&long, &format!("{}.png", &long[..240])),
+        ] {
+            let item = history.rename(1, name).unwrap();
+            let expected = root.0.join("1/0").join(file);
+            assert_eq!(item.snapshot().unwrap(), expected);
+            assert!(expected.is_file());
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_capture_never_gives_out_what_was_there_before_a_redaction() {
+        let root = Root::new("rebuilt");
+        let mut history = root.open(1);
+        history.add(1, "a.png", SIZE, &png()).unwrap();
+        let before = history.items()[0].snapshot().unwrap();
+        let redacted = [&png()[..], b" redacted"].concat();
+        history.edit(1, document(1), &redacted).unwrap();
+        let meta = root.0.join("1").join(META);
+        let mut value: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        value["name"] = 5.into();
+        fs::write(&meta, value.to_string()).unwrap();
+        assert_eq!(
+            root.open(1).items(),
+            history.items(),
+            "only the name is lost"
+        );
+
+        fs::write(&meta, "{").unwrap();
+        let mut history = root.open(1);
+        let given = history.upload_item(1).unwrap().unwrap().snapshot;
+        assert_eq!(fs::read(given).unwrap(), redacted);
+        assert_eq!(fs::read(before).unwrap(), png());
     }
 
     #[test]

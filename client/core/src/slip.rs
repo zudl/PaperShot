@@ -69,7 +69,7 @@ pub(crate) fn soft(part: f64) -> f64 {
 }
 
 /// The first `part` of the length of `lines`.
-pub(crate) fn drawn(lines: [Point; 3], part: f64) -> Path {
+fn drawn(lines: [Point; 3], part: f64) -> Path {
     let [a, b, c] = lines;
     let length = |from: Point, to: Point| (to.x - from.x).hypot(to.y - from.y);
     let along = |from: Point, to: Point, part: f64| {

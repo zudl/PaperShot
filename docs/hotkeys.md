@@ -18,7 +18,7 @@ Fixed holds: centre ⌥/Alt (the pressed point is the middle; live; at an edge b
 
 ## Edit
 
-Text focus keeps modified shortcuts. Esc ends editing, Enter commits, Shift+Enter adds a line. Crop applies on Enter or double-click. Shift constrains angles and proportions. ⌥/Alt centres shapes, crops and handles except text, pen and steps. Number and colour fields accept Enter and cancel on Esc. Tab switches size fields. Editor: a mouse wheel, pinch or Cmd/Ctrl+scroll zooms; two fingers or Space+drag pan. Zoom defaults give way to a user's binding. While resizing, Shift inverts the lock.
+Text focus keeps modified shortcuts. Esc ends editing, Enter commits, Shift+Enter adds a line. Crop applies on Enter or double-click. Shift constrains angles and proportions. ⌥/Alt centres shapes, crops and handles except text, pen and steps. Number, colour, name fields: Enter accepts, Esc cancels. Tab switches size fields. Editor: a mouse wheel, pinch or Cmd/Ctrl+scroll zooms; two fingers or Space+drag pan. Zoom defaults give way to a user's binding. While resizing, Shift inverts the lock.
 
 ## Record
 

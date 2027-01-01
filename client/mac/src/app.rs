@@ -789,7 +789,7 @@ impl App {
     fn store_trim(&self, recording: &trim::Opened, store: Store) {
         let id = recording.item.meta.created_at;
         let writer = self.captures.writer.clone();
-        self.captures.trim(id, &store, |stored| {
+        self.captures.trim(id, &store.clone(), |stored| {
             self.captures.exports.write(
                 System,
                 writer,

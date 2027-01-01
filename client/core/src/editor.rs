@@ -13,7 +13,8 @@ use crate::document::{Document, Source};
 use crate::ear;
 use crate::event::{Button, Event, Key, Modifiers, View};
 use crate::geometry::{PixelRect, PixelSize, Point, Rect, Size};
-use crate::history::{Item, Revision};
+use crate::history::writer::RENAME_FAILED;
+use crate::history::{Item, Label, Revision};
 use crate::keymap::{ACTIONS, Keymap, Platform, Scope};
 use crate::surface::{Cursor, Effect, Surface};
 use crate::title::{Clicked, Offer, Title};
@@ -48,7 +49,7 @@ impl Output {
 
     /// Needs a file that later edits leave alone.
     pub fn hands_out(self) -> bool {
-        matches!(self, Self::CopyFile | Self::Save)
+        matches!(self, Self::CopyFile | Self::Save | Self::Upload)
     }
 }
 
@@ -486,6 +487,7 @@ pub enum Command {
     Store {
         document: Document,
         output: Option<Output>,
+        label: Label,
     },
     Edited,
     Remember([ToolSettings; 2]),
@@ -502,6 +504,9 @@ pub enum Command {
     /// Answered by `compare_clipboard`.
     CheckLink,
     Reveal(PathBuf),
+    /// Answered by `Editor::renamed`.
+    Rename(Label),
+    Library,
     /// The capture and its files on the server.
     Delete,
 }
@@ -608,7 +613,7 @@ impl Editor {
     ) -> Self {
         let framed = original.pixels.get(3).is_none_or(|alpha| *alpha == 255);
         let view = View::default();
-        let title = Title::new(platform, keymap.clone());
+        let title = Title::new(platform, keymap.clone(), item.name());
         let document = item.meta.document.clone();
         let session = Session::new(platform, keymap, original, density, document, settings);
         Self {
@@ -753,7 +758,8 @@ impl Editor {
                 self.item = item;
                 if copies {
                     self.copied = document;
-                    if !self.closing {
+                    let refused = self.title.status() == Some(&Status::Failed(RENAME_FAILED));
+                    if !self.closing && !refused {
                         self.say("Copied", &mut out);
                     }
                 }
@@ -770,7 +776,7 @@ impl Editor {
             }
         }
         self.start_drag(&mut out);
-        if self.closing && self.pending.is_empty() {
+        if self.closing && !self.is_answering() {
             out.push(Effect::Close);
             return out;
         }
@@ -784,6 +790,25 @@ impl Editor {
         self.show_title(&mut out);
         self.plan_store(&mut out);
         self.arm(&mut out);
+        out
+    }
+
+    fn is_answering(&self) -> bool {
+        !self.pending.is_empty() || self.title.is_renaming()
+    }
+
+    /// The answer to `Command::Rename`.
+    pub fn renamed(&mut self, item: Result<Item, &'static str>) -> Vec<Effect<Command>> {
+        let mut out = Vec::new();
+        if item.is_err() {
+            self.pulled = false;
+            out.extend(self.come_back());
+        }
+        self.title.renamed(&mut self.item, item, &mut out);
+        self.start_drag(&mut out);
+        if self.closing && !self.is_answering() {
+            out.push(Effect::Close);
+        }
         out
     }
 
@@ -814,6 +839,10 @@ impl Editor {
         self.pending
             .iter_mut()
             .for_each(|order| order.copies = false);
+        self.come_back()
+    }
+
+    fn come_back(&mut self) -> Vec<Effect<Command>> {
         let closing = std::mem::take(&mut self.closing);
         let shown = closing.then_some(Effect::Command(Command::Hide(false)));
         shown.into_iter().collect()
@@ -843,14 +872,17 @@ impl Editor {
     }
 
     fn is_kept(&self) -> bool {
-        self.pending.is_empty() && self.saved.as_ref() == Some(self.session.annotator.document())
+        !self.is_answering() && self.saved.as_ref() == Some(self.session.annotator.document())
     }
 
     /// Also while an output of what is there already is made.
     fn is_on_disk(&self) -> bool {
-        let document = self.session.annotator.document();
+        let annotator = &self.session.annotator;
+        let document = annotator.document();
         let mut ordered = self.pending.iter().map(|order| &order.document);
-        self.saved.as_ref() == Some(document) && ordered.all(|ordered| ordered == document)
+        !annotator.has_pending_crop()
+            && self.saved.as_ref() == Some(document)
+            && ordered.all(|ordered| ordered == document)
     }
 
     /// What the history has once all is answered.
@@ -870,7 +902,12 @@ impl Editor {
             document: document.clone(),
             copies: output.is_some_and(Output::copies),
         });
-        out.push(Effect::Command(Command::Store { document, output }));
+        let label = self.title.label();
+        out.push(Effect::Command(Command::Store {
+            document,
+            output,
+            label,
+        }));
     }
 
     fn plan_store(&mut self, out: &mut Vec<Effect<Command>>) {
@@ -939,6 +976,7 @@ impl Editor {
     }
 
     fn apply_all(&mut self, text: &dyn TextMeasure, out: &mut Vec<Effect<Command>>) {
+        self.title.keep_name(&self.item, Command::Rename, out);
         self.session.finish(text, out);
         out.extend(self.session.annotator.apply_crop());
         self.session.annotator.fit_canvas(text);
@@ -1257,8 +1295,18 @@ impl Editor {
         text: &dyn TextMeasure,
         out: &mut Vec<Effect<Command>>,
     ) -> Option<Ask> {
-        let timed = matches!(event, Event::Wake | Event::Frame(_));
-        if !timed && self.pan(event, text, out) {
+        let (title, item) = (&mut self.title, &self.item);
+        if title.name_event(event, item, Command::Rename, out) {
+            return None;
+        }
+        if title.is_naming() && matches!(event, Event::KeyDown { .. }) {
+            // As in the fields of the toolbar.
+            let action = self.session.keymap.lookup(event, Some(Scope::Edit))?;
+            return ordered(action.id);
+        }
+        if !matches!(event, Event::View(_) | Event::Wake | Event::Frame(_))
+            && self.pan(event, text, out)
+        {
             return None;
         }
         match *event {
@@ -1280,6 +1328,7 @@ impl Editor {
                 self.session.move_fields(text, out);
                 self.session.set_view(view);
                 self.title.set_view(view, text);
+                self.title.place_field(out);
                 self.place();
                 return None;
             }
@@ -1315,7 +1364,7 @@ impl Editor {
                 if bar {
                     self.session.finish(text, out);
                     self.session.toolbar.close_popover(out);
-                    self.title.event::<Command>(event, out);
+                    self.title.event::<Command>(event, text, out);
                 }
                 if self.title.is_grip(at) || self.session.toolbar.is_grip(at) {
                     out.push(Effect::MoveWindow);
@@ -1325,17 +1374,22 @@ impl Editor {
                 }
             }
             Event::PointerMove { at, .. } => {
-                self.title.event(event, out);
-                if self.title.contains(at) && self.session.holder.is_none() {
+                let over = self.title.contains(at) && self.session.holder.is_none();
+                if over {
                     self.session.leave(text, out);
+                }
+                // After it: the name has a cursor of its own.
+                self.title.event(event, text, out);
+                if over {
                     return None;
                 }
             }
-            Event::PointerUp { .. } => match self.title.event(event, out) {
+            Event::PointerUp { .. } => match self.title.event(event, text, out) {
                 Some(Clicked::Action(id)) => return self.session.perform(id, text, out),
                 Some(Clicked::Delete) => {
                     out.push(Effect::Command(Command::Delete));
                 }
+                Some(Clicked::Library) => out.push(Effect::Command(Command::Library)),
                 Some(Clicked::Show(file)) => out.push(Effect::Command(Command::Reveal(file))),
                 Some(Clicked::Open(url)) => out.push(Effect::Command(Command::Open(url))),
                 Some(Clicked::CopyLink(link)) => {
@@ -1344,7 +1398,7 @@ impl Editor {
                 None => {}
             },
             Event::PointerLeave => {
-                self.title.event(event, out);
+                self.title.event(event, text, out);
             }
             Event::Wake => {
                 let now = Instant::now();
@@ -1386,7 +1440,7 @@ impl Surface for Editor {
     /// item. Hidden meanwhile, it comes back when the edits are not kept.
     fn close(&mut self, text: &dyn TextMeasure) -> Vec<Effect<Command>> {
         let mut out = self.save(text);
-        self.closing = !self.pending.is_empty();
+        self.closing = self.is_answering();
         out.push(if self.closing {
             Effect::Command(Command::Leave)
         } else {

@@ -169,9 +169,9 @@ impl Test {
 
 fn stored(effects: &[Effect<Command>]) -> Option<(usize, Option<Output>)> {
     effects.iter().find_map(|effect| match effect {
-        Effect::Command(Command::Store { document, output }) => {
-            Some((document.annotations.len(), *output))
-        }
+        Effect::Command(Command::Store {
+            document, output, ..
+        }) => Some((document.annotations.len(), *output)),
         _ => None,
     })
 }
@@ -367,9 +367,9 @@ fn an_output_from_a_typed_field_takes_the_value() {
     test.send(Event::Text("200".into()));
     let copied = test.key(Key::KeyC, META);
     let size = copied.iter().find_map(|effect| match effect {
-        Effect::Command(Command::Store { document, output }) => {
-            Some((*output, document.output_size.map(|size| size.width)))
-        }
+        Effect::Command(Command::Store {
+            document, output, ..
+        }) => Some((*output, document.output_size.map(|size| size.width))),
         _ => None,
     });
     assert_eq!(size, Some((Some(Output::Copy), Some(200))));
@@ -424,7 +424,9 @@ fn connecting_again_uploads_the_crop_that_waits() {
     test.0.session.annotator.set_crop::<()>(crop);
     let uploaded = test.key(Key::KeyU, META);
     let stored = uploaded.iter().find_map(|effect| match effect {
-        Effect::Command(Command::Store { document, output }) => Some((document.crop, *output)),
+        Effect::Command(Command::Store {
+            document, output, ..
+        }) => Some((document.crop, *output)),
         _ => None,
     });
     assert_eq!(stored, Some((Some(crop), Some(Output::Upload))));
@@ -444,6 +446,7 @@ fn a_copy_applies_the_pending_crop_that_focus_loss_did_not_commit() {
     test.drag(Point::new(400.0, 260.0));
     test.release(Point::new(400.0, 260.0));
     let before = test.document().crop.expect("initial crop");
+    assert_eq!(cropped(&test.pass(1)), Some(before));
 
     test.key(Key::KeyC, NONE);
     let corner = Point::new(
@@ -457,6 +460,8 @@ fn a_copy_applies_the_pending_crop_that_focus_loss_did_not_commit() {
     let away = test.send(Event::Focus(false));
     assert!(cropped(&away).is_none_or(|crop| crop == before));
     assert_eq!(test.document().crop, Some(before));
+    test.answer(1);
+    assert!(!test.0.title.is_kept());
     let grown = PixelRect {
         width: before.width + 20,
         height: before.height + 10,
@@ -890,4 +895,94 @@ fn marks_are_not_stored_for_a_deletion_but_again_when_it_was_canceled() {
     test.0.stays(None);
     assert!(test.0.deletes());
     assert_eq!(stored(&test.send(Event::Focus(false))), Some((1, None)));
+}
+
+#[test]
+fn a_name_is_typed_after_a_click_and_given_away_only_once_stored() {
+    let mut test = Test::new();
+    let at = Point::new(409.0, 17.0);
+    let hover = |test: &mut Test, at| {
+        test.send(Event::PointerMove {
+            at,
+            modifiers: NONE,
+        })
+    };
+    let moves = |effects: &[Effect<Command>]| effects.contains(&Effect::MoveWindow);
+    let renames = |effects: &[Effect<Command>]| {
+        effects.iter().find_map(|effect| match effect {
+            Effect::Command(Command::Rename(label)) => Some(label.name.clone()),
+            _ => None,
+        })
+    };
+    assert!(!moves(&test.press(at)));
+    assert!(moves(&hover(&mut test, Point::new(413.0, 17.0))));
+    test.release(at);
+    assert!(!test.0.title.is_naming(), "the window was moved");
+    test.press(at);
+    test.release(Point::new(300.0, 17.0));
+    assert!(!test.0.title.is_naming(), "released elsewhere");
+
+    let open = |test: &mut Test| {
+        test.press(at);
+        test.release(at);
+        assert!(test.0.title.is_naming());
+    };
+    open(&mut test);
+    test.send(Event::Text("lost".into()));
+    let tool = test.0.session.annotator.tool();
+    test.key(Key::KeyT, NONE);
+    assert!(test.0.session.annotator.tool() == tool);
+    let dropped = test.key(Key::Escape, NONE);
+    assert_eq!(dropped, [Effect::EditText(None)], "the window stays");
+
+    open(&mut test);
+    test.send(Event::Text("Orders.PNG".into()));
+    // An edit stored meanwhile comes back without the name.
+    test.0.order(Document::default(), None, &mut Vec::new());
+    test.0.stored(Ok(test.1.clone()));
+    assert!(test.0.title.is_naming());
+    let copies = test.key(Key::KeyC, META);
+    let at_of = |wanted: fn(&Command) -> bool| {
+        let mut effects = copies.iter();
+        effects.position(|effect| matches!(effect, Effect::Command(one) if wanted(one)))
+    };
+    let named = at_of(|one| matches!(one, Command::Rename(label) if label.name == "Orders"));
+    let stored = at_of(|one| matches!(one, Command::Store { .. }));
+    assert!(named.is_some() && named < stored, "a copy has the new name");
+    test.0.stored(Ok(test.1.clone()));
+    let text = RecordingCanvas::default();
+    let drags = |effects: &[Effect<Command>], name: &str| {
+        effects.iter().any(
+            |effect| matches!(effect, Effect::Command(Command::Drag(file)) if file.ends_with(name)),
+        )
+    };
+    assert!(!drags(&test.0.pull(ear::Command::Pulled, &text), "a.png"));
+    let mut item = test.1.clone();
+    item.meta.name = Some("Orders".into());
+    assert!(drags(&test.0.renamed(Ok(item)), "Orders.png"));
+
+    test.pass(5);
+    test.0.paint(&mut RecordingCanvas::default());
+    open(&mut test);
+    test.send(Event::Text(String::new()));
+    assert_eq!(renames(&test.send(Event::Focus(false))), Some("a".into()));
+    let failed = test.0.renamed(Err("Rename failed"));
+    assert!(failed.contains(&Effect::Title("Orders".into())));
+    assert_eq!(
+        test.0.title.status(),
+        Some(&Status::Failed("Rename failed"))
+    );
+
+    hover(&mut test, at);
+    test.press(at);
+    let size = Size {
+        width: 400.0,
+        height: 300.0,
+    };
+    test.send(Event::View(View {
+        size,
+        ..View::default()
+    }));
+    // Hovered, and without room now.
+    test.0.paint(&mut RecordingCanvas::default());
 }

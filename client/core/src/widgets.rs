@@ -47,7 +47,7 @@ pub struct Theme {
     pub secondary: Color,
     pub accent: Color,
     pub on_accent: Color,
-    dark: bool,
+    pub(crate) dark: bool,
     track: Color,
 }
 
@@ -58,7 +58,7 @@ impl Theme {
     const PADDING: f64 = 10.0;
     /// The lines before a text, with the gap.
     const MARK: f64 = 20.0;
-    const TEXT: Font = Font {
+    pub(crate) const TEXT: Font = Font {
         size: 12.5,
         bold: false,
     };

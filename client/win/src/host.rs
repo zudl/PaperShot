@@ -641,6 +641,7 @@ impl<S: Surface + 'static> Open<S> {
                     let at = LPARAM(((at.y & 0xffff) << 16 | at.x & 0xffff) as isize);
                     PostMessageW(Some(window), press, WPARAM(HTCAPTION as usize), at)?;
                 }
+                Effect::Title(title) => SetWindowTextW(window, &HSTRING::from(title))?,
                 Effect::Command(command) => (self.command)(
                     &Host {
                         window,
@@ -889,6 +890,7 @@ impl<S: Surface + 'static> Open<S> {
             Cursor::Arrow => IDC_ARROW,
             Cursor::Crosshair => IDC_CROSS,
             Cursor::Move | Cursor::Moving => IDC_SIZEALL,
+            Cursor::Text => IDC_IBEAM,
             Cursor::ResizeHorizontal => IDC_SIZEWE,
             Cursor::ResizeVertical => IDC_SIZENS,
             Cursor::ResizeFalling => IDC_SIZENWSE,

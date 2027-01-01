@@ -23,7 +23,7 @@ use crate::geometry::PixelRect;
 use crate::history::writer::{
     self, Capture, Change, Edit, Found, HandedOut, Opened, Order, Stored, changed, drain,
 };
-use crate::history::{History, Hold, Item, Revision};
+use crate::history::{History, Hold, Item, Label, Revision};
 use crate::keymap::Keymap;
 use crate::library::window::Done;
 use crate::library::{Command as LibraryCommand, Entry, Library};
@@ -200,6 +200,7 @@ struct Ours {
 
 struct Asked<S: Shell> {
     output: Option<Output>,
+    label: Label,
     claim: Option<Claim<S>>,
     copied: Change,
     /// The count of the clipboard when an upload was asked for.
@@ -269,6 +270,13 @@ impl<S: Shell> Place<S> {
         match self {
             Self::Editor(editor) => editor.update(|editor| editor.stays(failed)),
             Self::Trim(trim) => trim.update(|trim| trim.stays(failed)),
+        }
+    }
+
+    fn renamed(&self, renamed: Result<Item, &'static str>) {
+        match self {
+            Self::Editor(editor) => editor.update(|editor| editor.renamed(renamed)),
+            Self::Trim(trim) => trim.update(|trim| trim.renamed(renamed)),
         }
     }
 
@@ -523,7 +531,7 @@ impl<S: Shell> Captures<S> {
             self.compare_links();
         }
         match (output, file) {
-            (Some(Output::Upload), _) => self.upload(revision, change, true),
+            (Some(Output::Upload), file) => self.upload(revision, change, true, file),
             (Some(Output::Save), Some(file)) => self.save(vec![(revision, file)], Asker::Capture),
             _ => {}
         }
@@ -888,8 +896,12 @@ impl<S: Shell> Captures<S> {
         asked: EditorCommand,
     ) {
         match asked {
-            EditorCommand::Store { document, output } => {
-                let mut asked = self.asked(id, output);
+            EditorCommand::Store {
+                document,
+                output,
+                label,
+            } => {
+                let mut asked = self.asked(id, output, label.clone());
                 let copy = asked.claim.take_if(|_| output == Some(Output::Copy));
                 self.send(Order::Edit(Edit {
                     id,
@@ -898,7 +910,7 @@ impl<S: Shell> Captures<S> {
                     document,
                     copy,
                     copied: asked.copied.clone(),
-                    hand_out: output.is_some_and(Output::hands_out),
+                    hand_out: output.is_some_and(Output::hands_out).then_some(label),
                     stored: Box::new(move |stored| {
                         S::with(|captures| {
                             captures.stored(id, asked, stored);
@@ -921,7 +933,7 @@ impl<S: Shell> Captures<S> {
                     Vec::new()
                 });
                 if let Some(revision) = revision {
-                    self.upload(revision, change, false);
+                    self.upload(revision, change, false, None);
                 }
             }
             EditorCommand::Drag(_) | EditorCommand::Fit(_) => {}
@@ -932,6 +944,8 @@ impl<S: Shell> Captures<S> {
             EditorCommand::CopyLink(revision, link) => self.copy_link(revision, link),
             EditorCommand::CheckLink => self.compare_links(),
             EditorCommand::Reveal(file) => self.shell.reveal(vec![file]),
+            EditorCommand::Rename(label) => self.rename(id, label),
+            EditorCommand::Library => self.open_library(),
             EditorCommand::Delete => self.delete_here(id, self.fresh.borrow().contains(&id)),
         }
     }
@@ -996,7 +1010,7 @@ impl<S: Shell> Captures<S> {
                     Vec::new()
                 });
                 if let Some(revision) = revision {
-                    self.upload(revision, change, false);
+                    self.upload(revision, change, false, None);
                 }
             }
             trim::Command::Hide(true) => host.hide(),
@@ -1006,14 +1020,33 @@ impl<S: Shell> Captures<S> {
             trim::Command::CopyLink(revision, link) => self.copy_link(revision, link),
             trim::Command::CheckLink => self.compare_links(),
             trim::Command::Reveal(file) => self.shell.reveal(vec![file]),
+            trim::Command::Rename(label) => self.rename(id, label),
+            trim::Command::Library => self.open_library(),
             trim::Command::Delete => self.delete_here(id, self.fresh.borrow().contains(&id)),
             _ => {}
         }
     }
 
+    fn rename(&self, id: u64, label: Label) {
+        let stored: Stored = Box::new(move |renamed| {
+            S::with(|captures| {
+                let renamed = renamed.map(|(item, _)| item);
+                match (captures.place(id), renamed) {
+                    (Some(place), renamed) => place.renamed(renamed),
+                    (None, Err(why)) => {
+                        let details = "The capture keeps its old name.".into();
+                        captures.shell.fail(why, details);
+                    }
+                    (None, Ok(_)) => {}
+                }
+            });
+        });
+        self.send(Order::Rename { id, label, stored });
+    }
+
     /// A save of the cut of `id`; `write` takes what follows its answer.
     pub fn trim(&self, id: u64, store: &trim::Store, write: impl FnOnce(Stored)) {
-        let asked = self.asked(id, store.output);
+        let asked = self.asked(id, store.output, store.label.clone());
         changed(&self.shell);
         write(Box::new(move |stored| {
             S::with(|captures| captures.stored(id, asked, stored));
@@ -1045,7 +1078,7 @@ impl<S: Shell> Captures<S> {
         Arc::strong_count(&self.promise) > 1 || self.uploads.borrow().has_work()
     }
 
-    fn asked(&self, id: u64, output: Option<Output>) -> Asked<S> {
+    fn asked(&self, id: u64, output: Option<Output>, label: Label) -> Asked<S> {
         let receipt = (output == Some(Output::Upload)).then(|| self.shell.change());
         let claim = output.filter(|output| output.copies());
         let claim = claim.and_then(|_| self.shell.claim());
@@ -1055,6 +1088,7 @@ impl<S: Shell> Captures<S> {
         }
         Asked {
             output,
+            label,
             claim,
             copied,
             receipt,
@@ -1077,7 +1111,8 @@ impl<S: Shell> Captures<S> {
         // Its copy began with a claim. After the answer: the window that copied drops its strip.
         self.compare_links();
         if let Some(revision) = revision {
-            self.deliver(asked.output, revision, asked.claim, asked.receipt, file);
+            let output = asked.output.filter(|_| !asked.label.is_refused());
+            self.deliver(output, revision, asked.claim, asked.receipt, file);
         }
         changed(&self.shell);
     }

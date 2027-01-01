@@ -96,6 +96,8 @@ pub enum Effect<Command> {
     StartDrag(Vec<PathBuf>),
     /// The press just reported moves the window; a double click does what it does on a title bar.
     MoveWindow,
+    /// Of the native window: what the system lists it as.
+    Title(String),
     Command(Command),
 }
 
@@ -111,6 +113,7 @@ pub enum Cursor {
     Crosshair,
     Move,
     Moving,
+    Text,
     ResizeHorizontal,
     ResizeVertical,
     /// Top left to bottom right.

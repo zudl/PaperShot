@@ -373,6 +373,24 @@ fn set(desk: &Desk, window: WindowId, property: Atom, values: &[Atom]) {
             .change_property32(PropMode::REPLACE, window, property, AtomEnum::ATOM, values);
 }
 
+fn set_title(desk: &Desk, window: WindowId, title: &str) -> io::Result<()> {
+    let atoms = &desk.atoms;
+    for (property, kind) in [
+        (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()),
+        (atoms._NET_WM_NAME, atoms.UTF8_STRING),
+    ] {
+        let set = (desk.conn).change_property8(
+            PropMode::REPLACE,
+            window,
+            property,
+            kind,
+            title.as_bytes(),
+        );
+        set.map_err(other)?;
+    }
+    Ok(())
+}
+
 fn create(desk: &Desk, style: &Style, bounds: PixelRect) -> io::Result<(WindowId, Gcontext, u8)> {
     let (conn, atoms) = (&desk.conn, &desk.atoms);
     let window = conn.generate_id().map_err(other)?;
@@ -446,16 +464,7 @@ fn create(desk: &Desk, style: &Style, bounds: PixelRect) -> io::Result<(WindowId
         conn.change_property8(PropMode::REPLACE, window, property, kind, value)
             .map_err(other)
     };
-    text(
-        AtomEnum::WM_NAME.into(),
-        AtomEnum::STRING.into(),
-        style.title.as_bytes(),
-    )?;
-    text(
-        atoms._NET_WM_NAME,
-        atoms.UTF8_STRING,
-        style.title.as_bytes(),
-    )?;
+    set_title(desk, window, &style.title)?;
     // The desktop finds the name and the icon by the file named so.
     let class = format!("{EDITION}\0{EDITION}\0");
     text(
@@ -718,6 +727,7 @@ impl<S: Surface + 'static> Open<S> {
                 started?;
             }
             Effect::MoveWindow => self.move_window(),
+            Effect::Title(title) => set_title(&self.desk, self.window, &title)?,
             Effect::Command(command) => (self.command)(&self.host(), command),
         }
         Ok(())

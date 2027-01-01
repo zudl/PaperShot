@@ -453,7 +453,14 @@ impl Test {
             editor.event(&Event::Perform("edit.upload"), &RecordingCanvas::default())
         });
         EDIT.with_borrow(|edit| {
-            edit[&id](&host, EditorCommand::Store { document, output });
+            edit[&id](
+                &host,
+                EditorCommand::Store {
+                    document,
+                    output,
+                    label: Label::new("a".into()),
+                },
+            );
         });
     }
 }
@@ -624,15 +631,16 @@ fn only_a_copy_puts_edits_on_the_clipboard() {
         range: Some(Range { start: 1, end: 2 }),
         changed: true,
         output: None,
+        label: Label::default(),
     };
-    test.captures.trim(id, &store, |stored| {
+    test.captures.trim(id, &store.clone(), |stored| {
         let export = test.root.path().join("export");
         fs::write(&export, "cut").unwrap();
         test.captures.send(Order::Trim(TrimOrder {
             id,
             range: store.range,
             export: Ok(Some(Export(export))),
-            hand_out: false,
+            hand_out: None,
             hold: Hold::default(),
             stored,
         }));
@@ -833,7 +841,7 @@ fn quitting_waits_for_the_writer_and_stops_after_a_loss() {
         document: Document::default(),
         copy: None,
         copied: Default::default(),
-        hand_out: false,
+        hand_out: None,
         stored: Box::new(|_| {}),
     }));
     assert!(!captures.saved_all(QUIT_TIMEOUT));
@@ -947,7 +955,7 @@ fn an_offered_link_is_not_given_out_after_its_capture_was_edited() {
                 },
                 copy: None,
                 copied: Default::default(),
-                hand_out: false,
+                hand_out: None,
                 stored: Box::new(|_| {}),
             }));
         });
@@ -976,6 +984,7 @@ fn an_edit_ends_the_upload_of_the_older_revision() {
         },
         None,
         false,
+        None,
     );
     assert!(test.uploads().is_empty());
     assert_eq!(TOLD.take(), ["The previous upload is still stopping."]);
@@ -996,6 +1005,7 @@ fn an_edit_ends_the_upload_of_the_older_revision() {
         },
         None,
         false,
+        None,
     );
     assert!(test.uploads().is_empty());
     assert!(ASKED.take()[0].starts_with(crate::upload::flow::CHANGED));
@@ -1084,7 +1094,7 @@ fn a_refused_sign_in_uploads_again_only_when_asked_and_connected() {
     let revision = test.shown();
     let again = |test: &mut Test| {
         let change = Some(System.change());
-        test.captures.upload(revision, change, false);
+        test.captures.upload(revision, change, false, None);
         assert!(test.uploads().is_empty());
         assert!(matches!(ACCOUNT.take(), Some(Account::Connecting)));
     };
@@ -1834,7 +1844,7 @@ fn the_server_changes_after_its_answer_and_never_under_an_upload() {
     assert!(answered(0, first, true));
 
     let revision = test.shown();
-    test.captures.upload(revision, None, false);
+    test.captures.upload(revision, None, false, None);
     assert!(!answered(0, second, true), "the history is being read");
     let target = test.uploads().remove(0);
     keep(&test, &target, first);
@@ -1852,13 +1862,13 @@ fn the_server_changes_after_its_answer_and_never_under_an_upload() {
     assert!(answered(0, second, true));
 
     // The same account there: the link is not of this server.
-    test.captures.upload(revision, None, true);
+    test.captures.upload(revision, None, true, None);
     let target = test.uploads().remove(0);
     keep(&test, &target, second);
     test.write();
     // Older than the link of the other one.
     assert!(answered(0, first, true));
-    test.captures.upload(revision, None, true);
+    test.captures.upload(revision, None, true, None);
     assert!(test.uploads().is_empty());
 }
 
@@ -2201,4 +2211,73 @@ fn a_copy_still_being_made_does_not_land_after_the_deletion() {
     test.order(5, Some(Output::Copy));
     assert!(test.delete_in_window(id));
     assert_eq!(paste(), Board::Empty);
+}
+
+#[test]
+fn an_output_has_the_name_it_was_asked_for_with_or_stays_here() {
+    let mut test = Test::new();
+    let id = test.capture();
+    let (_, host) = test.captures.editors.0.borrow()[0].clone();
+    let ask = |asked| EDIT.with_borrow(|edit| edit[&id](&host, asked));
+    let store = |output, label: &Label| {
+        ask(EditorCommand::Store {
+            document: Document::default(),
+            output: Some(output),
+            label: label.clone(),
+        });
+    };
+    let label = |name: &str| Label::new(name.into());
+    SAVE_TO.replace(Some(test.root.path().into()));
+    let saved = |test: &Test, name: &str| test.root.path().join(name).exists();
+
+    let orders = label("Orders");
+    ask(EditorCommand::Rename(orders.clone()));
+    store(Output::Save, &orders);
+    store(Output::Upload, &orders);
+    ask(EditorCommand::Rename(label("Later")));
+    let [target] = &test.uploads()[..] else {
+        panic!("one upload");
+    };
+    assert!(target.output.ends_with("0/Orders.png") && saved(&test, "Orders.png"));
+    assert!(!saved(&test, "Later.png"));
+    assert_eq!(test.writer.history().unwrap().items()[0].name(), "Later");
+}
+
+#[test]
+fn a_name_that_was_not_stored_stops_its_outputs_and_no_edit() {
+    for output in [Output::Save, Output::Upload] {
+        let mut test = Test::new();
+        let id = test.capture();
+        let (_, host) = test.captures.editors.0.borrow()[0].clone();
+        let ask = |asked| EDIT.with_borrow(|edit| edit[&id](&host, asked));
+        SAVE_TO.replace(Some(test.root.path().into()));
+        let public = Label::new("Public".into());
+        ask(EditorCommand::Rename(public.clone()));
+        let blocked = test.root.path().join(format!("{id}/meta.json.tmp"));
+        fs::create_dir(&blocked).unwrap();
+        test.writer.run(test.orders.try_recv().unwrap());
+        fs::remove_dir(&blocked).unwrap();
+        assert!(test.says("Rename failed"));
+
+        let store = |output_size, output, label| {
+            let document = Document {
+                output_size,
+                ..Document::default()
+            };
+            ask(EditorCommand::Store {
+                document,
+                output,
+                label,
+            });
+        };
+        store(None, Some(output), public.clone());
+        assert!(test.uploads().is_empty());
+        let names = fs::read_dir(test.root.path()).unwrap();
+        assert_eq!(names.count(), 1, "nothing is saved beside the capture");
+        store(None, Some(Output::Upload), Label::new("a".into()));
+        assert_eq!(test.uploads().len(), 1, "asked again, under the old name");
+        store(Some(FRAME), Some(Output::Save), public);
+        test.write();
+        assert_eq!(test.writer.history().unwrap().items()[0].meta.rev, 1);
+    }
 }

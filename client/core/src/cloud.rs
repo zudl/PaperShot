@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::history::{now, write_atomic};
+use crate::history::{now, safe_stem, write_atomic};
 use crate::upload::service::{Client, valid_public_id};
 use crate::upload::{Failure, Upload};
 
@@ -56,16 +56,8 @@ impl Row {
     pub fn local_name(&self) -> Option<String> {
         let extension = self.extension()?;
         let stem = Path::new(&self.file_name).file_stem();
-        let stem = stem.unwrap_or_default().to_string_lossy();
-        let stem = stem.replace(
-            |letter: char| letter.is_control() || r#"<>:"/\|?*"#.contains(letter),
-            "-",
-        );
-        let stem = stem.trim_matches([' ', '.']);
-        // The history has a file of this name.
-        let taken = stem.is_empty() || stem.eq_ignore_ascii_case("original");
-        let stem = if taken { "Capture" } else { stem };
-        let stem: String = stem.chars().take(80).collect();
+        let stem = safe_stem(&stem.unwrap_or_default().to_string_lossy());
+        let stem = if stem.is_empty() { "Capture" } else { &stem };
         Some(format!("{stem}.{extension}"))
     }
 }

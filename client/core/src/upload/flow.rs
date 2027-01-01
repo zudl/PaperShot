@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
@@ -15,7 +16,7 @@ use super::ways::{self, Ways};
 use super::{Credentials, Failure, Notice, Order, Request, Status, Target, Track, Upload};
 use crate::captures::{self, Captures, Place, Question};
 use crate::geometry::PixelSize;
-use crate::history::writer::{self, Showing};
+use crate::history::writer::{self, HandedOut, Showing};
 use crate::history::{Item, NEWER, Revision, UploadItem, now};
 use crate::keymap::Platform;
 use crate::library::{size_text, urls};
@@ -728,7 +729,14 @@ impl<S: captures::Shell> Flow<S> {
 impl<S: captures::Shell> Captures<S> {
     /// The link takes the place of what is on the clipboard at `change`. `expected`: only this
     /// revision. `reuse`: an old link will do.
-    pub(crate) fn upload(&self, expected: Revision, change: Option<isize>, reuse: bool) {
+    /// `file`: of `expected`, under the name it was asked for.
+    pub(crate) fn upload(
+        &self,
+        expected: Revision,
+        change: Option<isize>,
+        reuse: bool,
+        file: HandedOut,
+    ) {
         if self.uploads.borrow().broken {
             return self.wrong_server();
         }
@@ -739,7 +747,8 @@ impl<S: captures::Shell> Captures<S> {
             found: Box::new(move |found| {
                 let _promise = promise;
                 S::with(|captures| match found {
-                    Ok(Some((capture, showing))) => {
+                    Ok(Some((mut capture, showing))) => {
+                        capture.snapshot = file.unwrap_or(capture.snapshot);
                         captures.request_upload(expected, capture, showing, change, reuse);
                     }
                     Ok(None) | Err(_) => captures
@@ -1161,9 +1170,9 @@ impl<S: captures::Shell> Captures<S> {
         if let Some(place) = self.place_of(revision) {
             place.tell(Status::Linked { link, receipt });
         } else if receipt.is_none() {
-            let item = item.clone();
+            let file = job.capture.snapshot.clone();
             self.shell
-                .present(move |captures| captures.offer_link(&item, &link));
+                .present(move |captures| captures.offer_link(&file, revision, &link));
         }
     }
 
@@ -1206,8 +1215,8 @@ impl<S: captures::Shell> Captures<S> {
         }
     }
 
-    fn offer_link(&self, item: &Item, link: &Upload) {
-        let name = item.output.file_name().unwrap_or_default();
+    fn offer_link(&self, file: &Path, revision: Revision, link: &Upload) {
+        let name = file.file_name().unwrap_or_default();
         let asked = self.shell.ask(&Question {
             title: "Upload complete".into(),
             details: name.to_string_lossy().into(),
@@ -1220,7 +1229,7 @@ impl<S: captures::Shell> Captures<S> {
             return;
         }
         // Edits go on while the question is open: this one can be from before a redaction.
-        self.copy_link(Revision::from(item), link.clone());
+        self.copy_link(revision, link.clone());
     }
 
     /// Never uploads: the link that was shown, or none.

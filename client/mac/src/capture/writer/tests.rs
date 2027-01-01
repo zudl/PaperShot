@@ -261,6 +261,7 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
     let Some(editor::Command::Store {
         mut document,
         output,
+        ..
     }) = window.key(Key::KeyC, META)
     else {
         panic!("not stored");
@@ -277,7 +278,7 @@ fn from_events_to_the_clipboard_without_a_redacted_pixel() {
             document: document.clone(),
             copy: Some(()),
             copied: Default::default(),
-            hand_out: false,
+            hand_out: None,
             stored: Box::new(|_| {}),
         };
         let item = store_edit(&mut writer, edit);

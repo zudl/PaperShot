@@ -17,7 +17,7 @@ use crate::event::{Button as Pointer, Event, Key, Modifiers, View};
 use crate::geometry::{PixelSize, Point, Rect, Size};
 use crate::gif;
 use crate::history::writer::{self, Export, Order, Shell, Stored};
-use crate::history::{Hold, Item, Revision};
+use crate::history::{Hold, Item, Label, Revision};
 use crate::keymap::{Keymap, Platform, Scope};
 use crate::surface::{Cursor, Effect, Surface, Window};
 use crate::title::{Clicked, Offer, Title};
@@ -110,12 +110,13 @@ impl<M> Opened<M> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Store {
     pub range: Option<Range>,
     /// Else the file of `range` is there already.
     pub changed: bool,
     pub output: Option<Output>,
+    pub label: Label,
 }
 
 /// Threads that write files; quitting waits for them.
@@ -157,8 +158,9 @@ impl Exports {
             range,
             output,
             changed,
+            label,
         } = store;
-        let hand_out = output.is_some_and(Output::hands_out);
+        let hand_out = output.is_some_and(Output::hands_out).then_some(label);
         let (id, hold) = (recording.item.meta.created_at, recording.hold.clone());
         let order = move |export| {
             let trim = writer::Trim {
@@ -217,6 +219,9 @@ pub enum Command {
     /// What now lies over the player, with the radius of its corners.
     Cover(Option<(Rect, f64)>),
     Reveal(PathBuf),
+    /// Answered by `Trim::renamed`.
+    Rename(Label),
+    Library,
     /// The capture and its files on the server.
     Delete,
 }
@@ -304,6 +309,9 @@ enum Grab {
     Picture,
 }
 
+/// With the name of the moment it was wanted.
+type Wanted = (Option<Range>, Option<Output>, Label);
+
 pub struct Trim {
     timeline: Timeline,
     title: Title,
@@ -321,8 +329,8 @@ pub struct Trim {
     playing: bool,
     saved: Option<Range>,
     /// One export at a time: they share a temporary file.
-    busy: Option<(Option<Range>, Option<Output>)>,
-    queue: VecDeque<(Option<Range>, Option<Output>)>,
+    busy: Option<Wanted>,
+    queue: VecDeque<Wanted>,
     /// A Save As… has its file.
     exporting: bool,
     /// What the clipboard got last, as far as this window knows.
@@ -350,7 +358,7 @@ impl Trim {
     /// Logical: of both rows.
     const ROWS: f64 = Title::HEIGHT + ROW;
     pub const SMALLEST: Size = Size {
-        width: 600.0,
+        width: 634.0,
         height: Self::ROWS + 150.0,
     };
 
@@ -391,7 +399,7 @@ impl Trim {
         } else {
             whole
         };
-        let mut title = Title::new(platform, keys.clone());
+        let mut title = Title::new(platform, keys.clone(), item.name());
         title.slip.outlined = true;
         title.hint_in_row = true;
         Self {
@@ -541,25 +549,25 @@ impl Trim {
     }
 
     fn is_kept(&self) -> bool {
-        !self.saving() && self.saved == self.trim()
+        !self.is_answering() && self.saved == self.trim()
     }
 
     /// What was ordered last, else what is there.
     fn ordered(&self) -> Option<Range> {
         let last = self.queue.back().or(self.busy.as_ref());
-        last.map_or(self.saved, |(range, _)| *range)
+        last.map_or(self.saved, |(range, ..)| *range)
     }
 
     fn is_on_disk(&self) -> bool {
         let trim = self.trim();
         let mut ordered = self.busy.iter().chain(&self.queue);
-        self.saved == trim && ordered.all(|(range, _)| *range == trim)
+        self.saved == trim && ordered.all(|(range, ..)| *range == trim)
     }
 
     /// The answer to `Command::Store`: the item, or nothing when the cut was not kept.
     pub fn stored(&mut self, item: Result<Item, &'static str>) -> Vec<Effect<Command>> {
         let mut out = Vec::new();
-        let Some((range, output)) = self.busy.take() else {
+        let Some((range, output, label)) = self.busy.take() else {
             return out;
         };
         if self.title.status() == Some(&SAVING) {
@@ -571,7 +579,7 @@ impl Trim {
                 self.bytes = bytes(&item);
                 self.item = item;
                 self.saved = range;
-                if output == Some(Output::CopyFile) {
+                if output == Some(Output::CopyFile) && !label.is_refused() {
                     self.copied = range;
                     if !self.closing {
                         self.say("Copied", &mut out);
@@ -589,7 +597,26 @@ impl Trim {
         self.start_drag(&mut out);
         self.title.keep(self.is_on_disk(), written, &mut out);
         self.show_title(&mut out);
-        if self.closing && !self.saving() {
+        if self.closing && !self.is_answering() {
+            out.push(Effect::Close);
+        }
+        out
+    }
+
+    fn is_answering(&self) -> bool {
+        self.saving() || self.title.is_renaming()
+    }
+
+    /// The answer to `Command::Rename`.
+    pub fn renamed(&mut self, item: Result<Item, &'static str>) -> Vec<Effect<Command>> {
+        let mut out = Vec::new();
+        if item.is_err() {
+            self.pulled = false;
+            out.extend(self.stay());
+        }
+        self.title.renamed(&mut self.item, item, &mut out);
+        self.start_drag(&mut out);
+        if self.closing && !self.is_answering() {
             out.push(Effect::Close);
         }
         out
@@ -636,9 +663,11 @@ impl Trim {
     }
 
     fn store(&mut self, output: Option<Output>, out: &mut Vec<Effect<Command>>) {
+        self.title.keep_name(&self.item, Command::Rename, out);
         let range = self.trim();
         if output.is_some() || self.ordered() != range {
-            self.queue.push_back((range, output));
+            let label = self.title.label();
+            self.queue.push_back((range, output, label));
             self.store_next(out);
         }
     }
@@ -647,10 +676,10 @@ impl Trim {
         if self.busy.is_some() {
             return;
         }
-        let Some((range, output)) = self.queue.pop_front() else {
+        let Some((range, output, label)) = self.queue.pop_front() else {
             return;
         };
-        self.busy = Some((range, output));
+        self.busy = Some((range, output, label.clone()));
         let changed = range != self.saved;
         if changed {
             self.until = None;
@@ -660,6 +689,7 @@ impl Trim {
             range,
             changed,
             output,
+            label,
         })));
     }
 
@@ -807,6 +837,7 @@ impl Trim {
         } else {
             output
         };
+        self.title.keep_name(&self.item, Command::Rename, out);
         match (output, self.title.slip.status()) {
             (Output::Upload, Some(Status::Refused(receipt))) if self.is_kept() => {
                 out.push(Effect::Command(Command::Reconnect(*receipt)));
@@ -1090,7 +1121,7 @@ impl Surface for Trim {
         let mut out = Vec::new();
         self.stop(&mut out);
         self.store(None, &mut out);
-        self.closing = self.saving();
+        self.closing = self.is_answering();
         out.push(if self.closing {
             Effect::Command(Command::Leave)
         } else {
@@ -1150,12 +1181,22 @@ impl Surface for Trim {
         if input {
             self.title.withdraw(event, &mut out);
         }
+        let (title, item) = (&mut self.title, &self.item);
+        let taken = title.name_event(event, item, Command::Rename, &mut out);
         match *event {
+            _ if taken => {}
+            Event::KeyDown { .. } if self.title.is_naming() => {
+                let action = self.keys.lookup(event, Some(Scope::Edit));
+                if let Some((output, close)) = action.and_then(|one| Output::ordered(one.id)) {
+                    self.hand_over(output, close, &mut out);
+                }
+            }
             Event::View(view) => {
                 self.touched |= self.bounds != Rect::default();
                 self.theme = Theme::new(view);
                 self.bounds = Rect::new(0.0, 0.0, view.size.width, view.size.height);
                 self.title.set_view(view, text);
+                self.title.place_field(&mut out);
                 self.lay_out(text);
             }
             Event::Wake => {
@@ -1167,8 +1208,8 @@ impl Surface for Trim {
                     } else if !self.title.slip.is_copied()
                         && matches!(self.title.status(), Some(Status::Said(_)))
                     {
-                        let exports = |(range, _)| range != self.saved;
-                        let status = self.busy.is_some_and(exports).then_some(SAVING);
+                        let exports = |(range, ..): &Wanted| *range != self.saved;
+                        let status = self.busy.as_ref().is_some_and(exports).then_some(SAVING);
                         self.title.tell(status, &mut out);
                     }
                 }
@@ -1183,7 +1224,7 @@ impl Surface for Trim {
                 button: Pointer::Primary,
                 ..
             } => {
-                self.title.event::<Command>(event, &mut out);
+                self.title.event::<Command>(event, text, &mut out);
                 self.play.event(event, &mut out);
                 self.before = self.handles;
                 self.grab = None;
@@ -1205,7 +1246,7 @@ impl Surface for Trim {
                 if let Some(grab) = self.grab {
                     self.follow(grab, at, &mut out);
                 } else {
-                    self.title.event::<Command>(event, &mut out);
+                    self.title.event::<Command>(event, text, &mut out);
                     self.play.event(event, &mut out);
                     let cursor = match self.grab_at(at) {
                         Some(Grab::Handle(..)) => Cursor::ResizeHorizontal,
@@ -1217,9 +1258,10 @@ impl Surface for Trim {
                 }
             }
             Event::PointerUp { at, .. } => {
-                match self.title.event::<Command>(event, &mut out) {
+                match self.title.event::<Command>(event, text, &mut out) {
                     Some(Clicked::Action(id)) => self.perform(id, &mut out),
                     Some(Clicked::Delete) => out.push(Effect::Command(Command::Delete)),
+                    Some(Clicked::Library) => out.push(Effect::Command(Command::Library)),
                     Some(Clicked::Show(file)) => out.push(Effect::Command(Command::Reveal(file))),
                     Some(Clicked::Open(url)) => out.push(Effect::Command(Command::Open(url))),
                     Some(Clicked::CopyLink(link)) => {
@@ -1237,7 +1279,7 @@ impl Surface for Trim {
                 }
             }
             Event::PointerLeave => {
-                self.title.event::<Command>(event, &mut out);
+                self.title.event::<Command>(event, text, &mut out);
                 self.play.event(event, &mut out);
             }
             // Under the pointer the handle would jump.
@@ -1323,7 +1365,7 @@ mod tests {
 
     fn asked(effects: &[Effect<Command>]) -> Option<Store> {
         effects.iter().find_map(|effect| match effect {
-            Effect::Command(Command::Store(store)) => Some(*store),
+            Effect::Command(Command::Store(store)) => Some(store.clone()),
             _ => None,
         })
     }
@@ -1336,6 +1378,7 @@ mod tests {
             range,
             changed,
             output: Some(Output::CopyFile),
+            label: Label::new("a".into()),
         };
         let copied = asked(&press(&mut trim, Key::KeyC));
         assert_eq!(copied, Some(store(None, false)));
@@ -1405,6 +1448,7 @@ mod tests {
             range: Some(range),
             changed: true,
             output: None,
+            label: Label::default(),
         };
         let exports = Exports::default();
         let mut trim = |store, fails: bool| {
@@ -1427,9 +1471,9 @@ mod tests {
             writer.run(ordered.recv().unwrap());
             answers.recv().unwrap()
         };
-        assert!(trim(store, true).is_none());
+        assert!(trim(store.clone(), true).is_none());
         assert_eq!(fs::read_dir(root.path().join("7")).unwrap().count(), 2);
-        let item = trim(store, false).unwrap();
+        let item = trim(store.clone(), false).unwrap();
         assert_eq!(item.meta.trim, Some(range));
         assert_eq!(fs::read(&item.output).unwrap(), b"cut");
         let unchanged = Store {

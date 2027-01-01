@@ -2,12 +2,14 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::canvas::{Canvas, Path, Stroke, TextMeasure};
-use crate::event::{Event, View};
+use crate::canvas::{Canvas, Color, Font, Path, Stroke, TextMeasure};
+use crate::event::{Button as Pointer, Event, Key, View};
 use crate::geometry::{Point, Rect};
+use crate::history::writer::RENAME_FAILED;
+use crate::history::{Item, Label};
 use crate::keymap::{Keymap, Platform};
-use crate::slip::{Hit, Slip, drawn, soft};
-use crate::surface::Effect;
+use crate::slip::{Hit, Slip, soft};
+use crate::surface::{Cursor, Effect, TextField};
 use crate::toolbar::icon;
 use crate::upload::{Status, Upload};
 use crate::widgets::{Button, Face, Theme};
@@ -19,19 +21,24 @@ const PADDING: f64 = 10.0;
 const COPY: usize = 2;
 const UPLOAD: usize = 4;
 const DELETE: usize = 5;
+const LIBRARY: usize = 6;
 /// From the pair beside it.
 const APART: f64 = 10.0;
 /// Beside what was just done, only as long as that is said.
-const OFFER: usize = 6;
+const OFFER: usize = 7;
 const OFFER_GAP: f64 = 8.0;
-const ACTIONS: [&str; 7] = [
+/// Hovered as the buttons are.
+const KEPT: usize = 8;
+const NAME: usize = 9;
+const ACTIONS: [&str; 8] = [
     "edit.undo",
     "edit.redo",
     "edit.copy",
     "edit.save",
     "edit.upload",
-    // Neither has a hotkey.
+    // No hotkey.
     "",
+    "library.open",
     "",
 ];
 
@@ -43,6 +50,7 @@ pub enum Offer {
 pub enum Clicked {
     /// The whole capture.
     Delete,
+    Library,
     Action(&'static str),
     Show(PathBuf),
     Open(String),
@@ -55,13 +63,20 @@ pub struct Title {
     theme: Theme,
     surface: Rect,
     row: Rect,
-    buttons: [Button; 7],
+    buttons: [Button; 8],
     hovered: Option<usize>,
     may_delete: bool,
     /// From the press until the capture is gone, or stays.
     deleting: bool,
     status: Option<Status>,
     offered: Option<Offer>,
+    rest: Option<Rest>,
+    label: Label,
+    naming: Option<Naming>,
+    /// The name, until the release or the movement that tells a click from a drag.
+    pressed: Option<Point>,
+    /// Names without an answer.
+    renaming: usize,
     check: Check,
     pub slip: Slip,
     /// A player covers what is painted below the row.
@@ -77,59 +92,126 @@ pub(crate) fn show_label(platform: Platform) -> &'static str {
 }
 
 /// While there is nothing else to say.
-const REST: &str = "In Library";
+struct Rest {
+    check: Rect,
+    /// With the ground around it, and as much of it as there is room for.
+    name: Option<(Rect, String)>,
+}
+
+/// The name while it is typed.
+struct Naming {
+    text: String,
+    /// Logical.
+    width: f64,
+}
+
+/// Logical: of the ground beside and below the name.
+const NAME_EDGE: f64 = 4.0;
+const NAME_HEIGHT: f64 = 22.0;
+const NAME_FIELD: f64 = 190.0;
+/// Shorter, a name says nothing.
+const NAME_LEAST: usize = 8;
+/// Logical: a press that goes further moves the window.
+const CLICK: f64 = 3.0;
 /// Logical.
 const CHECK: f64 = 14.0;
 const CHECK_GAP: f64 = 4.0;
-/// Seconds.
-const FADE: f64 = 0.25;
-const DRAW: f64 = 0.35;
-const DRAW_EVERY: Duration = Duration::from_secs(1);
+/// Logical: with less beside it, the name is in the middle between the buttons, not of the window.
+const CALM: f64 = 120.0;
+const DROP: Duration = Duration::from_millis(400);
+const DROP_EVERY: Duration = Duration::from_secs(1);
 
 /// Green: what the window shows is on the disk.
 struct Check {
     kept: bool,
-    /// 0 to 1, in time.
-    green: f64,
-    drawn: f64,
-    last_drawn: Option<Instant>,
+    elapsed: Duration,
+    last_drop: Option<Instant>,
 }
 
 impl Check {
     fn rests(&self) -> bool {
-        self.green == f64::from(u8::from(self.kept)) && self.drawn == 1.0
+        self.elapsed == DROP
     }
 
     fn step(&mut self, passed: Duration) {
-        let passed = passed.as_secs_f64();
-        let fade = passed / FADE;
-        let to = f64::from(u8::from(self.kept));
-        self.green += (to - self.green).clamp(-fade, fade);
-        self.drawn = (self.drawn + passed / DRAW).min(1.0);
+        self.elapsed = self.elapsed.saturating_add(passed).min(DROP);
     }
 
-    fn paint(&self, canvas: &mut dyn Canvas, theme: &Theme, to: Rect) {
-        let p = |x: f64, y: f64| Point::new(to.x + x * to.width, to.y + y * to.height);
-        let tick = [p(0.14, 0.54), p(0.4, 0.8), p(0.86, 0.26)];
-        let line = Stroke {
-            width: theme.px(1.8),
-            dash: None,
+    fn paint(&self, canvas: &mut dyn Canvas, theme: &Theme, center: Point) {
+        let tick = |scale: f64| {
+            let scale = scale * theme.scale;
+            Path::polyline(
+                &[(-5.04, 0.56), (-1.4, 4.2), (5.04, -3.36)]
+                    .map(|(x, y)| Point::new(center.x + x * scale, center.y + y * scale)),
+            )
         };
-        if self.green < 1.0 || self.drawn < 1.0 {
-            canvas.stroke(&drawn(tick, 1.0), line, theme.secondary.with_alpha(110));
+        let line = |width| Stroke { width, dash: None };
+        let ink = if self.kept {
+            theme.kept()
+        } else {
+            theme.secondary.with_alpha(110)
+        };
+        let width = theme.px(1.8);
+        if self.rests() {
+            canvas.stroke(&tick(1.0), line(width), ink);
+            return;
         }
-        if self.green > 0.0 && self.drawn > 0.0 {
-            let green = theme.kept().with_alpha((self.green * 255.0).round() as u8);
-            canvas.stroke(&drawn(tick, soft(self.drawn)), line, green);
+
+        let t = self.elapsed.as_secs_f64() / DROP.as_secs_f64();
+        let smooth = |t: f64| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let p = soft((t / 0.6).min(1.0));
+        let scale = 1.28 * smooth(t / 0.38) - 0.28 * smooth((t - 0.38) / 0.43);
+        if t < 0.29 {
+            let ghost = (255.0 * 0.43 * (1.0 - smooth(t / 0.29))).round() as u8;
+            canvas.stroke(&tick(1.0), line(width), theme.secondary.with_alpha(ghost));
+        }
+        let radius = (1.0 + 8.0 * p + 1.3 * t) * theme.scale;
+        let ring = Rect::new(
+            center.x - radius,
+            center.y - radius,
+            2.0 * radius,
+            2.0 * radius,
+        );
+        let alpha = (255.0 * 0.62 * (1.0 - smooth(t))).round() as u8;
+        canvas.stroke(
+            &Path::ellipse(ring),
+            line((1.4 - 0.85 * t) * theme.scale),
+            ink.with_alpha(alpha),
+        );
+        if t > 0.0 {
+            let alpha = (f64::from(ink.a) * soft((t / 0.12).min(1.0))).round() as u8;
+            canvas.stroke(
+                &tick(scale),
+                line(width + 1.4 * (1.0 - p) * theme.scale),
+                ink.with_alpha(alpha),
+            );
         }
     }
+}
+
+/// `None`: too little of `name` fits into `room`.
+fn cut(theme: &Theme, measure: &dyn TextMeasure, name: &str, room: f64) -> Option<(f64, String)> {
+    let width = |text: &str| theme.measure(measure, text).width;
+    let whole = width(name);
+    if whole <= room {
+        return Some((whole, name.into()));
+    }
+    let mut ends: Vec<_> = name.char_indices().map(|(at, _)| at).collect();
+    let short = |end: usize| format!("{}…", name[..end].trim_end());
+    ends.truncate(ends.partition_point(|end| width(&short(*end)) <= room));
+    let end = *ends.get(NAME_LEAST..)?.last()?;
+    let text = short(end);
+    Some((width(&text), text))
 }
 
 impl Title {
     /// Logical.
     pub const HEIGHT: f64 = 34.0;
 
-    pub fn new(platform: Platform, keymap: Rc<Keymap>) -> Self {
+    pub fn new(platform: Platform, keymap: Rc<Keymap>, name: String) -> Self {
         let mut buttons = ACTIONS.map(|id| Button::new(Face::Icon(icon(id))));
         buttons[COPY].face = Face::Quiet("Copy".into());
         buttons[COPY + 1].face = Face::Quiet("Save As…".into());
@@ -147,11 +229,15 @@ impl Title {
             deleting: false,
             status: None,
             offered: None,
+            rest: None,
+            label: Label::new(name),
+            naming: None,
+            pressed: None,
+            renaming: 0,
             check: Check {
                 kept: true,
-                green: 1.0,
-                drawn: 1.0,
-                last_drawn: None,
+                elapsed: DROP,
+                last_drop: None,
             },
             slip: Slip::new(Theme::new(View::default())),
             hint_in_row: false,
@@ -180,6 +266,8 @@ impl Title {
             button.control.rect = Rect::new(x, y, height, height);
             x += height;
         }
+        let x = x + theme.px(APART);
+        self.buttons[LIBRARY].control.rect = Rect::new(x, y, height, height);
         let mut right = self.surface.width - theme.px(PADDING);
         for index in (COPY..=UPLOAD).rev() {
             let button = &mut self.buttons[index];
@@ -189,6 +277,10 @@ impl Title {
         }
         let x = right - theme.px(APART) - height;
         self.buttons[DELETE].control.rect = Rect::new(x, y, height, height);
+        self.rest = self.lay_out_rest(measure);
+        if self.rest.is_none() {
+            self.check.elapsed = DROP;
+        }
         if self.offered.is_some() {
             self.place_offer(measure);
         }
@@ -246,7 +338,7 @@ impl Title {
         if !self.check.rests() {
             self.check.step(passed);
             moves |= !self.check.rests();
-            out.push(self.redraw_name());
+            self.redraw_check(out);
         }
         if filled {
             out.push(self.buttons[UPLOAD].control.redraw());
@@ -258,25 +350,29 @@ impl Title {
 
     /// `written`: just now, which is shown once.
     pub fn keep<C>(&mut self, kept: bool, written: bool, out: &mut Vec<Effect<C>>) {
-        let check = &mut self.check;
-        if std::mem::replace(&mut check.kept, kept) == kept {
+        if std::mem::replace(&mut self.check.kept, kept) == kept {
             return;
         }
-        let lately = |at: Instant| at.elapsed() < DRAW_EVERY;
-        if kept && written && !check.last_drawn.is_some_and(lately) {
-            check.last_drawn = Some(Instant::now());
-            (check.green, check.drawn) = (1.0, 0.0);
+        self.redraw_check(out);
+        let check = &mut self.check;
+        let lately = |at: Instant| at.elapsed() < DROP_EVERY;
+        if kept
+            && written
+            && self.rest.is_some()
+            && check.rests()
+            && !check.last_drop.is_some_and(lately)
+        {
+            check.last_drop = Some(Instant::now());
+            check.elapsed = Duration::ZERO;
+            out.push(Effect::Animate);
         }
-        out.extend([self.redraw_name(), Effect::Animate]);
     }
 
-    fn redraw_name<C>(&self) -> Effect<C> {
-        let (left, right) = self.name_room();
-        Effect::Redraw(Rect {
-            x: left,
-            width: (right - left).max(0.0),
-            ..self.row
-        })
+    fn redraw_check<C>(&self, out: &mut Vec<Effect<C>>) {
+        if let Some(Rest { check, .. }) = self.rest {
+            // The ring extends past the check by up to 3.575 pt before pixel rounding.
+            out.push(Effect::Redraw(check.inset(-4.0 * self.theme.scale - 1.0)));
+        }
     }
 
     fn move_slip<C>(&mut self, out: &mut Vec<Effect<C>>) {
@@ -303,7 +399,9 @@ impl Title {
     pub fn withdraw<C>(&mut self, event: &Event, out: &mut Vec<Effect<C>>) {
         let taken = matches!(*event, Event::PointerDown { at, .. }
             if self.button_at(at) == Some(OFFER));
-        let passing = matches!(self.offered, Some(Offer::Show(_)));
+        // That one is over the name, which is pressed to try again.
+        let passing = matches!(self.offered, Some(Offer::Show(_)))
+            || self.status == Some(Status::Failed(RENAME_FAILED));
         if passing && !taken {
             self.tell(None, out);
         }
@@ -319,16 +417,17 @@ impl Title {
         self.buttons[OFFER].control.rect = Rect { x, width, ..beside };
     }
 
-    /// Of something `width` wide in place of the name: in the middle, unless a button is there.
+    /// Of something `width` wide in place of the name.
     fn name_start(&self, width: f64) -> f64 {
         let (left, right) = self.name_room();
         let middle = self.row.width / 2.0 - width / 2.0;
-        middle.min(right - width).max(left)
+        let beside = ((right - left - width) / 2.0).clamp(0.0, self.theme.px(CALM));
+        middle.min(right - beside - width).max(left + beside)
     }
 
     fn name_room(&self) -> (f64, f64) {
         let gap = self.theme.px(8.0);
-        let left = self.buttons[COPY - 1].control.rect.right() + gap;
+        let left = self.buttons[LIBRARY].control.rect.right() + gap;
         (left, self.buttons[DELETE].control.rect.x - gap)
     }
 
@@ -383,24 +482,207 @@ impl Title {
         buttons.position(|button| button.control.rect.contains(at))
     }
 
-    /// The row itself, between its controls: a window moves by it.
-    pub fn is_grip(&self, at: Point) -> bool {
-        self.row.contains(at) && self.button_at(at).is_none()
+    fn spot_at(&self, at: Point) -> Option<usize> {
+        let rest = self.rest.as_ref().filter(|_| self.shows_rest());
+        self.button_at(at).or_else(|| {
+            let Rest { check, name } = rest?;
+            let named = name.as_ref().is_some_and(|(area, _)| area.contains(at));
+            named.then_some(NAME).or(check.contains(at).then_some(KEPT))
+        })
     }
 
-    pub fn event<C>(&mut self, event: &Event, out: &mut Vec<Effect<C>>) -> Option<Clicked> {
+    fn shows_rest(&self) -> bool {
+        self.status.is_none() || self.naming.is_some()
+    }
+
+    /// The row itself, between its controls: a window moves by it.
+    pub fn is_grip(&self, at: Point) -> bool {
+        self.row.contains(at) && matches!(self.spot_at(at), None | Some(KEPT))
+    }
+
+    pub fn is_naming(&self) -> bool {
+        self.naming.is_some()
+    }
+
+    /// Not yet answered by `renamed`: a file given away now would have the old name.
+    pub fn is_renaming(&self) -> bool {
+        self.renaming > 0
+    }
+
+    pub fn label(&self) -> Label {
+        self.label.clone()
+    }
+
+    /// While a name is typed. `true`: `event` was for it alone; of the keys a chord is left.
+    pub fn name_event<C>(
+        &mut self,
+        event: &Event,
+        item: &Item,
+        rename: fn(Label) -> C,
+        out: &mut Vec<Effect<C>>,
+    ) -> bool {
+        let Some(naming) = &mut self.naming else {
+            return false;
+        };
+        match event {
+            Event::Text(text) => naming.text.clone_from(text),
+            Event::KeyDown { key, .. } => match key {
+                Key::Escape => {
+                    self.drop_name(out);
+                }
+                Key::Enter | Key::NumpadEnter | Key::Tab => self.keep_name(item, rename, out),
+                _ => return false,
+            },
+            // Beside the text, but in the field.
+            Event::PointerDown { at, .. } if self.spot_at(*at) == Some(NAME) => {}
+            Event::PointerDown { .. } | Event::Perform(_) | Event::Focus(false) => {
+                self.keep_name(item, rename, out);
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn start_naming<C>(&mut self, measure: &dyn TextMeasure, out: &mut Vec<Effect<C>>) {
+        let shown = self.rest.as_ref().and_then(|rest| rest.name.as_ref());
+        let Some((area, _)) = shown.filter(|_| !self.deleting) else {
+            return;
+        };
+        self.naming = Some(Naming {
+            text: self.label.name.clone(),
+            width: (area.width / self.theme.scale).max(NAME_FIELD),
+        });
+        self.rest = self.lay_out_rest(measure);
+        self.place_field(out);
+        self.redraw_hinted(out);
+    }
+
+    /// Also after the row has moved under the open field.
+    pub fn place_field<C>(&self, out: &mut Vec<Effect<C>>) {
+        let area = self.rest.as_ref().and_then(|rest| rest.name.as_ref());
+        let (Some(naming), Some((area, _))) = (&self.naming, area) else {
+            return;
+        };
+        let theme = &self.theme;
+        let (edge, line) = (theme.px(NAME_EDGE), theme.px(17.0));
+        out.push(Effect::EditText(Some(TextField {
+            rect: Rect::new(
+                area.x + edge,
+                (area.y + (area.height - line) / 2.0).round(),
+                area.width - 2.0 * edge,
+                line,
+            ),
+            text: naming.text.clone(),
+            font: Font {
+                size: Theme::TEXT.size * theme.scale,
+                ..Theme::TEXT
+            },
+            color: theme.text,
+            multiline: false,
+        })));
+    }
+
+    fn drop_name<C>(&mut self, out: &mut Vec<Effect<C>>) -> Option<String> {
+        self.pressed = None;
+        let naming = self.naming.take()?;
+        out.push(Effect::EditText(None));
+        self.redraw_hinted(out);
+        Some(naming.text)
+    }
+
+    /// Ends the typing; the order is answered by `renamed`.
+    pub fn keep_name<C>(&mut self, item: &Item, rename: fn(Label) -> C, out: &mut Vec<Effect<C>>) {
+        let Some(typed) = self.drop_name(out) else {
+            return;
+        };
+        if typed == self.label.name {
+            return;
+        }
+        // Whoever types it does not see that it is added.
+        let stem = typed.trim_end().rsplit_once('.');
+        let stem = stem.filter(|(_, kind)| kind.eq_ignore_ascii_case(&item.kind()));
+        let name = item.name_for(stem.map_or(&*typed, |(stem, _)| stem));
+        if name != self.label.name {
+            self.renaming += 1;
+            self.call(name, out);
+            out.push(Effect::Command(rename(self.label())));
+        }
+    }
+
+    fn call<C>(&mut self, name: String, out: &mut Vec<Effect<C>>) {
+        self.label = Label::new(name.clone());
+        out.extend([Effect::Title(name), Effect::Redraw(self.row)]);
+    }
+
+    pub fn renamed<C>(
+        &mut self,
+        item: &mut Item,
+        renamed: Result<Item, &'static str>,
+        out: &mut Vec<Effect<C>>,
+    ) {
+        self.renaming = self.renaming.saturating_sub(1);
+        match renamed {
+            // Of edits it can know less than the window.
+            Ok(renamed) => item.meta.name = renamed.meta.name,
+            Err(why) => self.tell(Some(Status::Failed(why)), out),
+        }
+        if self.renaming == 0 && (self.label.is_refused() || self.label.name != item.name()) {
+            self.call(item.name(), out);
+        }
+    }
+
+    fn redraw_hinted<C>(&self, out: &mut Vec<Effect<C>>) {
+        let room = self.theme.px(Theme::HINT + 12.0);
+        out.push(Effect::Redraw(Rect {
+            height: self.row.height + room,
+            ..self.row
+        }));
+    }
+
+    pub fn event<C>(
+        &mut self,
+        event: &Event,
+        measure: &dyn TextMeasure,
+        out: &mut Vec<Effect<C>>,
+    ) -> Option<Clicked> {
         let hovered = match *event {
-            Event::PointerMove { at, .. } => self.button_at(at),
+            Event::PointerMove { at, .. } => self.spot_at(at),
             Event::PointerLeave => None,
             _ => self.hovered,
         };
         if hovered != self.hovered {
+            if hovered == Some(NAME) {
+                out.push(Effect::Cursor(Cursor::Text));
+            } else if self.hovered == Some(NAME) {
+                out.push(Effect::Cursor(Cursor::Arrow));
+            }
             self.hovered = hovered;
-            let room = self.theme.px(Theme::HINT + 12.0);
-            out.push(Effect::Redraw(Rect {
-                height: self.row.height + room,
-                ..self.row
-            }));
+            self.redraw_hinted(out);
+        }
+        let far = self.theme.px(CLICK);
+        let is_far = |from: Point, at: Point| (at.x - from.x).hypot(at.y - from.y) >= far;
+        match *event {
+            Event::PointerDown { at, .. } => {
+                let on_name = self.spot_at(at) == Some(NAME);
+                self.pressed = (on_name && !self.is_naming()).then_some(at);
+            }
+            Event::PointerMove { at, .. } => {
+                if self.pressed.take_if(|from| is_far(*from, at)).is_some() {
+                    out.push(Effect::MoveWindow);
+                }
+            }
+            Event::PointerUp {
+                at,
+                button: Pointer::Primary,
+                ..
+            } => {
+                let pressed = self.pressed.take();
+                if pressed.is_some_and(|from| !is_far(from, at)) {
+                    self.start_naming(measure, out);
+                }
+            }
+            _ => {}
         }
         let mut clicked = match (self.slip.event(event, out), self.slip.status()) {
             (Some(Hit::Link), Some(Status::Linked { link, .. })) => {
@@ -417,6 +699,7 @@ impl Title {
                 clicked = Some(match &self.offered {
                     Some(Offer::Show(file)) if index == OFFER => Clicked::Show(file.clone()),
                     _ if index == DELETE => Clicked::Delete,
+                    _ if index == LIBRARY => Clicked::Library,
                     _ => Clicked::Action(ACTIONS[index]),
                 });
             }
@@ -430,7 +713,7 @@ impl Title {
 
     pub fn paint(&mut self, canvas: &mut dyn Canvas) {
         self.slip.paint(canvas);
-        let theme = &self.theme;
+        let theme = &{ self.theme };
         theme.bar(canvas, self.row);
         let line = theme.px(1.0);
         let edge = Rect {
@@ -446,7 +729,9 @@ impl Title {
                 crate::document::union(left.control.rect, right.control.rect),
             );
         }
-        theme.group(canvas, self.buttons[DELETE].control.rect);
+        for index in [DELETE, LIBRARY] {
+            theme.group(canvas, self.buttons[index].control.rect);
+        }
         let shown = &self.buttons[..OFFER + usize::from(self.offered.is_some())];
         for (index, button) in shown.iter().enumerate() {
             match self.slip.progress().filter(|_| index == UPLOAD) {
@@ -459,14 +744,25 @@ impl Title {
             .filter(|_| !self.hint_in_row && !self.slip.is_seen())
         {
             let hint = self.hint(index);
-            let of = self.buttons[index].control.rect;
-            theme.hint(canvas, &hint, of, self.row, self.surface);
+            let of = match index {
+                KEPT => self.rest.as_ref().map(|rest| rest.check),
+                NAME => self
+                    .rest
+                    .as_ref()
+                    .and_then(|rest| Some(rest.name.as_ref()?.0)),
+                _ => Some(self.buttons[index].control.rect),
+            };
+            if let Some(of) = of {
+                theme.hint(canvas, &hint, of, self.row, self.surface);
+            }
         }
     }
 
     fn hint(&self, index: usize) -> String {
         match index {
             DELETE => "Delete".into(),
+            KEPT => "In Library".into(),
+            NAME => "Rename".into(),
             _ => self.keymap.hint(ACTIONS[index], self.platform),
         }
     }
@@ -509,34 +805,80 @@ impl Title {
         }
     }
 
-    /// An offer says all in its button.
+    /// An offer says all in its button. In the row the hint of the name would take its place.
     fn hinted(&self) -> Option<usize> {
-        self.hovered.filter(|index| *index != OFFER)
+        self.hovered.filter(|index| match *index {
+            OFFER => false,
+            NAME => !self.hint_in_row && self.shows_rest() && !self.is_naming(),
+            KEPT => self.shows_rest() && !self.is_naming(),
+            _ => true,
+        })
     }
 
-    /// The check alone where the words have no room.
-    fn paint_rest(&self, canvas: &mut dyn Canvas) {
+    fn lay_out_rest(&self, measure: &dyn TextMeasure) -> Option<Rest> {
         let theme = &self.theme;
         let (left, right) = self.name_room();
-        let side = theme.px(CHECK);
-        let beside = theme.px(CHECK_GAP) + theme.measure(canvas, REST).width;
-        let worded = side + beside <= right - left;
-        let width = if worded { side + beside } else { side };
-        if width > right - left {
-            return;
-        }
-        let x = self.name_start(width).round();
-        let middle = self.row.height / 2.0;
-        let check = Rect::new(x, (middle - side / 2.0).round(), side, side);
-        self.check.paint(canvas, theme, check);
-        if worded {
-            let x = check.right() + theme.px(CHECK_GAP);
-            theme.text(canvas, REST, x, middle, theme.secondary);
-        }
+        let (side, gap, edge) = (theme.px(CHECK), theme.px(CHECK_GAP), theme.px(NAME_EDGE));
+        let room = right - left;
+        let beside = room - side - gap;
+        let named = match &self.naming {
+            Some(naming) => Some((theme.px(naming.width).min(beside), String::new())),
+            None => cut(theme, measure, &self.label.name, beside),
+        };
+        let width = side + named.as_ref().map_or(0.0, |(width, _)| gap + width);
+        (width <= room).then(|| {
+            let x = self.name_start(width).round();
+            let check = Rect::new(x, (self.row.height - side) / 2.0, side, side);
+            let height = theme.px(NAME_HEIGHT);
+            let y = ((self.row.height - height) / 2.0).round();
+            let name = named.map(|(width, text)| {
+                // The name itself stands `gap` from the check, the field does too.
+                let edge = if self.is_naming() { 0.0 } else { edge };
+                let x = check.right() + gap - edge;
+                (Rect::new(x, y, width + 2.0 * edge, height), text)
+            });
+            Rest { check, name }
+        })
     }
 
-    fn paint_name(&self, canvas: &mut dyn Canvas) {
+    /// The check alone where the name has no room.
+    fn paint_rest(&self, canvas: &mut dyn Canvas) {
         let theme = &self.theme;
+        let Some(Rest { check, name }) = &self.rest else {
+            return;
+        };
+        let center = check.center();
+        if let Some((area, text)) = name {
+            let shape = Path::rounded_rect(*area, theme.px(6.0));
+            let hovered = self.hovered == Some(NAME);
+            if hovered || self.is_naming() {
+                let ground = match (self.platform, self.is_naming()) {
+                    // That of its text field.
+                    (Platform::Windows, true) if theme.dark => Color::BLACK,
+                    (Platform::Windows, true) => Color::WHITE,
+                    _ => theme.text.with_alpha(20),
+                };
+                canvas.fill(&shape, ground);
+            }
+            if self.is_naming() {
+                let line = Stroke {
+                    width: theme.px(1.0),
+                    dash: None,
+                };
+                canvas.stroke(&shape, line, theme.accent);
+            }
+            let color = if hovered { theme.text } else { theme.secondary };
+            theme.text(canvas, text, area.x + theme.px(NAME_EDGE), center.y, color);
+        }
+        self.check.paint(canvas, theme, center);
+    }
+
+    fn paint_name(&mut self, canvas: &mut dyn Canvas) {
+        self.rest = self.lay_out_rest(canvas);
+        let theme = &self.theme;
+        if self.is_naming() {
+            return self.paint_rest(canvas);
+        }
         let (left, right) = self.name_room();
         let hint = self
             .hinted()

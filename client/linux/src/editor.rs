@@ -29,8 +29,7 @@ pub fn open(
         scale,
         ..
     } = opened;
-    let title = item.output.file_stem().unwrap_or_default();
-    let title = title.to_string_lossy().into_owned();
+    let title = item.name();
     let shown = Editor::first_shown(&item, original.size);
     let size = move |shown: PixelSize, monitor: Monitor| {
         Editor::window_size(shown, scale, logical_room(monitor))

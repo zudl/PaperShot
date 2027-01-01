@@ -35,7 +35,7 @@ pub fn open(
     let path = opened.item.source();
     let id = opened.item.meta.created_at;
     let size = opened.item.meta.size;
-    let title = path.file_stem().unwrap_or_default().to_string_lossy();
+    let title = opened.item.name();
     let (timeline, item) = (opened.timeline.clone(), opened.item.clone());
     let surface = Trim::new(Platform::Linux, keys, timeline, item);
     let initial = surface.current();

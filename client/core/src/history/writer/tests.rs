@@ -109,7 +109,7 @@ fn a_failed_write_still_in_the_queue_is_told() {
         },
         copy: None,
         copied: Default::default(),
-        hand_out: false,
+        hand_out: None,
         stored: Box::new(|_| {}),
     };
     orders.send(Order::Edit(lost)).unwrap();
@@ -126,7 +126,7 @@ fn a_trim_of_a_recording_deleted_during_its_export_is_not_a_loss() {
         id: 1,
         range: None,
         export: Ok(None),
-        hand_out: false,
+        hand_out: None,
         hold: Hold::default(),
         stored: Box::new(move |stored| answer.send(stored.is_err()).unwrap()),
     }));
