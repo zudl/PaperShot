@@ -271,6 +271,7 @@ impl Field {
         }
 
         let scroll = NSScrollView::new(mtm);
+        scroll.setAutomaticallyAdjustsContentInsets(false);
         scroll.setDrawsBackground(false);
         scroll.setMinMagnification(0.1);
         scroll.setDocumentView(Some(&text));
