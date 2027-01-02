@@ -9,7 +9,7 @@ The changelog is the list of GitHub releases; no `CHANGELOG.md`. For the person 
   3. `## Changed`
   4. `## Fixed`
   5. `## Server`: for administrators.
-- Only what a person notices and would miss. 8 items at most, 120 words at most. The rest: one item «Smaller fixes.», or nothing.
+- Only what a person notices and would miss. 8 items at most, 120 words at most, `#` and `-` counted. The rest: one item «Smaller fixes.», or nothing.
 - One item: one line, the result first, buttons by their names in bold. For one system only: `Windows: …`. A contributor: `(thanks @name)`.
 - A security fix comes first: what was possible, in which versions.
 - Not: commits, pull requests, refactoring, tests, files, plans, praise, emoji, how it was built.
