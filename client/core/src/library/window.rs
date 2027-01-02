@@ -277,6 +277,7 @@ pub struct Library {
     loading: bool,
     /// Arrows pressed while loading. Dropped, they would leave another selection to delete.
     early: Vec<(Pressed, Modifiers)>,
+    locate: Option<Key>,
     selected: BTreeSet<Key>,
     anchor: Option<Key>,
     focus: Option<Key>,
@@ -354,6 +355,7 @@ impl Library {
             space: Space::default(),
             loading: true,
             early: Vec::new(),
+            locate: None,
             selected: BTreeSet::new(),
             anchor: None,
             focus: None,
@@ -408,6 +410,14 @@ impl Library {
             return vec![Effect::StartDrag(files)];
         }
         Vec::new()
+    }
+
+    pub(super) fn locate(&mut self, id: u64) -> Vec<Effect<Command>> {
+        self.locate = Some(Key::Local(id));
+        self.early.clear();
+        let mut out = Vec::new();
+        self.filter(now(), &mut out);
+        out
     }
 
     pub fn replace(&mut self, entries: Vec<Entry>) -> Vec<Effect<Command>> {
@@ -618,6 +628,13 @@ impl Library {
     }
 
     fn filter(&mut self, now: u64, out: &mut Vec<Effect<Command>>) {
+        if let Some(key) = &self.locate
+            && let Some(entry) = self.all.iter().find(|entry| entry.key == *key)
+            && (self.place.is_some_and(|place| place != entry.place())
+                || !self.fits(entry, self.only(), now))
+        {
+            (self.place, self.only.chosen) = (None, 0);
+        }
         let only = self.only();
         let shown = self.all.iter().enumerate().filter(|(_, entry)| {
             self.place.is_none_or(|place| place == entry.place()) && self.fits(entry, only, now)
@@ -637,6 +654,18 @@ impl Library {
             before.retain(|key| shown.contains(key));
         }
         self.layout_rows();
+        if self.viewport.height > 0.0
+            && let Some(index) = self.locate.as_ref().and_then(|key| self.index(key))
+        {
+            self.locate = None;
+            self.press = None;
+            self.storage = None;
+            if self.look.take().is_some() {
+                out.push(Effect::Command(Command::LookAway));
+            }
+            self.select_only(index);
+            self.scroll_to(index, true);
+        }
         self.update_controls_at(now);
         self.requested.clear();
         self.request(out);
@@ -653,6 +682,18 @@ impl Library {
     pub fn show_only(&mut self, only: usize) {
         self.only.chosen = only;
         self.filtered(&mut Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selection(&self) -> &BTreeSet<Key> {
+        &self.selected
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focused_row_offset(&self, id: u64) -> Option<f64> {
+        let key = self.focus.as_ref().filter(|key| **key == Key::Local(id))?;
+        let row = self.row(self.index(key)?);
+        Some((row.top + row.bottom - self.viewport.height) / 2.0 - self.scroll.offset())
     }
 
     /// Nothing selected stays out of sight.
@@ -712,6 +753,10 @@ impl Library {
 
     fn content_height(&self) -> f64 {
         self.rows.last().map_or(0.0, |row| row.bottom)
+    }
+
+    fn row(&self, index: usize) -> &Row {
+        &self.rows[self.rows.partition_point(|row| row.entries.end <= index)]
     }
 
     fn chosen(&self) -> Vec<&Entry> {
@@ -1122,9 +1167,6 @@ impl Library {
                 self.viewport.height,
             );
         }
-        self.layout_rows();
-        self.update_controls();
-        self.requested.clear();
     }
 
     fn thumbnail_size(&self) -> PixelSize {
@@ -1247,17 +1289,23 @@ impl Library {
         } else {
             self.select_only(target);
         }
-        let row = &self.rows[self.rows.partition_point(|row| row.entries.end <= target)];
+        self.scroll_to(target, false);
+        self.request(out);
+        out.push(Effect::Redraw(self.bounds));
+    }
+
+    fn scroll_to(&mut self, index: usize, centre: bool) {
+        let row = self.row(index);
         let offset = self.scroll.offset();
-        let next = if row.top < offset {
+        let next = if centre {
+            (row.top + row.bottom - self.viewport.height) / 2.0
+        } else if row.top < offset {
             row.top
         } else {
             offset.max(row.bottom - self.viewport.height)
         };
         self.scroll
             .set(next, self.content_height(), self.viewport.height);
-        self.request(out);
-        out.push(Effect::Redraw(self.bounds));
     }
 
     fn pressed(&mut self, at: Point, clicks: u32, modifiers: Modifiers) -> Option<Command> {
@@ -2040,6 +2088,7 @@ impl Library {
         let hovered = |library: &Self| Some(library.hit(library.pointer?)?.0);
         let was = hovered(self);
         match *event {
+            Event::PointerDown { .. } => self.locate = None,
             Event::PointerMove { at, .. } => self.pointer = Some(at),
             Event::PointerLeave => self.pointer = None,
             _ => {}
@@ -2050,6 +2099,13 @@ impl Library {
         match *event {
             Event::View(view) => {
                 self.change_view(view);
+                if self.locate.is_some() && !self.loading {
+                    self.filter(now(), &mut out);
+                    return out;
+                }
+                self.layout_rows();
+                self.update_controls();
+                self.requested.clear();
                 self.request(&mut out);
                 out.push(Effect::Redraw(self.bounds));
                 return out;

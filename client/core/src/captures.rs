@@ -957,7 +957,7 @@ impl<S: Shell> Captures<S> {
             EditorCommand::CheckLink => self.compare_links(),
             EditorCommand::Reveal(file) => self.shell.reveal(file),
             EditorCommand::Rename(name) => self.rename(id, name),
-            EditorCommand::Library => self.open_library(),
+            EditorCommand::Library => self.open_library_at(Some(id)),
             EditorCommand::Delete => self.delete_here(id, self.fresh.borrow().contains(&id)),
         }
     }
@@ -1035,7 +1035,7 @@ impl<S: Shell> Captures<S> {
             trim::Command::CheckLink => self.compare_links(),
             trim::Command::Reveal(file) => self.shell.reveal(file),
             trim::Command::Rename(name) => self.rename(id, name),
-            trim::Command::Library => self.open_library(),
+            trim::Command::Library => self.open_library_at(Some(id)),
             trim::Command::Delete => self.delete_here(id, self.fresh.borrow().contains(&id)),
             _ => {}
         }

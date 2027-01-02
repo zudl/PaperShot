@@ -76,12 +76,13 @@
 
 ## Library
 
-- Top row: filters, or acts that work. On focus: reread if stale.
+- Top row: filters or available actions. On focus: reread if stale.
+- Editor and Trim select and centre their capture in Library when listed. Hiding filters reset, preserving order.
 - `window::Sort`: not remembered. Created: `Meta::captured`. Updated: `Item::updated`, the last edit, never an upload. Only in Cloud: the server's dates, else `createdAt`.
 - Copy claims at gesture; one screenshot: image, else files.
 - Drag: local files, foot counts the rest; waits for unwritten. A press keeps its card when list changes.
-- Show in Finder: the original, redacted or not; of several the first.
-- Cards of edited screenshots: drawn from original and document. A cut: the recording's first picture.
+- Show in Finder: first selected original, even with redactions.
+- Edited cards: original and document. A cut: the recording's first picture.
 - A cut without its export: asked for, it is exported, «Preparing…»; the next time it is given.
 - Delete, retention: the item goes to Trash (Recycle Bin asks before what it does not take), saved files stay; refused: links stay, retention tries again; put back: seen after a restart. Refused during its Save As. Delete asks for several, links, unsaved edits, uploads, trims. In Editor, Trim: links, late uploads too; asks unless window came with the capture. `Meta::keep` (bookmark): no retention.
 - `core/cloud::List`: the account's live files, whole or none: on opening, focus (30 s apart), after uploads, deletions. No answer: last one, its age. Another account: list, small pictures deleted. Video without one: from its file, once opened.

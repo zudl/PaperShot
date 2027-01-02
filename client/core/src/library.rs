@@ -547,9 +547,17 @@ fn ago(ms: u64) -> String {
 
 impl<S: Shell> Captures<S> {
     pub fn open_library(&self) {
+        self.open_library_at(None);
+    }
+
+    pub(crate) fn open_library_at(&self, id: Option<u64>) {
         self.shell.cancel();
         if let Some(library) = self.library() {
-            return library.show();
+            library.show();
+            if let Some(id) = id {
+                library.update(|library| library.locate(id));
+            }
+            return;
         }
         let system = self.shell.clone();
         let requests = thumbnails(self.shell.clone(), move |size, picture, thumbnail| {
@@ -582,7 +590,10 @@ impl<S: Shell> Captures<S> {
                 });
             },
         );
-        self.library.replace(library);
+        self.library.replace(library.clone());
+        if let Some((library, id)) = library.zip(id) {
+            library.update(|library| library.locate(id));
+        }
         self.show_open();
         self.look_at_folder(true);
         self.show_cloud();

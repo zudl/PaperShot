@@ -371,11 +371,11 @@ impl Shell for System {
     fn open_library(
         &self,
         command: impl Fn(LibraryCommand) + 'static,
-        _: impl Fn() + 'static,
+        closed: impl Fn() + 'static,
     ) -> Option<Host<Library>> {
         LIBRARY.replace(Some(Box::new(command)));
         let keys = Rc::new(Keymap::new(Platform::Mac));
-        Some(Host::new(Library::new(Platform::Mac, keys)))
+        Some(Host::closing(Library::new(Platform::Mac, keys), closed))
     }
     fn entries(history: &History, list: &List) -> Vec<Entry> {
         ENTRIES.set(history.items().len());
@@ -846,6 +846,57 @@ fn show_in_finder_opens_the_original() {
     test.write();
     let original = test.root.path().join(format!("{id}/a.png"));
     assert_eq!(REVEALED.take(), [original]);
+}
+
+#[test]
+fn the_editor_opens_the_library_on_its_capture() {
+    let mut test = Test::on(None);
+    let first = now() - 64;
+    let id = first + 32;
+    let history = test.writer.history().unwrap();
+    for at in first..first + 64 {
+        history.add(at, "a.png", FRAME, &[40, 30]).unwrap();
+    }
+    test.captures.open_editor(Some(id));
+    test.write();
+    let editor = test.captures.editors.get(id).unwrap();
+    let locate = || EDIT.with_borrow(|edit| edit[&id](&editor, EditorCommand::Library));
+
+    assert!(test.captures.library().is_none());
+    locate();
+    let host = test.captures.library().unwrap();
+    let view = View {
+        size: Library::SIZE,
+        ..View::default()
+    };
+    host.update(|library| library.event(&Event::View(view), &RecordingCanvas::default()));
+    host.0.borrow_mut().show_only(2);
+    assert!(host.0.borrow().selection().is_empty());
+    test.write();
+    let centred = || {
+        let library = host.0.borrow();
+        assert_eq!(*library.selection(), [library::Key::Local(id)].into());
+        assert_eq!(library.focused_row_offset(id), Some(0.0));
+    };
+    centred();
+    assert!(editor.is_open());
+
+    let scroll = Event::Scroll {
+        at: Point::new(30.0, 100.0),
+        delta: Point::new(0.0, 50.0),
+        modifiers: Modifiers::default(),
+        notches: None,
+    };
+    host.update(|library| library.event(&scroll, &RecordingCanvas::default()));
+    assert_eq!(host.0.borrow().focused_row_offset(id), Some(50.0));
+    locate();
+    centred();
+
+    host.close();
+    test.captures.open_library();
+    test.write();
+    let menu = test.captures.library().unwrap();
+    assert!(menu.0.borrow().selection().is_empty());
 }
 
 #[test]
