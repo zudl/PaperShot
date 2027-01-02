@@ -105,8 +105,8 @@ cloud/list.json, cloud/<id>.jpg            `cloud::List`, small pictures
 ```
 
 - `<id>`: epoch ms, only the folder's name. First capture: clipboard, media file, then `meta.json`; annotated or downloaded: `meta.json` first.
-- `Item::revise`: new render synced, old one deleted, `meta.json`, rename. So a render that exists is current; a missing one is made when a window opens or something asks.
-- `hand_out` sets its mtime; a day later `History::expire` deletes it, unless a `Hold` exists.
+- `Item::revise`: new render synced, `shared/` deleted, `meta.json`, new render published into `shared/` if edited. A missing render is made when a window opens or something asks.
+- `hand_out` sets its mtime; a day later `History::expire` deletes the render unless a `Hold` exists. Empty `shared/` is swept too.
 - Save As… (`Captures::save`, `core/saved`): the system's dialog, one at a time, after a selection; several: one folder. Off main: temporary file, rename. Replaced only what the dialog asked about. Else the name is claimed (`create_new`); taken: told, several: numbered. Quit: refused only while writing. Under it hotkeys only end a recording.
 - Trim: exported, synced off the writer with a `Hold`, in a file of its own. Reset: the original, new revision.
 - Only `core/history/writer` changes the rest, upload metadata too. Windows PNGs carry no scale.

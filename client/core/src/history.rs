@@ -251,12 +251,13 @@ impl Item {
     /// The old render goes first: one left behind could lack a redaction. `made`: in the folder of
     /// the item, synced.
     fn revise(&mut self, meta: Meta, made: Option<&Path>) -> io::Result<()> {
-        // One under an older name too: renamed back, the capture would give it out.
-        let old = fs::read_dir(self.directory().join(SHARED)).into_iter();
-        for old in old.flatten() {
-            fs::remove_file(old?.path())?;
-            #[cfg(test)]
-            tests::written();
+        match fs::remove_dir_all(self.directory().join(SHARED)) {
+            Ok(()) => {
+                #[cfg(test)]
+                tests::written();
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
         }
         self.change(meta)?;
         made.map_or(Ok(()), |made| self.publish(made))
@@ -788,13 +789,17 @@ fn sweep(item: &Item, now: u64) {
         });
         at as u64 + DAY_MS >= now
     };
-    let files = fs::read_dir(item.directory().join(SHARED)).into_iter();
+    let shared = item.directory().join(SHARED);
+    let Ok(files) = fs::read_dir(&shared) else {
+        return;
+    };
     let render = item.render().filter(|_| item.is_edited());
-    for file in files.flatten().flatten().map(|entry| entry.path()) {
+    for file in files.flatten().map(|entry| entry.path()) {
         if Some(&file) != render.as_ref() || !is_young(&file) {
             let _ = fs::remove_file(file);
         }
     }
+    let _ = fs::remove_dir(shared);
 }
 
 pub fn has_captures(root: &Path) -> bool {
@@ -1342,6 +1347,7 @@ mod tests {
         write("2/2-shared/Film.mp4", b"cut");
         meta(3, "a: b", Document::default(), None);
         write("3/a.png", png);
+        fs::create_dir(root.0.join("3/shared")).unwrap();
         // Killed before the first render.
         meta(4, "", document(1), None);
         write("4/original.png", png);
@@ -1465,7 +1471,7 @@ mod tests {
         assert!(render.exists(), "in use");
         drop(given);
         history.expire(now(), None);
-        assert!(!render.exists());
+        assert!(!render.parent().unwrap().exists());
         let given = history.upload_item(1).unwrap().unwrap();
         assert_eq!(fs::read(given.file).unwrap(), rendered(1));
         assert_eq!(given.item.meta.rev, 1, "its links stay");
@@ -1613,7 +1619,7 @@ mod tests {
         assert!(history.save_upload(save(revision.output)).unwrap());
         assert!(!history.save_upload(save(revision.output - 1)).unwrap());
         history.trim(1, None, None).unwrap();
-        assert!(!given.file.exists());
+        assert!(!given.file.parent().unwrap().exists());
         let item = &history.items()[0];
         assert_eq!(item.hand_out(), Some(item.file.clone()));
         assert_eq!(root.open(1).items(), history.items());

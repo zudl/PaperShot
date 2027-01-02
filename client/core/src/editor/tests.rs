@@ -1,6 +1,6 @@
 use super::*;
 use crate::canvas::recording::RecordingCanvas;
-use crate::history::Meta;
+use crate::history::{History, Meta};
 use crate::toolbar::Part;
 
 const SIZE: PixelSize = PixelSize {
@@ -264,6 +264,63 @@ fn edits_are_stored_by_themselves_and_shown_as_kept_only_after_the_answer() {
     assert!(!test.0.title.is_kept());
     test.store(&older);
     assert!(test.0.title.is_kept());
+}
+
+#[test]
+fn undoing_the_last_mark_autosaves_the_original_and_redo_restores_the_render() {
+    let mut test = Test::new();
+    let mut history = History::open(
+        test.1.directory().to_owned(),
+        1,
+        30,
+        |_| unreachable!(),
+        Box::new(|_, _| unreachable!()),
+        |_| unreachable!(),
+    )
+    .unwrap();
+    history.add(1, "a.png", SIZE, b"original").unwrap();
+    test.0.item = history.items()[0].clone();
+    let original = test.0.item.file.clone();
+    let shared = original.with_file_name("shared");
+    let render = shared.join("a.png");
+    let mut autosave = |test: &mut Test, marks| {
+        let document = test.pass(1).into_iter().find_map(|effect| match effect {
+            Effect::Command(Command::Store {
+                document,
+                output: None,
+                ..
+            }) => Some(document),
+            _ => None,
+        });
+        let document = document.expect("autosave");
+        assert_eq!(document.annotations.len(), marks);
+        let item = history.edit(1, document, b"rendered").unwrap();
+        test.0.stored(Ok(item.clone()));
+        assert!(test.0.title.is_kept());
+        item.hand_out().unwrap()
+    };
+
+    test.draw();
+    assert_eq!(autosave(&mut test, 1), render);
+    assert!(render.exists());
+    test.key(Key::KeyZ, META);
+    assert!(!test.0.title.is_kept());
+    assert_eq!(autosave(&mut test, 0), original);
+    assert!(!shared.exists());
+    let meta = std::fs::read(original.with_file_name("meta.json")).unwrap();
+    let meta: Meta = serde_json::from_slice(&meta).unwrap();
+    assert_eq!(meta.document, Document::default());
+    assert_eq!(std::fs::read(&original).unwrap(), b"original");
+
+    test.key(
+        Key::KeyZ,
+        Modifiers {
+            shift: true,
+            ..META
+        },
+    );
+    assert_eq!(autosave(&mut test, 1), render);
+    assert_eq!(std::fs::read(render).unwrap(), b"rendered");
 }
 
 #[test]
